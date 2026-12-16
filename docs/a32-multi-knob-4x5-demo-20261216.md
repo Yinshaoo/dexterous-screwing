@@ -44,9 +44,25 @@
 - 汇总：累计 `+48.14` 圈、拧紧均速 **`94.67 RPM`**、全部 4 颗零邻域碰撞且三指最弱占比 `≥ 18.8%`；3 次固定移栽全程 `0.000 N` 底板/邻域碰撞。
 - 说明：在最后接近 `-12 mm` 贴底阶段仍有 `2.1–5.5 N` 轻触木板（未造成异常且后台 `30949` 仍在继续训练优化）。
 
-## 4. 关键产物
-- **1.0x 原速双视角视频**（Slurm `31130`，`1280×720 @ 25 fps`，`39.16 s`，`31 MB`，SHA256 `e99eeb434b5a497ace0f8d0905ce56f42cbc30cd5bb607fada0007d2bf2f0b02`）：
+## 4. 全板 20 颗高速连拧终版升级（Slurm `31147` / `31148` / `31149` / `31167` / `31168`）
+
+在 4 颗验证版基础上，进一步构建全动态 20 颗场景 `a32_demo_4x5_all20.xml`（全部 20 颗均为 2-DoF 动力学螺旋螺母，`nq = 63, nv = 63, nu = 23`，严格零偏航），并从 `30949` 热启解锁步频上限至 `5.2 Hz`、残差幅值 `0.42 rad`、关节速率 `8.5 rad/s`（明示仿真假设），训练 5.01M 步（`31149`），选取最优高速零碰邻权重 `best_all20_policy.zip`（原 `step-0001462272`，SHA256 `654874ca7b15`）：
+
+- **24 角度独立 360° 审计（`31167`）**：**`24 / 24`（100%）**，均速 **`105.08 RPM`**（`1.751 turns/s`，已达 A3.2 单指无约束上限 `108 RPM` 的 97%），多指同步率 **`50.3%`**，三指力矩占比 **`20.6% / 30.5% / 48.9%`**，指腹纯度 **`98.4%`**。
+- **单次连续 20/20 颗全板拧完演示（`31167`）**：
+  - 按顶排 `+Y` 至底排 `-Y` 蛇形单格路径（19 次固定五次多项式移栽，每次 `1.68 s`）不间断执行 **`174.46 s`**；
+  - **20/20 颗全部拧满 `+12.0` 圈（累计净旋 `+240.65` 圈）**，全板拧紧均速 **`101.87 RPM`**（区间 **`97.32–105.83 RPM`**，单颗仅 ~7 秒）；
+  - 全板 20 颗全部满足三指协同（最弱单指 `≥ 15.9%`、多指同步均率 `48.5%`）；
+  - 全板 20 颗旋拧及全部 19 次移栽全程 **邻域碰撞力 `0.000 N`**，移栽底板力 **`0.000 N`**，手腕偏航 **`0.0000°`**；
+  - **全段 8,723 步开环确定性回放**：`max_qpos_err = 0.0`、`max_turns_err = 0.0`、`exact_match = true`。
+  - *注*：高速贴底最后 1 圈存在 `22–24.6 N` 的短暂底板触碰；且 2 颗螺母在松指抬起时弹性回弹约 `0.10` 圈（`0.1 mm`），肉眼与物理上全部 20 颗均已拧平贴底。
+
+## 5. 关键产物
+- **全 20 颗 1.0x 原速双视角终版视频**（Slurm `31168`，`1280×720 @ 25 fps`，`174.52 s`，`129 MB`，SHA256 `640b670efe993fff193ae2dbf925abcbd3467c8428886c3621181263449f6327`）：
+  - `/data/shared/yinsh/lyn-bolt-nut/platform-migration/latest-videos/00_a32_multi_knob_4x5_all20_102rpm_1x.mp4`
+  - 原路径：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/demo-all20-31167/video/a32-multi-knob-4x5-all20-1x.mp4`
+- **4 颗均衡版 1.0x 双视角视频**（Slurm `31130`，`39.16 s`，`31 MB`，SHA256 `e99eeb434b5a497ace0f8d0905ce56f42cbc30cd5bb607fada0007d2bf2f0b02`）：
   - `/data/shared/yinsh/lyn-bolt-nut/platform-migration/latest-videos/00_a32_multi_knob_4x5_3finger_coop_1x.mp4`
-  - 原路径：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/demo-31118/video_front/a32-multi-knob-4x5-3finger-coop-1x.mp4`
-- 演示审计报告：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/demo-31118/demo_4knob_report.json`
+- 演示审计报告：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/demo-all20-31167/demo_all20_report.json`
+- 最优高速权重：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/ppo-fast-31149/best_all20_policy.zip` & `best_all20_vecnorm.pkl`
 - 静态 4×5 场景审计图：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/scene/board_4x5_audit.png`
