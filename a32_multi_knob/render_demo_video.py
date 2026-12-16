@@ -231,24 +231,17 @@ def main() -> None:
     n_frames = len(sampled)
     print(f"Rendering {n_frames} frames ({n_frames/25.0:.2f}s @ 25fps, 1.0x real time, {full_w}x{full_h}) across {args.workers} workers...", flush=True)
 
-    indexed = [(i, sampled[i], cam_xys[i]) for i in range(n_frames)]
-    chunks = [indexed[i::args.workers] for i in range(args.workers)]
-    chunks = [c for c in chunks if c]
     knob_names = [k["name"] for k in trace["active_knobs"]]
-
-    rendered: list[np.ndarray | None] = [None] * n_frames
-    with ProcessPoolExecutor(
-        max_workers=len(chunks),
-        initializer=_init_worker,
-        initargs=(meta["scene_xml"], trace["hand_joints"], trace["wrist_joints"], knob_names, panel_w, panel_h),
-    ) as ex:
-        futs = [
-            ex.submit(_render_chunk, (c, panel_w, panel_h, float(trace["goal_turns"]), trace["active_knobs"]))
-            for c in chunks
-        ]
-        for fut in futs:
-            for fidx, raw_bytes in fut.result():
-                rendered[fidx] = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((full_h, full_w, 3))
+    n_knobs = len(knob_names)
+    key_indices = {
+        "key_start.png": 0,
+        "key_knob1_mid.png": next((i for i, r in enumerate(sampled) if r["active_knob_idx"] == 0 and r["all_knob_turns"][0] >= 5.0), n_frames // 20),
+        "key_quarter.png": n_frames // 4,
+        "key_half.png": n_frames // 2,
+        "key_three_quarter.png": (3 * n_frames) // 4,
+        "key_end.png": n_frames - 1,
+    }
+    key_idx_to_name = {idx: fname for fname, idx in key_indices.items()}
 
     out_mp4 = args.out_dir / args.out_name
     writer = imageio.get_writer(
@@ -259,22 +252,35 @@ def main() -> None:
         pixelformat="yuv420p",
         macro_block_size=16,
     )
-    for frame in rendered:
-        assert frame is not None
-        writer.append_data(frame)
-    writer.close()
 
-    n_knobs = len(knob_names)
-    key_indices = {
-        "key_start.png": 0,
-        "key_knob1_mid.png": next((i for i, r in enumerate(sampled) if r["active_knob_idx"] == 0 and r["all_knob_turns"][0] >= 5.0), n_frames // 20),
-        "key_quarter.png": n_frames // 4,
-        "key_half.png": n_frames // 2,
-        "key_three_quarter.png": (3 * n_frames) // 4,
-        "key_end.png": n_frames - 1,
-    }
-    for fname, idx in key_indices.items():
-        Image.fromarray(rendered[idx]).save(args.out_dir / fname)
+    # Stream in compact contiguous batches (~300 MB peak RAM even for 5000+ frames!)
+    batch_size = max(args.workers * 8, 64)
+    with ProcessPoolExecutor(
+        max_workers=args.workers,
+        initializer=_init_worker,
+        initargs=(meta["scene_xml"], trace["hand_joints"], trace["wrist_joints"], knob_names, panel_w, panel_h),
+    ) as ex:
+        for start in range(0, n_frames, batch_size):
+            end = min(start + batch_size, n_frames)
+            sub_items = [(i, sampled[i], cam_xys[i]) for i in range(start, end)]
+            chunks = [sub_items[w_i::args.workers] for w_i in range(args.workers)]
+            chunks = [c for c in chunks if c]
+            batch_buf: dict[int, np.ndarray] = {}
+            futs = [
+                ex.submit(_render_chunk, (c, panel_w, panel_h, float(trace["goal_turns"]), trace["active_knobs"]))
+                for c in chunks
+            ]
+            for fut in futs:
+                for fidx, raw_bytes in fut.result():
+                    batch_buf[fidx] = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((full_h, full_w, 3))
+            for i in range(start, end):
+                frame = batch_buf.pop(i)
+                writer.append_data(frame)
+                if i in key_idx_to_name:
+                    Image.fromarray(frame).save(args.out_dir / key_idx_to_name[i])
+            if (end % 500 < batch_size) or end == n_frames:
+                print(f"Encoded {end}/{n_frames} frames ({100.0*end/n_frames:.1f}%)", flush=True)
+    writer.close()
 
     vid_sha = hashlib.sha256(out_mp4.read_bytes()).hexdigest()
     rep = {
