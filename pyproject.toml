@@ -1,0 +1,21 @@
+[project]
+name = "dexterous-screwing"
+version = "0.2.0"
+description = "A3.2 dexterous left-hand screwing demos (PH2 screwdriver, single star knob, and 4x5 20-knob sequential assembly) on Newton 1.9 / SolverMuJoCo."
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "mujoco",
+    "gymnasium",
+    "imageio",
+    "imageio-ffmpeg",
+    "pillow",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["a32_ph2_screwdriver*", "a32_knob_board*", "a32_multi_knob*"]
