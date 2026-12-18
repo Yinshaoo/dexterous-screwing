@@ -299,38 +299,43 @@ class A32Sim2RealRLCore:
         st["f_history"].append(max_f)
         st["sub_f_history"].append(max_sub_f)
 
-        # ---- Hardware-Safe <= 4.0 N Reward ----
-        # 1. Turning progress (smooth speed cap around ~96 RPM so policy prioritizes silky <= 4 N turning)
-        prog_rew = 26.0 * min(max(d_turns, 0.0), 0.032) - 6.0 * max(0.0, -d_turns)
+        # ---- Monotonic Hardware-Safe <= 4.0 N Reward ----
+        # Strict ordering: Gentle Fast Turning (+2.5/step) >> Hard Turning (+0.9/step) >> Retracting/Stalling (-0.08/step)!
+        # 1. Dominant turning progress reward (capped at ~96 RPM so policy optimizes silky <= 4 N speed, never violent impacts)
+        prog_rew = 120.0 * min(max(d_turns, 0.0), 0.032) - 18.0 * max(0.0, -d_turns)
+        stall_pen = 0.08 if (self.steps > BLEND_STEPS and d_turns < 0.0008) else 0.0
 
-        # 2. Gentle-force <= 4.0 N bonus & strict per-finger force barriers (step-end + 500 Hz peak!)
-        gentle_bonus = 0.22 if (d_turns > 0.002 and max_f <= 3.7 and max_sub_f <= 4.3) else 0.0
-        f_soft_pen = 0.20 * float(np.sum(np.maximum(0.0, f3 - 2.8) ** 2))
-        f_wall_pen = 0.90 * float(np.sum(np.maximum(0.0, f3 - 3.6) ** 2))
-        f_sub_pen = 0.45 * float(np.sum(np.maximum(0.0, f3_sub - 4.0) ** 2)) + 1.50 * float(
-            np.sum(np.maximum(0.0, f3_sub - 6.0))
+        # 2. Gentle-force <= 4.0 N bonus & bounded per-finger force barriers (NEVER electrocutes exploration!)
+        gentle_bonus = 0.35 if (d_turns > 0.002 and max_f <= 3.8 and max_sub_f <= 4.6) else 0.0
+        exc_step = np.maximum(0.0, f3 - 3.5)
+        exc_sub = np.maximum(0.0, f3_sub - 4.4)
+        f_pen_raw = (
+            0.28 * float(np.sum(exc_step))
+            + 0.08 * float(np.sum(np.minimum(exc_step, 3.0) ** 2))
+            + 0.14 * float(np.sum(np.minimum(exc_sub, 4.0)))
         )
+        f_pen = min(f_pen_raw, 1.50)
 
         # 3. 3-finger cooperative relay & belly-pad quality
         coop_rew = 0.0
         if d_turns > 0.0015:
             if n_drv >= 2:
-                coop_rew += 0.22
+                coop_rew += 0.25
             t_ema_sum = float(np.sum(self.tau_ema))
             if t_ema_sum > 1e-5:
                 min_sh = float(np.min(self.tau_ema / t_ema_sum))
-                coop_rew += 0.35 * min(min_sh * 3.0, 1.0)
+                coop_rew += 0.40 * min(min_sh * 3.0, 1.0)
         pad_frac = float(raw["pad_contacts"]) / max(int(raw["hand_knob_contacts"]), 1)
-        pad_rew = 0.10 * pad_frac if raw["hand_knob_contacts"] > 0 else 0.0
-        non_tripod_pen = 0.60 * float(raw["non_tripod_contacts"])
+        pad_rew = 0.12 * pad_frac if raw["hand_knob_contacts"] > 0 else 0.0
+        non_tripod_pen = min(0.80, 0.35 * float(raw["non_tripod_contacts"]))
 
         # 4. Zero board collision + real-servo smoothness
-        board_pen = 1.60 * max(0.0, board_f - 0.05)
+        board_pen = min(2.0, 1.20 * max(0.0, board_f - 0.05))
         da = act - self.prev_act13
         dda = act - 2.0 * self.prev_act13 + self.prev_prev_act13
-        smooth_pen = 0.08 * float(np.dot(da, da)) + 0.04 * float(np.dot(dda, dda)) + 0.015 * float(np.dot(act[:12], act[:12]))
+        smooth_pen = 0.05 * float(np.dot(da, da)) + 0.025 * float(np.dot(dda, dda)) + 0.010 * float(np.dot(act[:12], act[:12]))
 
-        reward = prog_rew + gentle_bonus + coop_rew + pad_rew - f_soft_pen - f_wall_pen - f_sub_pen - non_tripod_pen - board_pen - smooth_pen
+        reward = prog_rew + gentle_bonus + coop_rew + pad_rew - stall_pen - f_pen - non_tripod_pen - board_pen - smooth_pen
         if reward > 0.0:
             self.earned_pos_reward += reward
 
