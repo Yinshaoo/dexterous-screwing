@@ -45,6 +45,7 @@ class A32Sim2RealRLCore:
         episode_seconds: float = 20.0,
         goal_turns: float = 10.5,
         dr_level: float = 0.0,
+        polish_mode: bool = False,
     ):
         self.meta = json.loads(scene_meta_path.read_text())
         gait_path = gait_ref_path or (scene_meta_path.parent / "tripod_gait_sim2real.json")
@@ -58,6 +59,7 @@ class A32Sim2RealRLCore:
         self.max_steps = int(round(self.episode_seconds / self.dt))
         self.goal_turns = float(goal_turns)
         self.dr_level = float(dr_level)
+        self.polish_mode = bool(polish_mode)
 
         self.q_start20 = self.sim.start_q.copy()
         self.q_rl_curled8 = self.q_start20[12:].copy()
@@ -300,21 +302,37 @@ class A32Sim2RealRLCore:
         st["sub_f_history"].append(max_sub_f)
 
         # ---- Monotonic Hardware-Safe <= 4.0 N Reward ----
-        # Strict ordering: Gentle Fast Turning (+2.5/step) >> Hard Turning (+0.9/step) >> Retracting/Stalling (-0.08/step)!
-        # 1. Dominant turning progress reward (capped at ~96 RPM so policy optimizes silky <= 4 N speed, never violent impacts)
-        prog_rew = 120.0 * min(max(d_turns, 0.0), 0.032) - 18.0 * max(0.0, -d_turns)
-        stall_pen = 0.08 if (self.steps > BLEND_STEPS and d_turns < 0.0008) else 0.0
-
-        # 2. Gentle-force <= 4.0 N bonus & bounded per-finger force barriers (NEVER electrocutes exploration!)
-        gentle_bonus = 0.35 if (d_turns > 0.002 and max_f <= 3.8 and max_sub_f <= 4.6) else 0.0
-        exc_step = np.maximum(0.0, f3 - 3.5)
-        exc_sub = np.maximum(0.0, f3_sub - 4.4)
-        f_pen_raw = (
-            0.28 * float(np.sum(exc_step))
-            + 0.08 * float(np.sum(np.minimum(exc_step, 3.0) ** 2))
-            + 0.14 * float(np.sum(np.minimum(exc_sub, 4.0)))
-        )
-        f_pen = min(f_pen_raw, 1.50)
+        if self.polish_mode:
+            # Stage 2 Gentle-Force Polish: cap turning reward at ~48 RPM (0.016 turns/step) and enforce crisp <= 4.0 N + 0 board!
+            prog_rew = 125.0 * min(max(d_turns, 0.0), 0.016) - 20.0 * max(0.0, -d_turns)
+            stall_pen = 0.12 if (self.steps > BLEND_STEPS and d_turns < 0.0008) else 0.0
+            gentle_bonus = 0.55 if (d_turns > 0.002 and max_f <= 3.5 and max_sub_f <= 4.1) else (
+                0.25 if (d_turns > 0.002 and max_f <= 3.9) else 0.0
+            )
+            exc_step = np.maximum(0.0, f3 - 3.2)
+            exc_hi = np.maximum(0.0, f3 - 3.8)
+            exc_sub = np.maximum(0.0, f3_sub - 3.9)
+            f_pen = min(
+                0.85 * float(np.sum(exc_step))
+                + 0.45 * float(np.sum(np.minimum(exc_hi, 4.0) ** 2))
+                + 0.55 * float(np.sum(np.minimum(exc_sub, 5.0))),
+                4.50,
+            )
+            board_pen = min(6.0, 5.0 * max(0.0, board_f - 0.02))
+        else:
+            # Stage 1 Exploration & DR Mastery
+            prog_rew = 120.0 * min(max(d_turns, 0.0), 0.032) - 18.0 * max(0.0, -d_turns)
+            stall_pen = 0.08 if (self.steps > BLEND_STEPS and d_turns < 0.0008) else 0.0
+            gentle_bonus = 0.35 if (d_turns > 0.002 and max_f <= 3.8 and max_sub_f <= 4.6) else 0.0
+            exc_step = np.maximum(0.0, f3 - 3.5)
+            exc_sub = np.maximum(0.0, f3_sub - 4.4)
+            f_pen_raw = (
+                0.28 * float(np.sum(exc_step))
+                + 0.08 * float(np.sum(np.minimum(exc_step, 3.0) ** 2))
+                + 0.14 * float(np.sum(np.minimum(exc_sub, 4.0)))
+            )
+            f_pen = min(f_pen_raw, 1.50)
+            board_pen = min(2.0, 1.20 * max(0.0, board_f - 0.05))
 
         # 3. 3-finger cooperative relay & belly-pad quality
         coop_rew = 0.0
@@ -329,8 +347,7 @@ class A32Sim2RealRLCore:
         pad_rew = 0.12 * pad_frac if raw["hand_knob_contacts"] > 0 else 0.0
         non_tripod_pen = min(0.80, 0.35 * float(raw["non_tripod_contacts"]))
 
-        # 4. Zero board collision + real-servo smoothness
-        board_pen = min(2.0, 1.20 * max(0.0, board_f - 0.05))
+        # 4. Real-servo smoothness
         da = act - self.prev_act13
         dda = act - 2.0 * self.prev_act13 + self.prev_prev_act13
         smooth_pen = 0.05 * float(np.dot(da, da)) + 0.025 * float(np.dot(dda, dda)) + 0.010 * float(np.dot(act[:12], act[:12]))
@@ -440,6 +457,7 @@ def main() -> None:
     p.add_argument("--episode-seconds", type=float, default=20.0)
     p.add_argument("--goal-turns", type=float, default=10.5)
     p.add_argument("--dr-level", type=float, default=0.0)
+    p.add_argument("--polish", action="store_true")
     args = p.parse_args()
 
     core = A32Sim2RealRLCore(
@@ -448,6 +466,7 @@ def main() -> None:
         episode_seconds=args.episode_seconds,
         goal_turns=args.goal_turns,
         dr_level=args.dr_level,
+        polish_mode=args.polish,
     )
     stdin = sys.stdin.buffer
     stdout = proto_out

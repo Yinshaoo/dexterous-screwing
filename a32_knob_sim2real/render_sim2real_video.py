@@ -68,6 +68,8 @@ def render_sim2real_video(
     n_clips = int(traces_npz["n_clips"])
 
     m = mujoco.MjModel.from_xml_path(meta["scene_xml"])
+    m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), 1280)
+    m.vis.global_.offheight = max(int(m.vis.global_.offheight), 720)
     d = mujoco.MjData(m)
     base_id = m.body("base_link").id
 

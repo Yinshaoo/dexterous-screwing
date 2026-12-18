@@ -76,6 +76,7 @@ class BinarySim2RealClient:
         episode_seconds: float = 20.0,
         goal_turns: float = 9.0,
         dr_level: float = 0.0,
+        polish: bool = False,
         wait_ready: bool = True,
     ):
         cmd = [
@@ -88,6 +89,8 @@ class BinarySim2RealClient:
             "--goal-turns", str(goal_turns),
             "--dr-level", str(dr_level),
         ]
+        if polish:
+            cmd.append("--polish")
         if gait_ref is not None:
             cmd.extend(["--gait-ref", str(gait_ref)])
         self.proc = subprocess.Popen(
@@ -171,6 +174,7 @@ class NewtonSim2RealVecEnv(VecEnv):
         episode_seconds: float = 20.0,
         goal_turns: float = 9.0,
         dr_level: float = 0.35,
+        polish: bool = False,
     ):
         obs_space = gym.spaces.Box(-20.0, 20.0, shape=(CRITIC_OBS_DIM,), dtype=np.float32)
         act_space = gym.spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
@@ -184,6 +188,7 @@ class NewtonSim2RealVecEnv(VecEnv):
             episode_seconds=episode_seconds,
             goal_turns=goal_turns,
             dr_level=dr_level,
+            polish=polish,
         )
         self._pending_actions: np.ndarray | None = None
 
@@ -384,6 +389,7 @@ class Sim2RealCurriculumCallback(BaseCallback):
         eval_every_updates: int,
         max_steps: int,
         goal_turns: float,
+        fixed_dr: float | None = None,
     ):
         super().__init__(verbose=0)
         self.raw_vec = raw_vec
@@ -396,6 +402,7 @@ class Sim2RealCurriculumCallback(BaseCallback):
         self.eval_every_updates = int(eval_every_updates)
         self.max_steps = int(max_steps)
         self.goal_turns = float(goal_turns)
+        self.fixed_dr = fixed_dr
         self.updates = 0
         self.best_score = -1e9
         self.best_qualified = False
@@ -410,6 +417,8 @@ class Sim2RealCurriculumCallback(BaseCallback):
         return True
 
     def _target_dr(self) -> float:
+        if self.fixed_dr is not None:
+            return float(self.fixed_dr)
         p = min(1.0, float(self.num_timesteps) / max(float(self.total_timesteps), 1.0))
         if p <= 0.12:
             return 0.30
@@ -459,30 +468,31 @@ class Sim2RealCurriculumCallback(BaseCallback):
             max_steps=self.max_steps,
         )
 
-        # Hardware-safe qualification gate!
+        # Hardware-safe qualification gate! (Uses true 3-finger torque share `min_tau_share >= 0.16` for staggered relay!)
         qualified = (
             ev_nom["pass_rate"] >= 0.99
-            and ev_dr1["pass_rate"] >= 0.75
-            and ev_nom["mean_pct_le_4N"] >= 0.90
-            and ev_dr1["mean_pct_le_4N"] >= 0.85
-            and ev_nom["mean_p90_f_n"] <= 4.0
-            and ev_dr1["mean_p90_f_n"] <= 4.2
-            and ev_nom["max_board_n"] < 0.5
-            and ev_dr1["max_board_n"] < 1.0
-            and ev_nom["mean_multi_frac"] >= 0.50
-            and ev_nom["mean_min_tau_share"] >= 0.12
+            and ev_dr1["pass_rate"] >= 0.91
+            and ev_nom["mean_pct_le_4N"] >= 0.92
+            and ev_dr1["mean_pct_le_4N"] >= 0.88
+            and ev_nom["mean_p90_f_n"] <= 3.9
+            and ev_dr1["mean_p90_f_n"] <= 4.1
+            and ev_nom["max_board_n"] < 0.2
+            and ev_dr1["max_board_n"] < 0.5
+            and ev_nom["mean_min_tau_share"] >= 0.16
             and ev_nom["mean_pad_frac"] >= 0.85
         )
         score = (
             (1000.0 if qualified else 0.0)
-            + 220.0 * ev_dr1["pass_rate"]
+            + 260.0 * ev_dr1["pass_rate"]
             + 120.0 * ev_nom["pass_rate"]
             + 18.0 * ev_dr1["mean_turns"]
-            + 1.6 * ev_dr1["mean_rpm"]
-            + 120.0 * min(ev_dr1["mean_pct_le_4N"], 0.98)
-            + 80.0 * min(ev_nom["mean_pct_le_4N"], 0.99)
-            - 40.0 * max(0.0, ev_dr1["mean_p90_f_n"] - 3.9)
-            - 25.0 * max(0.0, ev_dr1["max_board_n"] - 0.1)
+            + 0.8 * min(ev_dr1["mean_rpm"], 55.0)
+            + 240.0 * ev_dr1["mean_pct_le_4N"]
+            + 140.0 * ev_nom["mean_pct_le_4N"]
+            + 80.0 * ev_dr1["mean_sub_pct_le_4N"]
+            - 60.0 * max(0.0, ev_dr1["mean_p90_f_n"] - 3.7)
+            - 60.0 * max(0.0, ev_nom["mean_p90_f_n"] - 3.5)
+            - 35.0 * max(0.0, ev_dr1["max_board_n"] - 0.05)
         )
 
         elapsed = (time.time() - self.start_wall) / 60.0
@@ -604,46 +614,65 @@ def run_train(args: argparse.Namespace) -> None:
     n_steps = int(args.n_steps)
     max_steps = int(round(args.episode_seconds / 0.02))
 
+    init_dr = 1.0 if args.polish else 0.30
     raw_vec = NewtonSim2RealVecEnv(
         n_envs,
         args.scene_meta,
         seed=args.seed,
         episode_seconds=args.episode_seconds,
         goal_turns=args.goal_turns,
-        dr_level=0.30,
+        dr_level=init_dr,
+        polish=args.polish,
     )
-    vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
+    if args.init_vecnorm is not None:
+        vecnorm = VecNormalize.load(str(args.init_vecnorm), raw_vec)
+        vecnorm.training = True
+        vecnorm.norm_reward = True
+    else:
+        vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
     eval_workers = spawn_workers_parallel(
         min(12, n_envs),
         args.scene_meta,
         episode_seconds=args.episode_seconds,
         goal_turns=args.goal_turns,
         dr_level=0.0,
+        polish=args.polish,
     )
 
     try:
-        def lr_schedule(progress_remaining: float) -> float:
-            return float(3e-4 * (0.15 + 0.85 * progress_remaining))
+        base_lr = 1.2e-4 if args.polish else 3e-4
 
-        model = PPO(
-            AsymmetricActorCriticPolicy,
-            vecnorm,
-            learning_rate=lr_schedule,
-            n_steps=n_steps,
-            batch_size=512,
-            n_epochs=5,
-            gamma=0.992,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.002,
-            vf_coef=0.5,
-            max_grad_norm=0.5,
-            target_kl=0.03,
-            policy_kwargs={"pi_arch": (256, 256), "vf_arch": (256, 256), "log_std_init": -1.2},
-            device="cuda",
-            seed=args.seed,
-            verbose=0,
-        )
+        def lr_schedule(progress_remaining: float) -> float:
+            return float(base_lr * (0.15 + 0.85 * progress_remaining))
+
+        if args.init_model is not None:
+            model = PPO.load(str(args.init_model), env=vecnorm, device="cuda")
+            model.learning_rate = lr_schedule
+            model.lr_schedule = lr_schedule
+            model.ent_coef = 0.001 if args.polish else 0.002
+            model.target_kl = 0.025
+            with torch.no_grad():
+                model.policy.log_std.clamp_(-1.6, -1.0)
+        else:
+            model = PPO(
+                AsymmetricActorCriticPolicy,
+                vecnorm,
+                learning_rate=lr_schedule,
+                n_steps=n_steps,
+                batch_size=512,
+                n_epochs=5,
+                gamma=0.992,
+                gae_lambda=0.95,
+                clip_range=0.2,
+                ent_coef=0.002,
+                vf_coef=0.5,
+                max_grad_norm=0.5,
+                target_kl=0.03,
+                policy_kwargs={"pi_arch": (256, 256), "vf_arch": (256, 256), "log_std_init": -1.2},
+                device="cuda",
+                seed=args.seed,
+                verbose=0,
+            )
         verify_zero_privilege_leakage(model)
         model.set_logger(configure(str(out_dir / "tb"), ["csv"]))
 
@@ -677,8 +706,9 @@ def run_train(args: argparse.Namespace) -> None:
             eval_every_updates=args.eval_every_updates,
             max_steps=max_steps,
             goal_turns=args.goal_turns,
+            fixed_dr=(1.0 if args.polish else None),
         )
-        model.learn(total_timesteps=args.total_timesteps, callback=cb, progress_bar=False)
+        model.learn(total_timesteps=args.total_timesteps, callback=cb, reset_num_timesteps=True, progress_bar=False)
 
         # Final save & export best if never saved
         model.save(str(out_dir / "final_model.zip"))
@@ -707,6 +737,9 @@ def main() -> None:
     p.add_argument("--episode-seconds", type=float, default=20.0)
     p.add_argument("--goal-turns", type=float, default=9.0)
     p.add_argument("--eval-every-updates", type=int, default=8)
+    p.add_argument("--polish", action="store_true")
+    p.add_argument("--init-model", type=Path, default=None)
+    p.add_argument("--init-vecnorm", type=Path, default=None)
     args = p.parse_args()
     if args.mode == "smoke":
         run_smoke(args)

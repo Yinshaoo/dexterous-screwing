@@ -200,7 +200,9 @@ def build_fixed_wrist_scene(
         iterations="100",
     )
     ET.SubElement(root, "size", njmax="4000", nconmax="1200")
-    ET.SubElement(root, "visual").append(ET.Element("headlight", diffuse="0.65 0.65 0.65", ambient="0.32 0.32 0.32"))
+    vis_el = ET.SubElement(root, "visual")
+    ET.SubElement(vis_el, "headlight", diffuse="0.65 0.65 0.65", ambient="0.32 0.32 0.32")
+    ET.SubElement(vis_el, "global", offwidth="1280", offheight="720")
 
     default = ET.SubElement(root, "default")
     ET.SubElement(
