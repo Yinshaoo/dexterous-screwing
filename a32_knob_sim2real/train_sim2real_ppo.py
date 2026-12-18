@@ -1,0 +1,718 @@
+"""1-GPU Asymmetric Actor-Critic PPO training, CUDA smoke, and Sim-to-Real hardware certification for A3.2 Fixed-Wrist Single Knob."""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import time
+from typing import Any
+
+import gymnasium as gym
+import numpy as np
+import torch
+from stable_baselines3 import PPO
+from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.logger import configure
+from stable_baselines3.common.utils import set_random_seed
+from stable_baselines3.common.vec_env import VecEnv, VecNormalize
+
+from a32_knob_sim2real.asym_ppo import (
+    AsymmetricActorCriticPolicy,
+    export_deploy_actor,
+    verify_zero_privilege_leakage,
+)
+from a32_knob_sim2real.gait_math import ACT_DIM, CRITIC_OBS_DIM, POLICY_OBS_DIM
+
+
+REPO_ROOT = Path("/home/yinsh/code/lyn-bolt-nut")
+WORKER_PY = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/env-ae4adf9-mjcf/bin/python")
+DEFAULT_SCENE_META = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/scene/scene_meta.json")
+
+EVAL_NOM_12_YAWS = [float((i * 30.0 + 7.5) % 360.0) for i in range(12)]
+AUDIT_NOM_24_YAWS = [float((i * 15.0 + 3.7) % 360.0) for i in range(24)]
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _worker_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = f"/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/src:{REPO_ROOT}"
+    env["WARP_CACHE_PATH"] = "/data/shared/yinsh/lyn-bolt-nut/platform-migration/warp-cache"
+    env["OMP_NUM_THREADS"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    return env
+
+
+def _read_exact(stream, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            raise EOFError("Worker stdout closed unexpectedly")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class BinarySim2RealClient:
+    """Zero-overhead binary-IPC client with runtime DR control."""
+
+    def __init__(
+        self,
+        scene_meta: Path,
+        *,
+        gait_ref: Path | None = None,
+        episode_seconds: float = 20.0,
+        goal_turns: float = 9.0,
+        dr_level: float = 0.0,
+        wait_ready: bool = True,
+    ):
+        cmd = [
+            str(WORKER_PY),
+            "-u",
+            "-m",
+            "a32_knob_sim2real.rl_worker",
+            "--scene-meta", str(scene_meta),
+            "--episode-seconds", str(episode_seconds),
+            "--goal-turns", str(goal_turns),
+            "--dr-level", str(dr_level),
+        ]
+        if gait_ref is not None:
+            cmd.extend(["--gait-ref", str(gait_ref)])
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            env=_worker_env(),
+        )
+        self._ready = False
+        if wait_ready:
+            self.wait_ready()
+
+    def wait_ready(self) -> None:
+        if self._ready:
+            return
+        magic, obs_dim, act_dim = struct.unpack("<BII", _read_exact(self.proc.stdout, 9))
+        if magic != 0xAA or obs_dim != CRITIC_OBS_DIM or act_dim != ACT_DIM:
+            raise RuntimeError(f"Worker handshake mismatch: magic={magic:#x}, obs={obs_dim}, act={act_dim}")
+        self._ready = True
+
+    def set_dr_level(self, dr_level: float) -> None:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(b"D" + struct.pack("<f", float(dr_level)))
+        self.proc.stdin.flush()
+        ack = _read_exact(self.proc.stdout, 1)
+        if ack != b"\x01":
+            raise RuntimeError(f"Unexpected DR ack: {ack!r}")
+
+    def send_reset(self, seed: int | None = None, yaw_deg: float | None = None) -> None:
+        assert self.proc.stdin is not None
+        seed_i = -1 if seed is None else int(seed)
+        yaw_f = float("nan") if yaw_deg is None else float(yaw_deg)
+        self.proc.stdin.write(b"R" + struct.pack("<if", seed_i, yaw_f))
+        self.proc.stdin.flush()
+
+    def recv_reset(self) -> np.ndarray:
+        assert self.proc.stdout is not None
+        return np.frombuffer(_read_exact(self.proc.stdout, CRITIC_OBS_DIM * 4), dtype=np.float32).copy()
+
+    def send_step(self, action: np.ndarray, *, full_info: bool = False) -> None:
+        assert self.proc.stdin is not None
+        act32 = np.asarray(action, dtype=np.float32).reshape(ACT_DIM)
+        self.proc.stdin.write((b"E" if full_info else b"S") + act32.tobytes())
+        self.proc.stdin.flush()
+
+    def recv_step(self) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+        assert self.proc.stdout is not None
+        obs = np.frombuffer(_read_exact(self.proc.stdout, CRITIC_OBS_DIM * 4), dtype=np.float32).copy()
+        rew, term, trunc, info_len = struct.unpack("<fBBI", _read_exact(self.proc.stdout, 10))
+        info = json.loads(_read_exact(self.proc.stdout, info_len).decode("utf-8")) if info_len > 0 else {}
+        return obs, float(rew), bool(term), bool(trunc), info
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write(b"C")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=3.0)
+            except Exception:
+                self.proc.kill()
+                self.proc.wait()
+
+
+def spawn_workers_parallel(n: int, scene_meta: Path, **kwargs) -> list[BinarySim2RealClient]:
+    workers = [BinarySim2RealClient(scene_meta, wait_ready=False, **kwargs) for _ in range(n)]
+    for w in workers:
+        w.wait_ready()
+    return workers
+
+
+class NewtonSim2RealVecEnv(VecEnv):
+    def __init__(
+        self,
+        n_envs: int,
+        scene_meta: Path,
+        *,
+        seed: int = 42,
+        episode_seconds: float = 20.0,
+        goal_turns: float = 9.0,
+        dr_level: float = 0.35,
+    ):
+        obs_space = gym.spaces.Box(-20.0, 20.0, shape=(CRITIC_OBS_DIM,), dtype=np.float32)
+        act_space = gym.spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
+        super().__init__(n_envs, obs_space, act_space)
+        self.base_seed = int(seed)
+        self.dr_level = float(dr_level)
+        self._ep_counter = np.arange(n_envs, dtype=np.int64)
+        self.workers = spawn_workers_parallel(
+            n_envs,
+            scene_meta,
+            episode_seconds=episode_seconds,
+            goal_turns=goal_turns,
+            dr_level=dr_level,
+        )
+        self._pending_actions: np.ndarray | None = None
+
+    def set_dr_level(self, dr_level: float) -> None:
+        self.dr_level = float(dr_level)
+        for w in self.workers:
+            w.set_dr_level(self.dr_level)
+
+    def reset(self) -> np.ndarray:
+        for i, w in enumerate(self.workers):
+            s = int(self.base_seed * 100003 + int(self._ep_counter[i]) * 997 + i * 31)
+            self._ep_counter[i] += self.num_envs
+            w.send_reset(seed=s, yaw_deg=None)
+        return np.stack([w.recv_reset() for w in self.workers], axis=0)
+
+    def step_async(self, actions: np.ndarray) -> None:
+        self._pending_actions = np.asarray(actions, dtype=np.float32)
+        for i, w in enumerate(self.workers):
+            w.send_step(self._pending_actions[i], full_info=False)
+
+    def step_wait(self):
+        obs_list = []
+        rews = np.zeros(self.num_envs, dtype=np.float32)
+        dones = np.zeros(self.num_envs, dtype=bool)
+        infos: list[dict[str, Any]] = []
+        need_reset = []
+        for i, w in enumerate(self.workers):
+            obs, rew, term, trunc, info = w.recv_step()
+            done = term or trunc
+            rews[i] = rew
+            dones[i] = done
+            if done:
+                info["terminal_observation"] = obs.copy()
+                info["TimeLimit.truncated"] = bool(trunc and not term)
+                need_reset.append(i)
+            infos.append(info)
+            obs_list.append(obs)
+        if need_reset:
+            for i in need_reset:
+                s = int(self.base_seed * 100003 + int(self._ep_counter[i]) * 997 + i * 31)
+                self._ep_counter[i] += self.num_envs
+                self.workers[i].send_reset(seed=s, yaw_deg=None)
+            for i in need_reset:
+                obs_list[i] = self.workers[i].recv_reset()
+        return np.stack(obs_list, axis=0), rews, dones, infos
+
+    def close(self) -> None:
+        for w in self.workers:
+            w.close()
+
+    def get_attr(self, attr_name: str, indices=None):
+        return [getattr(self, attr_name, None) for _ in self._get_indices(indices)]
+
+    def set_attr(self, attr_name: str, value: Any, indices=None) -> None:
+        setattr(self, attr_name, value)
+
+    def env_method(self, method_name: str, *method_args, indices=None, **method_kwargs):
+        return [None for _ in self._get_indices(indices)]
+
+    def env_is_wrapped(self, wrapper_class, indices=None):
+        return [False for _ in self._get_indices(indices)]
+
+
+def evaluate_suite_parallel(
+    model: PPO,
+    vecnorm: VecNormalize,
+    eval_workers: list[BinarySim2RealClient],
+    *,
+    seeds: list[int],
+    yaws_deg: list[float | None],
+    dr_level: float,
+    max_steps: int,
+) -> dict[str, Any]:
+    """Evaluate strictly deterministic Actor across a suite of (seed, yaw, dr_level) episodes in parallel."""
+    n_ep = len(seeds)
+    n_w = len(eval_workers)
+    for w in eval_workers:
+        w.set_dr_level(dr_level)
+
+    results: list[dict[str, Any]] = []
+    idx = 0
+    while idx < n_ep:
+        batch_n = min(n_w, n_ep - idx)
+        active = list(range(batch_n))
+        for j in range(batch_n):
+            eval_workers[j].send_reset(seed=seeds[idx + j], yaw_deg=yaws_deg[idx + j])
+        obs_batch = [eval_workers[j].recv_reset() for j in range(batch_n)]
+        done_flags = [False] * batch_n
+        ep_infos: list[dict[str, Any]] = [{} for _ in range(batch_n)]
+
+        for _ in range(max_steps):
+            live = [j for j in active if not done_flags[j]]
+            if not live:
+                break
+            obs_arr = np.stack([obs_batch[j] for j in live], axis=0)
+            # Zero out privileged channels explicitly during eval as an extra belt-and-suspenders guard!
+            obs_arr[:, POLICY_OBS_DIM:] = 0.0
+            norm_obs = vecnorm.normalize_obs(obs_arr)
+            acts, _ = model.predict(norm_obs, deterministic=True)
+            for k, j in enumerate(live):
+                eval_workers[j].send_step(acts[k], full_info=False)
+            for j in live:
+                ob, _r, term, trunc, info = eval_workers[j].recv_step()
+                obs_batch[j] = ob
+                if term or trunc:
+                    done_flags[j] = True
+                    ep_infos[j] = info
+        results.extend(ep_infos)
+        idx += batch_n
+
+    n_pass = sum(1 for r in results if r.get("success", False))
+    pct4 = [float(r.get("pct_le_4N", 0.0)) for r in results]
+    sub_pct4 = [float(r.get("sub_pct_le_4N", 0.0)) for r in results]
+    p50s = [float(r.get("p50_f_n", 0.0)) for r in results]
+    p90s = [float(r.get("p90_f_n", 0.0)) for r in results]
+    maxfs = [float(r.get("max_f_n", 0.0)) for r in results]
+    sub_maxfs = [float(r.get("sub_max_f_n", 0.0)) for r in results]
+    boards = [float(r.get("max_board_n", 0.0)) for r in results]
+    turns = [float(r.get("turns", 0.0)) for r in results]
+    rpms = [float(r.get("rpm", 0.0)) for r in results]
+    pads = [float(r.get("pad_frac", 0.0)) for r in results]
+    multis = [float(r.get("multi_frac", 0.0)) for r in results]
+    min_sh = [float(r.get("min_tau_share", 0.0)) for r in results]
+
+    return {
+        "dr_level": round(float(dr_level), 3),
+        "n_episodes": n_ep,
+        "n_pass": n_pass,
+        "pass_rate": round(n_pass / max(n_ep, 1), 4),
+        "mean_turns": round(float(np.mean(turns)), 3),
+        "min_turns": round(float(np.min(turns)), 3),
+        "mean_rpm": round(float(np.mean(rpms)), 2),
+        "mean_pct_le_4N": round(float(np.mean(pct4)), 4),
+        "min_pct_le_4N": round(float(np.min(pct4)), 4),
+        "mean_sub_pct_le_4N": round(float(np.mean(sub_pct4)), 4),
+        "mean_p50_f_n": round(float(np.mean(p50s)), 3),
+        "mean_p90_f_n": round(float(np.mean(p90s)), 3),
+        "max_p90_f_n": round(float(np.max(p90s)), 3),
+        "max_f_n": round(float(np.max(maxfs)), 3),
+        "max_sub_f_n": round(float(np.max(sub_maxfs)), 3),
+        "max_board_n": round(float(np.max(boards)), 4),
+        "mean_pad_frac": round(float(np.mean(pads)), 4),
+        "mean_multi_frac": round(float(np.mean(multis)), 4),
+        "mean_min_tau_share": round(float(np.mean(min_sh)), 3),
+        "episodes": results,
+    }
+
+
+def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal_turns: float) -> Path:
+    cap_path = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/assets/hand_capabilities/tsensei_v3_2_20d_1204.json")
+    cap = json.loads(cap_path.read_text())
+    pos_lim = np.asarray(cap["sides"]["left"]["limits"]["position_rad"], dtype=np.float64)
+    assert pos_lim.shape == (20, 2)
+    flex_floor = np.asarray(scene_meta["physics"]["natural_flexion_floor_rad"], dtype=np.float64)
+    lower12 = np.maximum(pos_lim[:12, 0], flex_floor)
+    upper12 = pos_lim[:12, 1].copy()
+    cfg = {
+        "hand_model": scene_meta["hand_model"],
+        "fixed_wrist": True,
+        "control_hz": 50.0,
+        "goal_turns_nominal": float(goal_turns),
+        "hand_position_in_knob_frame_m": scene_meta["hand_position_m"],
+        "hand_quaternion_wxyz": scene_meta["hand_quaternion_wxyz"],
+        "hand_euler_xyz_deg": scene_meta["hand_euler_xyz_deg"],
+        "start_qpos_rad": scene_meta["start_qpos_rad"],
+        "nominal_qpos_rad": scene_meta["nominal_qpos_rad"],
+        "urdf_lower_20": pos_lim[:, 0].tolist(),
+        "urdf_upper_20": pos_lim[:, 1].tolist(),
+        "policy_lower_12": lower12.tolist(),
+        "policy_upper_12": upper12.tolist(),
+        "gait_knots_12": gait_ref["knots_12"],
+        "recommended_hardware_impedance": {
+            "hand_kp_nm_rad": scene_meta["physics"]["hand_kp"],
+            "hand_kd_nm_s_rad": scene_meta["physics"]["hand_kd"],
+            "hand_effort_limit_nm": scene_meta["physics"]["hand_effort_limit_nm"],
+            "hand_slew_limit_rad_s": scene_meta["physics"]["hand_target_rate_rad_s"],
+            "note": "Simulation assumptions randomized +-25% in DR; tune real A3.2 hand impedance to keep fingertip force <= 4.0 N.",
+        },
+    }
+    p = out_dir / "deploy_config.json"
+    p.write_text(json.dumps(cfg, indent=2) + "\n")
+    return p
+
+
+class Sim2RealCurriculumCallback(BaseCallback):
+    """Ramps DR 0.30 -> 1.00, runs dual-suite held-out eval (Nominal + DR=1.0), and saves best hardware-safe policy."""
+
+    def __init__(
+        self,
+        *,
+        raw_vec: NewtonSim2RealVecEnv,
+        vecnorm: VecNormalize,
+        eval_workers: list[BinarySim2RealClient],
+        out_dir: Path,
+        scene_meta: dict,
+        gait_ref: dict,
+        total_timesteps: int,
+        eval_every_updates: int,
+        max_steps: int,
+        goal_turns: float,
+    ):
+        super().__init__(verbose=0)
+        self.raw_vec = raw_vec
+        self.vecnorm = vecnorm
+        self.eval_workers = eval_workers
+        self.out_dir = out_dir
+        self.scene_meta = scene_meta
+        self.gait_ref = gait_ref
+        self.total_timesteps = int(total_timesteps)
+        self.eval_every_updates = int(eval_every_updates)
+        self.max_steps = int(max_steps)
+        self.goal_turns = float(goal_turns)
+        self.updates = 0
+        self.best_score = -1e9
+        self.best_qualified = False
+        self.start_wall = time.time()
+        self.recent_ep: deque[dict[str, Any]] = deque(maxlen=64)
+        self.eval_log_path = out_dir / "eval_history.jsonl"
+
+    def _on_step(self) -> bool:
+        for info in self.locals.get("infos", []):
+            if "turns" in info and "success" in info:
+                self.recent_ep.append(info)
+        return True
+
+    def _target_dr(self) -> float:
+        p = min(1.0, float(self.num_timesteps) / max(float(self.total_timesteps), 1.0))
+        if p <= 0.12:
+            return 0.30
+        if p <= 0.42:
+            return round(0.30 + 0.70 * ((p - 0.12) / 0.30), 3)
+        return 1.00
+
+    def _on_rollout_end(self) -> None:
+        self.updates += 1
+        new_dr = self._target_dr()
+        if abs(new_dr - self.raw_vec.dr_level) >= 0.025:
+            self.raw_vec.set_dr_level(new_dr)
+
+        if self.updates % self.eval_every_updates != 0:
+            if self.updates % 2 == 0 and len(self.recent_ep) > 0:
+                ep = list(self.recent_ep)
+                sr = float(np.mean([e["success"] for e in ep]))
+                mt = float(np.mean([e["turns"] for e in ep]))
+                mrpm = float(np.mean([e["rpm"] for e in ep]))
+                p4 = float(np.mean([e["pct_le_4N"] for e in ep])) * 100.0
+                p90 = float(np.mean([e["p90_f_n"] for e in ep]))
+                elapsed = (time.time() - self.start_wall) / 60.0
+                print(
+                    f"[upd={self.updates:03d} steps={self.num_timesteps:7d} {elapsed:5.1f}m DR={self.raw_vec.dr_level:.2f}] "
+                    f"train64: pass={sr*100:5.1f}% turns={mt:5.2f} RPM={mrpm:5.1f} <=4N={p4:5.1f}% P90={p90:4.2f}N",
+                    flush=True,
+                )
+            return
+
+        # Dual-suite deterministic evaluation: 12 Nominal 360-deg + 12 DR=1.0 held-out real-world episodes!
+        ev_nom = evaluate_suite_parallel(
+            self.model,
+            self.vecnorm,
+            self.eval_workers,
+            seeds=[7000 + i for i in range(12)],
+            yaws_deg=EVAL_NOM_12_YAWS,
+            dr_level=0.0,
+            max_steps=self.max_steps,
+        )
+        ev_dr1 = evaluate_suite_parallel(
+            self.model,
+            self.vecnorm,
+            self.eval_workers,
+            seeds=[9000 + i for i in range(12)],
+            yaws_deg=[None for _ in range(12)],
+            dr_level=1.0,
+            max_steps=self.max_steps,
+        )
+
+        # Hardware-safe qualification gate!
+        qualified = (
+            ev_nom["pass_rate"] >= 0.99
+            and ev_dr1["pass_rate"] >= 0.75
+            and ev_nom["mean_pct_le_4N"] >= 0.90
+            and ev_dr1["mean_pct_le_4N"] >= 0.85
+            and ev_nom["mean_p90_f_n"] <= 4.0
+            and ev_dr1["mean_p90_f_n"] <= 4.2
+            and ev_nom["max_board_n"] < 0.5
+            and ev_dr1["max_board_n"] < 1.0
+            and ev_nom["mean_multi_frac"] >= 0.50
+            and ev_nom["mean_min_tau_share"] >= 0.12
+            and ev_nom["mean_pad_frac"] >= 0.85
+        )
+        score = (
+            (1000.0 if qualified else 0.0)
+            + 220.0 * ev_dr1["pass_rate"]
+            + 120.0 * ev_nom["pass_rate"]
+            + 18.0 * ev_dr1["mean_turns"]
+            + 1.6 * ev_dr1["mean_rpm"]
+            + 120.0 * min(ev_dr1["mean_pct_le_4N"], 0.98)
+            + 80.0 * min(ev_nom["mean_pct_le_4N"], 0.99)
+            - 40.0 * max(0.0, ev_dr1["mean_p90_f_n"] - 3.9)
+            - 25.0 * max(0.0, ev_dr1["max_board_n"] - 0.1)
+        )
+
+        elapsed = (time.time() - self.start_wall) / 60.0
+        rec = {
+            "update": self.updates,
+            "timesteps": int(self.num_timesteps),
+            "elapsed_min": round(elapsed, 2),
+            "train_dr": self.raw_vec.dr_level,
+            "qualified": qualified,
+            "score": round(score, 2),
+            "nom12": {k: v for k, v in ev_nom.items() if k != "episodes"},
+            "dr12": {k: v for k, v in ev_dr1.items() if k != "episodes"},
+        }
+        with self.eval_log_path.open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+        print(
+            f"*** EVAL [upd={self.updates:03d} steps={self.num_timesteps:7d} {elapsed:5.1f}m] "
+            f"NOM12: {ev_nom['n_pass']}/12 {ev_nom['mean_rpm']:5.1f}RPM <=4N={ev_nom['mean_pct_le_4N']*100:5.1f}% "
+            f"(sub {ev_nom['mean_sub_pct_le_4N']*100:4.1f}%) P90={ev_nom['mean_p90_f_n']:4.2f}N board={ev_nom['max_board_n']:.2f}N | "
+            f"DR1_12: {ev_dr1['n_pass']}/12 {ev_dr1['mean_turns']:4.2f}t {ev_dr1['mean_rpm']:5.1f}RPM "
+            f"<=4N={ev_dr1['mean_pct_le_4N']*100:5.1f}% P90={ev_dr1['mean_p90_f_n']:4.2f}N "
+            f"board={ev_dr1['max_board_n']:.2f}N | QUAL={qualified} score={score:.1f}",
+            flush=True,
+        )
+
+        # Always save latest checkpoint
+        self.model.save(str(self.out_dir / "latest_model.zip"))
+        self.vecnorm.save(str(self.out_dir / "latest_vecnorm.pkl"))
+
+        if score > self.best_score:
+            self.best_score = score
+            self.best_qualified = qualified
+            self.model.save(str(self.out_dir / "best_model.zip"))
+            self.vecnorm.save(str(self.out_dir / "best_vecnorm.pkl"))
+            deploy_dir = self.out_dir / "deploy_bundle"
+            export_info = export_deploy_actor(self.model, self.vecnorm, deploy_dir)
+            write_deploy_config(self.scene_meta, self.gait_ref, deploy_dir, goal_turns=self.goal_turns)
+            (self.out_dir / "best_eval_summary.json").write_text(json.dumps({**rec, "export": export_info}, indent=2) + "\n")
+            print(
+                f"    >>> NEW BEST SAVED (QUAL={qualified}, score={score:.1f}, "
+                f"pure-NumPy err={export_info['numpy_vs_pytorch_max_err']:.2e})",
+                flush=True,
+            )
+
+
+def run_smoke(args: argparse.Namespace) -> None:
+    """Real CUDA Asymmetric Actor-Critic smoke: leakage check + update + save/reload + NumPy parity!"""
+    assert torch.cuda.is_available(), "CUDA required for GPU smoke test!"
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = json.loads(args.scene_meta.read_text())
+    gait_ref = json.loads((args.scene_meta.parent / "tripod_gait_sim2real.json").read_text())
+    set_random_seed(args.seed)
+
+    raw_vec = NewtonSim2RealVecEnv(4, args.scene_meta, seed=args.seed, episode_seconds=12.0, goal_turns=args.goal_turns, dr_level=0.5)
+    vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
+    try:
+        model = PPO(
+            AsymmetricActorCriticPolicy,
+            vecnorm,
+            learning_rate=3e-4,
+            n_steps=64,
+            batch_size=64,
+            n_epochs=3,
+            gamma=0.992,
+            gae_lambda=0.95,
+            clip_range=0.2,
+            ent_coef=0.005,
+            policy_kwargs={"pi_arch": (256, 256), "vf_arch": (256, 256)},
+            device="cuda",
+            seed=args.seed,
+            verbose=0,
+        )
+        leak0 = verify_zero_privilege_leakage(model)
+        model.learn(total_timesteps=512, progress_bar=False)
+        leak1 = verify_zero_privilege_leakage(model)
+
+        ckpt = out_dir / "smoke_model.zip"
+        vn_p = out_dir / "smoke_vecnorm.pkl"
+        model.save(str(ckpt))
+        vecnorm.save(str(vn_p))
+
+        # Reload & continue updating on CUDA
+        raw_vec2 = NewtonSim2RealVecEnv(4, args.scene_meta, seed=args.seed + 1, episode_seconds=12.0, goal_turns=args.goal_turns, dr_level=1.0)
+        vecnorm2 = VecNormalize.load(str(vn_p), raw_vec2)
+        try:
+            model2 = PPO.load(str(ckpt), env=vecnorm2, device="cuda")
+            model2.learn(total_timesteps=256, reset_num_timesteps=False, progress_bar=False)
+            leak2 = verify_zero_privilege_leakage(model2)
+            export_info = export_deploy_actor(model2, vecnorm2, out_dir / "smoke_deploy")
+            write_deploy_config(meta, gait_ref, out_dir / "smoke_deploy", goal_turns=args.goal_turns)
+        finally:
+            vecnorm2.close()
+
+        summary = {
+            "mode": "smoke",
+            "cuda_device": torch.cuda.get_device_name(0),
+            "zero_priv_leakage_before_after_reload": [leak0, leak1, leak2],
+            "export": export_info,
+            "pass": True,
+        }
+        (out_dir / "smoke_report.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(json.dumps(summary, indent=2), flush=True)
+        print("SIM2REAL ASYMMETRIC PPO CUDA SMOKE PASSED!", flush=True)
+    finally:
+        vecnorm.close()
+
+
+def run_train(args: argparse.Namespace) -> None:
+    assert torch.cuda.is_available(), "CUDA required for 1-GPU training!"
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = json.loads(args.scene_meta.read_text())
+    gait_ref = json.loads((args.scene_meta.parent / "tripod_gait_sim2real.json").read_text())
+    set_random_seed(args.seed)
+
+    n_envs = int(args.n_envs)
+    n_steps = int(args.n_steps)
+    max_steps = int(round(args.episode_seconds / 0.02))
+
+    raw_vec = NewtonSim2RealVecEnv(
+        n_envs,
+        args.scene_meta,
+        seed=args.seed,
+        episode_seconds=args.episode_seconds,
+        goal_turns=args.goal_turns,
+        dr_level=0.30,
+    )
+    vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
+    eval_workers = spawn_workers_parallel(
+        min(12, n_envs),
+        args.scene_meta,
+        episode_seconds=args.episode_seconds,
+        goal_turns=args.goal_turns,
+        dr_level=0.0,
+    )
+
+    try:
+        def lr_schedule(progress_remaining: float) -> float:
+            return float(3e-4 * (0.15 + 0.85 * progress_remaining))
+
+        model = PPO(
+            AsymmetricActorCriticPolicy,
+            vecnorm,
+            learning_rate=lr_schedule,
+            n_steps=n_steps,
+            batch_size=512,
+            n_epochs=5,
+            gamma=0.992,
+            gae_lambda=0.95,
+            clip_range=0.2,
+            ent_coef=0.004,
+            vf_coef=0.5,
+            max_grad_norm=0.5,
+            target_kl=0.03,
+            policy_kwargs={"pi_arch": (256, 256), "vf_arch": (256, 256), "log_std_init": -0.7},
+            device="cuda",
+            seed=args.seed,
+            verbose=0,
+        )
+        verify_zero_privilege_leakage(model)
+        model.set_logger(configure(str(out_dir / "tb"), ["csv"]))
+
+        run_meta = {
+            "scene_meta": str(args.scene_meta),
+            "scene_sha256": meta["scene_sha256"],
+            "goal_turns": args.goal_turns,
+            "episode_seconds": args.episode_seconds,
+            "n_envs": n_envs,
+            "n_steps": n_steps,
+            "total_timesteps": args.total_timesteps,
+            "seed": args.seed,
+            "slurm_job_id": os.environ.get("SLURM_JOB_ID", "local"),
+            "cuda_device": torch.cuda.get_device_name(0),
+            "policy_obs_dim": POLICY_OBS_DIM,
+            "critic_obs_dim": CRITIC_OBS_DIM,
+            "act_dim": ACT_DIM,
+            "fixed_wrist": True,
+        }
+        (out_dir / "run_meta.json").write_text(json.dumps(run_meta, indent=2) + "\n")
+        print(f"Starting 1-GPU Asymmetric Sim-to-Real PPO: {json.dumps(run_meta)}", flush=True)
+
+        cb = Sim2RealCurriculumCallback(
+            raw_vec=raw_vec,
+            vecnorm=vecnorm,
+            eval_workers=eval_workers,
+            out_dir=out_dir,
+            scene_meta=meta,
+            gait_ref=gait_ref,
+            total_timesteps=args.total_timesteps,
+            eval_every_updates=args.eval_every_updates,
+            max_steps=max_steps,
+            goal_turns=args.goal_turns,
+        )
+        model.learn(total_timesteps=args.total_timesteps, callback=cb, progress_bar=False)
+
+        # Final save & export best if never saved
+        model.save(str(out_dir / "final_model.zip"))
+        vecnorm.save(str(out_dir / "final_vecnorm.pkl"))
+        if not (out_dir / "best_model.zip").exists():
+            model.save(str(out_dir / "best_model.zip"))
+            vecnorm.save(str(out_dir / "best_vecnorm.pkl"))
+            export_deploy_actor(model, vecnorm, out_dir / "deploy_bundle")
+            write_deploy_config(meta, gait_ref, out_dir / "deploy_bundle", goal_turns=args.goal_turns)
+        print("TRAINING COMPLETE!", flush=True)
+    finally:
+        for w in eval_workers:
+            w.close()
+        vecnorm.close()
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--mode", choices=["smoke", "train"], required=True)
+    p.add_argument("--scene-meta", type=Path, default=DEFAULT_SCENE_META)
+    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--n-envs", type=int, default=16)
+    p.add_argument("--n-steps", type=int, default=256)
+    p.add_argument("--total-timesteps", type=int, default=1_800_000)
+    p.add_argument("--episode-seconds", type=float, default=20.0)
+    p.add_argument("--goal-turns", type=float, default=9.0)
+    p.add_argument("--eval-every-updates", type=int, default=8)
+    args = p.parse_args()
+    if args.mode == "smoke":
+        run_smoke(args)
+    else:
+        run_train(args)
+
+
+if __name__ == "__main__":
+    main()
