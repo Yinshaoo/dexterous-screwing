@@ -24,6 +24,6 @@ OUT_DIR="/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/pp
   --n-envs 16 \
   --n-steps 256 \
   --total-timesteps 1600000 \
-  --episode-seconds 18.0 \
+  --episode-seconds 20.0 \
   --goal-turns "${GOAL_TURNS:-9.0}" \
   --eval-every-updates 10

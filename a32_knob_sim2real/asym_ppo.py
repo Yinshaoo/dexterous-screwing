@@ -10,6 +10,7 @@ Architecture guarantee (cryptographically auditable):
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -111,8 +112,8 @@ class StandaloneActorModule(nn.Module):
         self.register_buffer("obs_mean", torch.as_tensor(obs_mean[:POLICY_OBS_DIM], dtype=torch.float32))
         self.register_buffer("obs_inv_std", torch.as_tensor(1.0 / np.sqrt(obs_var[:POLICY_OBS_DIM] + eps), dtype=torch.float32))
         self.clip_obs = float(clip_obs)
-        self.policy_net = policy.mlp_extractor.policy_net
-        self.action_net = policy.action_net
+        self.policy_net = copy.deepcopy(policy.mlp_extractor.policy_net).cpu().eval()
+        self.action_net = copy.deepcopy(policy.action_net).cpu().eval()
 
     def forward(self, proprio_obs: torch.Tensor) -> torch.Tensor:
         x = torch.clamp((proprio_obs - self.obs_mean) * self.obs_inv_std, -self.clip_obs, self.clip_obs)
@@ -194,8 +195,8 @@ def export_deploy_actor(
         "torchscript_path": None,
     }
 
-    # Export TorchScript (always available in PyTorch) and ONNX (if onnx installed)
-    standalone = StandaloneActorModule(policy, obs_mean, obs_var, eps, clip_obs).cpu().eval()
+    # Export TorchScript (on deepcopy so live CUDA training policy is NEVER moved off GPU!)
+    standalone = StandaloneActorModule(policy, obs_mean, obs_var, eps, clip_obs)
     dummy = torch.zeros((1, POLICY_OBS_DIM), dtype=torch.float32)
     ts_path = out_dir / "actor_policy_torchscript.pt"
     traced = torch.jit.trace(standalone, dummy)

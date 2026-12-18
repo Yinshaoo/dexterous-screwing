@@ -16,10 +16,10 @@ CONTROL_DT = 1.0 / CONTROL_HZ
 ACT_DIM = 13               # 12D active finger (Thumb/Index/Middle) smooth residual + 1D gait cadence
 RES_SCALE_RAD = 0.28       # bounded residual joint offset (+-0.28 rad) around gentle tripod gait
 RES_ALPHA = 0.45           # smooth low-pass residual filter at 50 Hz (hardware-friendly, zero chatter)
-BASE_FREQ_HZ = 1.20        # nominal cadence (1.20 Hz -> gentle ~35-55 RPM under <= 4 N)
-FREQ_SPAN_HZ = 0.90        # cadence modulation span -> [0.55, 2.10] Hz
+BASE_FREQ_HZ = 1.60        # nominal cadence (1.60 Hz -> smooth gentle start)
+FREQ_SPAN_HZ = 1.60        # cadence modulation span -> [0.55, 3.20] Hz (unlocks 35-65 RPM under <= 4 N!)
 MIN_FREQ_HZ = 0.55
-MAX_FREQ_HZ = 2.10
+MAX_FREQ_HZ = 3.20
 BLEND_STEPS = 16           # 0.32 s smooth cosine close-in from wide safe pre-approach q_start onto knob
 
 # Pure-Proprioception Actor Observation layout (ZERO simulator-only / privileged channels!)
