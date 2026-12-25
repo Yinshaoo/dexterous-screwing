@@ -266,11 +266,16 @@ def write_reorient_deploy_config(scene_meta: dict[str, Any], out_dir: Path, *, s
 
 
 def create_code_snapshot(out_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
-    """Create a lightweight immutable source snapshot of Demo 1 + shared hand/SDK modules inside `out_dir`."""
+    """Create a self-contained immutable source snapshot of Demo 1 + shared hand/SDK modules inside `out_dir`."""
     snap_dir = out_dir / "code_snapshot"
     if snap_dir.exists():
         shutil.rmtree(snap_dir)
-    for rel in ("a32_screwdriver_reorient", "a32_knob_sim2real/hand_v12.py", "a32_knob_sim2real/sdk_v2.py"):
+    for rel in (
+        "a32_screwdriver_reorient",
+        "a32_knob_sim2real/__init__.py",
+        "a32_knob_sim2real/hand_v12.py",
+        "a32_knob_sim2real/sdk_v2.py",
+    ):
         src = repo_root / rel
         dst = snap_dir / rel
         if src.is_dir():
@@ -281,10 +286,10 @@ def create_code_snapshot(out_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
     return snap_dir
 
 
-def _worker_env() -> dict[str, str]:
+def _worker_env(pythonpath_root: Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["DATA_ROOT"] = str(DATA_ROOT)
-    env["PYTHONPATH"] = str(REPO_ROOT)
+    env["PYTHONPATH"] = str((pythonpath_root or REPO_ROOT).resolve())
     env["WARP_CACHE_PATH"] = str(DATA_ROOT / "platform-migration" / "warp-cache")
     env["OMP_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
@@ -313,8 +318,10 @@ class BinaryReorientClient:
         stage_mode: str = "full",
         episode_seconds: float = 12.0,
         dr_level: float = 0.0,
+        pythonpath_root: Path | None = None,
         wait_ready: bool = True,
     ):
+        self.pythonpath_root = (pythonpath_root or REPO_ROOT).resolve()
         cmd = [
             str(WORKER_PY),
             "-u",
@@ -329,19 +336,33 @@ class BinaryReorientClient:
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             bufsize=0,
-            env=_worker_env(),
+            env=_worker_env(self.pythonpath_root),
         )
         self._ready = False
         if wait_ready:
             self.wait_ready()
 
+    def _stderr_snippet(self) -> str:
+        if self.proc.stderr is None or self.proc.stderr.closed:
+            return ""
+        try:
+            if self.proc.poll() is not None:
+                return self.proc.stderr.read().decode("utf-8", errors="replace")[-2000:]
+        except Exception:
+            pass
+        return ""
+
     def wait_ready(self) -> None:
         if self._ready:
             return
         assert self.proc.stdout is not None
-        magic, obs_dim, act_dim = struct.unpack("<BII", _read_exact(self.proc.stdout, 9))
+        try:
+            magic, obs_dim, act_dim = struct.unpack("<BII", _read_exact(self.proc.stdout, 9))
+        except Exception as exc:
+            self.proc.wait(timeout=2.0)
+            raise RuntimeError(f"Reorient worker failed during startup: {exc}\n--- worker stderr ---\n{self._stderr_snippet()}") from exc
         if magic != IPC_MAGIC or obs_dim != CRITIC_OBS_DIM or act_dim != ACT_DIM:
             raise RuntimeError(f"Worker handshake mismatch: magic={magic:#x}, obs={obs_dim}, act={act_dim}")
         self._ready = True
@@ -395,7 +416,7 @@ class BinaryReorientClient:
                     self.proc.kill()
                     self.proc.wait()
         finally:
-            for stream in (self.proc.stdin, self.proc.stdout):
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
                 if stream is not None and not stream.closed:
                     try:
                         stream.close()
@@ -415,14 +436,23 @@ class NewtonReorientVecEnv(VecEnv):
         stage_mode: str = "full",
         episode_seconds: float = 12.0,
         dr_level: float = 0.0,
+        pythonpath_root: Path | None = None,
     ):
         obs_space = gym.spaces.Box(-20.0, 20.0, shape=(CRITIC_OBS_DIM,), dtype=np.float32)
         act_space = gym.spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
         super().__init__(num_envs, obs_space, act_space)
         self.dr_level = float(dr_level)
         self._seed = int(seed)
+        self.pythonpath_root = (pythonpath_root or REPO_ROOT).resolve()
         self.workers = [
-            BinaryReorientClient(scene_meta, stage_mode=stage_mode, episode_seconds=episode_seconds, dr_level=dr_level, wait_ready=False)
+            BinaryReorientClient(
+                scene_meta,
+                stage_mode=stage_mode,
+                episode_seconds=episode_seconds,
+                dr_level=dr_level,
+                pythonpath_root=self.pythonpath_root,
+                wait_ready=False,
+            )
             for _ in range(num_envs)
         ]
         for w in self.workers:
@@ -481,7 +511,10 @@ class NewtonReorientVecEnv(VecEnv):
         raise NotImplementedError
 
     def get_attr(self, attr_name, indices=None):
-        raise NotImplementedError
+        idx = self._get_indices(indices)
+        if attr_name == "render_mode":
+            return [None for _ in idx]
+        return [getattr(self, attr_name, None) for _ in idx]
 
     def set_attr(self, attr_name, value, indices=None):
         raise NotImplementedError
@@ -568,14 +601,18 @@ def _resolve_device(req: str) -> str:
     return req
 
 
-def run_smoke(args: argparse.Namespace) -> None:
-    """Asymmetric Actor-Critic PPO smoke: leakage==0.0 + update + save/reload + resume + NumPy parity + dual-bundle."""
+def _flat_policy_params(model) -> np.ndarray:
+    return np.concatenate([p.detach().cpu().numpy().ravel() for p in model.policy.parameters()]).astype(np.float64)
+
+
+def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
+    """Asymmetric Actor-Critic PPO smoke: leakage==0.0 + non-zero grad update + 0.0 reload diff + finite resume + NumPy parity."""
     device = _resolve_device(args.device)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     meta = json.loads(args.scene_meta.read_text())
     set_random_seed(args.seed)
-    create_code_snapshot(out_dir)
+    snap_dir = create_code_snapshot(out_dir)
 
     raw_vec = NewtonReorientVecEnv(
         args.n_envs,
@@ -584,6 +621,7 @@ def run_smoke(args: argparse.Namespace) -> None:
         stage_mode=args.stage_mode,
         episode_seconds=args.episode_seconds,
         dr_level=0.5,
+        pythonpath_root=snap_dir,
     )
     vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
     try:
@@ -604,8 +642,18 @@ def run_smoke(args: argparse.Namespace) -> None:
             verbose=0,
         )
         leak0 = verify_zero_privilege_leakage(model)
+        theta_before = _flat_policy_params(model)
         model.learn(total_timesteps=args.n_envs * args.n_steps * 2, progress_bar=False)
+        theta_after = _flat_policy_params(model)
+        param_delta_l2 = float(np.linalg.norm(theta_after - theta_before))
+        if not np.isfinite(theta_after).all() or param_delta_l2 <= 0.0:
+            raise RuntimeError(f"Smoke PPO update invalid: finite={bool(np.isfinite(theta_after).all())}, delta_l2={param_delta_l2}")
         leak1 = verify_zero_privilege_leakage(model)
+
+        # Evaluate deterministic actions before save for exact 0.0 reload parity check!
+        probe_obs = np.random.default_rng(321).normal(0.0, 1.0, size=(8, CRITIC_OBS_DIM)).astype(np.float32)
+        with torch.no_grad():
+            act_before_save = model.policy._predict(torch.as_tensor(probe_obs, device=model.device), deterministic=True).cpu().numpy()
 
         ckpt = out_dir / "smoke_model.zip"
         vn_p = out_dir / "smoke_vecnorm.pkl"
@@ -619,11 +667,23 @@ def run_smoke(args: argparse.Namespace) -> None:
             stage_mode=args.stage_mode,
             episode_seconds=args.episode_seconds,
             dr_level=1.0,
+            pythonpath_root=snap_dir,
         )
         vecnorm2 = VecNormalize.load(str(vn_p), raw_vec2)
         try:
             model2 = PPO.load(str(ckpt), env=vecnorm2, device=device)
+            with torch.no_grad():
+                act_after_reload = model2.policy._predict(torch.as_tensor(probe_obs, device=model2.device), deterministic=True).cpu().numpy()
+            reload_action_max_diff = float(np.max(np.abs(act_after_reload - act_before_save)))
+            if reload_action_max_diff != 0.0:
+                raise RuntimeError(f"Save/reload action mismatch: {reload_action_max_diff}")
+
+            theta_pre_resume = _flat_policy_params(model2)
             model2.learn(total_timesteps=args.n_envs * args.n_steps, reset_num_timesteps=False, progress_bar=False)
+            theta_post_resume = _flat_policy_params(model2)
+            resume_delta_l2 = float(np.linalg.norm(theta_post_resume - theta_pre_resume))
+            if not np.isfinite(theta_post_resume).all() or resume_delta_l2 <= 0.0:
+                raise RuntimeError(f"Smoke resume update invalid: finite={bool(np.isfinite(theta_post_resume).all())}, delta_l2={resume_delta_l2}")
             leak2 = verify_zero_privilege_leakage(model2)
             deploy_dir = out_dir / "smoke_deploy"
             export_info = export_reorient_deploy_actor(model2, vecnorm2, deploy_dir)
@@ -637,6 +697,12 @@ def run_smoke(args: argparse.Namespace) -> None:
             "cuda_device": torch.cuda.get_device_name(0) if device == "cuda" else "cpu",
             "hand_side": str(meta["hand_side"]),
             "stage_mode": args.stage_mode,
+            "worker_pythonpath": str(raw_vec.pythonpath_root),
+            "code_snapshot": str(snap_dir),
+            "param_delta_l2": param_delta_l2,
+            "reload_action_max_diff": reload_action_max_diff,
+            "resume_delta_l2": resume_delta_l2,
+            "all_params_finite": True,
             "zero_priv_leakage_before_after_reload": [leak0, leak1, leak2],
             "export": export_info,
             "pass": True,
@@ -644,6 +710,7 @@ def run_smoke(args: argparse.Namespace) -> None:
         (out_dir / "smoke_report.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2), flush=True)
         print("DEMO 1 REORIENT ASYMMETRIC PPO SMOKE PASSED!", flush=True)
+        return summary
     finally:
         vecnorm.close()
 
@@ -663,6 +730,7 @@ def run_train(args: argparse.Namespace) -> None:
         stage_mode=args.stage_mode,
         episode_seconds=args.episode_seconds,
         dr_level=0.25,
+        pythonpath_root=snap_dir,
     )
     if args.init_vecnorm is not None:
         vecnorm = VecNormalize.load(str(args.init_vecnorm), raw_vec)

@@ -1,17 +1,20 @@
 """Asymmetric Actor-Critic RL environment core, pure-proprioception obs builder, and anti-cheat reward for Demo 1.
 
 Architecture guarantees:
-  - Observation vector has flat shape `(CRITIC_OBS_DIM=196,) = [policy_obs (148D pure proprioception) | priv_obs (48D Critic)]`.
+  - Flat observation vector `(CRITIC_OBS_DIM=196,) = [policy_obs (148D pure proprioception) | priv_obs (48D Critic)]`.
   - Policy observation (`obs[:148]`) uses STRICTLY noisy/biased joint encoders `(q, qd)`, tracking error, commanded targets,
-    previous actions, joint delta history, and wrist/stage command/encoder scalars — ZERO tool pose, velocity, CoM,
-    friction, or contact forces ever enter the Actor!
-  - Action vector (`ACT_DIM=20`) outputs smoothed residual joint targets clamped strictly inside `SDK 2.0.0` safe bounds
-    (`rad_to_sdk2_deg(q, strict=True)` float32-safe margin).
-  - Stage 1 bounded wrist lift (`wrist_z <= 0.280 m`, `wrist_pitch 66 -> 30 deg`, zero `wrist_yaw`) smoothly transitions
-    into Stage 2 (`nu = 20` frozen wrist) with ZERO teleportation of tool or hand.
-  - Anti-cheat reward: purely contact-driven progress toward `evaluate_handoff_to_ph2()`, belly-pad quality bonus,
-    `<= 4.0 N` gentle-force barrier, and strict failure progress revocation (dropping tool or snagging table revokes
-    100% of prior positive progress plus `-25.0` penalty).
+    previous actions, joint delta history, and wrist/stage encoder/command scalars — ZERO tool pose, velocity, CoM,
+    friction, or ground-truth contacts ever enter the Actor OR the Stage 1 wrist-lift trigger!
+  - Action vector (`ACT_DIM=20`) outputs smoothed residual joint targets around a smoothly cosine-blended `q_ref(lift_prog)`
+    clamped strictly inside `SDK 2.0.0` safe bounds (`rad_to_sdk2_deg(q, strict=True)` float32-safe margin).
+  - Stage 1 bounded wrist lift (`wrist_z <= 0.280 m`, `wrist_pitch 66 -> 30 deg`, zero `wrist_yaw`) triggers purely from
+    deployable proprioception (dwell + encoder tracking residual) and transitions monotonically into Stage 2 (`nu = 20`
+    frozen wrist) with ZERO teleportation.
+  - Stage 2-only mode (`stage_mode="stage2_only"`) randomizes realistic tilted/near-horizontal tool poses around the
+    handle waist (verified collision-free) so Stage 2 genuinely learns in-hand reorientation.
+  - Anti-cheat reward: strictly monotonic high-water-mark progress (`best_tool_z_m`, `best_cos_align`, `best_hold_steps`),
+    `step_cost > max_per_step_shaping` (eliminating hover-profit and oscillation loopholes), `<= 4.0 N` gentle-force
+    barrier, `> 12.0 N` over-force abort matching spec, and 100% failure progress revocation.
 """
 
 from __future__ import annotations
@@ -52,11 +55,24 @@ RESIDUAL_ALPHA: float = 0.65
 RESIDUAL_GAIN: float = 0.1575  # steady-state gain = 0.1575 / (1 - 0.65) = 0.45 rad
 HANDOFF_HOLD_STEPS_REQUIRED: int = 25  # 0.50 s continuous hold @ 50 Hz
 STAGE1_PREAPPROACH_Z_M: float = 0.045
+OVER_FORCE_ABORT_N: float = 12.0  # matches docs/demos/screwdriver-inhand-reorient.md spec §2.3/§3
+
+# Pure-proprioception Stage 1 capture->lift trigger thresholds (zero contact oracle!)
+STAGE1_MIN_CAPTURE_DWELL_STEPS: int = 15   # 0.30 s minimum dwell at tabletop grasp height
+STAGE1_MAX_CAPTURE_DWELL_STEPS: int = 35   # 0.70 s deterministic schedule fallback
+STAGE1_GRIP_TRACKING_ERR_RAD: float = 0.035  # encoder tracking residual ||q_cmd - q_meas|| indicating physical grasp
 
 
 def normalize_q20(q20: np.ndarray, lo20: np.ndarray, hi20: np.ndarray) -> np.ndarray:
     span = np.maximum(hi20 - lo20, 1e-6)
     return np.clip(2.0 * (q20 - lo20) / span - 1.0, -1.5, 1.5)
+
+
+def compute_blended_q_ref(stage1_q: np.ndarray, stage2_q: np.ndarray, lift_progress: float) -> np.ndarray:
+    """Smooth C^1 cosine blend from `stage1_q` to `stage2_q` over `lift_progress in [0, 1]` (zero mid-air jerk)."""
+    p = float(np.clip(lift_progress, 0.0, 1.0))
+    alpha = 0.5 - 0.5 * math.cos(math.pi * p)
+    return (1.0 - alpha) * stage1_q + alpha * stage2_q
 
 
 def compute_sdk2_action_target_20(
@@ -71,7 +87,6 @@ def compute_sdk2_action_target_20(
     act = np.clip(np.asarray(act20, dtype=np.float64).reshape(ACT_DIM), -1.0, 1.0)
     new_res = np.clip(RESIDUAL_ALPHA * res20_state + RESIDUAL_GAIN * act, -RESIDUAL_MAX_RAD, RESIDUAL_MAX_RAD)
     q_des = clamp_rad_for_sdk2(q_ref20 + new_res, urdf_lo20=urdf_lo20, urdf_hi20=urdf_hi20)
-    # Strict float32 boundary check matching C++ `A3HandApi::setJointAnglesDeg` whole-frame validation.
     _ = rad_to_sdk2_deg(q_des, strict=True)
     return q_des, new_res
 
@@ -99,10 +114,13 @@ def build_pure_proprio_obs(
     q_cmd_n = normalize_q20(q_cmd20, lo20, hi20)
     q_delta = np.clip((q_meas20 - q_prev2_meas20) / 0.3, -5.0, 5.0)
 
-    wz_m = float(wrist_q_meas2[0]) / 0.28 if len(wrist_q_meas2) >= 2 else 1.0
-    wp_m = float(wrist_q_meas2[1]) / 0.80 if len(wrist_q_meas2) >= 2 else (STAGE1_PITCH_DELTA_RAD / 0.80)
-    wz_c = float(wrist_cmd2[0]) / 0.28 if len(wrist_cmd2) >= 2 else 1.0
-    wp_c = float(wrist_cmd2[1]) / 0.80 if len(wrist_cmd2) >= 2 else (STAGE1_PITCH_DELTA_RAD / 0.80)
+    # Match full-mode lifted wrist normalization identically in `stage2_only` (`STAGE1_LIFT_Z_M / 0.28`).
+    stage2_wz_norm = STAGE1_LIFT_Z_M / 0.28
+    stage2_wp_norm = STAGE1_PITCH_DELTA_RAD / 0.80
+    wz_m = float(wrist_q_meas2[0]) / 0.28 if len(wrist_q_meas2) >= 2 else stage2_wz_norm
+    wp_m = float(wrist_q_meas2[1]) / 0.80 if len(wrist_q_meas2) >= 2 else stage2_wp_norm
+    wz_c = float(wrist_cmd2[0]) / 0.28 if len(wrist_cmd2) >= 2 else stage2_wz_norm
+    wp_c = float(wrist_cmd2[1]) / 0.80 if len(wrist_cmd2) >= 2 else stage2_wp_norm
     scalars = np.array(
         [
             1.0 if stage == 1 else 0.0,
@@ -123,16 +141,23 @@ def build_pure_proprio_obs(
 
 
 class ReorientRewardTracker:
-    """Anti-cheat contact-driven reward with strict failure progress revocation."""
+    """Anti-cheat monotonic high-water-mark reward with zero hover/oscillation profit & full failure revocation."""
+
+    STEP_COST: float = 0.08  # strictly exceeds max per-step shaping (0.06) so hovering is always net-negative!
+    COMPLETION_BONUS: float = 60.0
+    TIME_EFFICIENCY_BONUS: float = 15.0
 
     def __init__(self) -> None:
         self.reset()
 
     def reset(self, *, init_tool_z_m: float = 0.01726, init_cos_align: float = 0.0) -> None:
         self.earned_pos_reward: float = 0.0
-        self.prev_tool_z_m: float = float(init_tool_z_m)
-        self.prev_cos_align: float = float(init_cos_align)
+        self.best_tool_z_m: float = float(init_tool_z_m)
+        self.best_cos_align: float = float(init_cos_align)
+        self.best_hold_steps: int = 0
         self.hold_steps: int = 0
+        self.total_steps: int = 0
+        self.steps_le_4n: int = 0
 
     def compute(
         self,
@@ -150,38 +175,66 @@ class ReorientRewardTracker:
         prev_prev_act20: np.ndarray,
         all_finite: bool,
         lifted_once: bool,
+        is_last_step: bool = False,
+        remaining_frac: float = 0.0,
     ) -> tuple[float, bool, bool, str]:
-        """Compute step reward and termination; any drop/failure revokes 100% of prior positive progress."""
+        """Compute step reward & termination.
+
+        Anti-cheat invariants:
+          1. Lift, axial alignment, and hold-step progress are STRICTLY monotonic high-water-mark deltas
+             (oscillating up/down or tilting back/forth earns 0 net progress).
+          2. Per-step shaping (<= 0.06, gated by `supported` AND `max_f <= 4.0 N`) is strictly smaller than
+             `STEP_COST` (0.08), so hovering near the goal is strictly net-negative every step.
+          3. `over_force_abort` triggers at `max_f > 12.0 N` (matching spec).
+          4. Any drop, over-force, or non-finite failure revokes 100% of `earned_pos_reward` plus `-25.0`.
+          5. Timeout without `handoff_complete` revokes 50% of `earned_pos_reward` plus `-10.0`.
+        """
         forces = np.asarray(finger_forces_n, dtype=np.float64).reshape(5)
         max_f = float(np.max(forces))
+        self.total_steps += 1
+        if max_f <= 4.0:
+            self.steps_le_4n += 1
+
         n_belly = int(handoff["belly_pad_digits"])
         thumb_opp = bool(handoff["thumb_opposed"])
         grip_z_mm = handoff["grip_z_tool_mm"]
         tip_z_mm = float(handoff["blade_tip_z_mm"])
 
-        # Genuine contact-gated progress (never reward free bounce or non-contact motion)
         supported = hand_tool_contacts >= 2 and n_belly >= 2
-        dz_tool = float(tool_z_m) - self.prev_tool_z_m
-        d_align = float(cos_align) - self.prev_cos_align
-        self.prev_tool_z_m = float(tool_z_m)
-        self.prev_cos_align = float(cos_align)
+        force_ok = 1.0 if (supported and max_f <= 4.0) else 0.0
 
-        if stage == 1:
-            capture_rew = 0.35 if (thumb_opp and n_belly >= 3) else (0.12 if supported else 0.0)
-            lift_rew = 18.0 * max(0.0, dz_tool) if supported else 0.0
-            align_rew = 0.0
-            grip_band_rew = 0.0
+        # 1. Strictly monotonic high-water-mark progress (non-repeatable, zero oscillation loophole!)
+        dz_hwm = 0.0
+        if stage == 1 and supported and float(tool_z_m) > self.best_tool_z_m:
+            dz_hwm = float(tool_z_m) - self.best_tool_z_m
+            self.best_tool_z_m = float(tool_z_m)
+
+        d_align_hwm = 0.0
+        if stage == 2 and supported and float(cos_align) > self.best_cos_align:
+            d_align_hwm = float(cos_align) - self.best_cos_align
+            self.best_cos_align = float(cos_align)
+
+        hwm_rew = (25.0 * dz_hwm + 15.0 * d_align_hwm) * (0.5 + 0.5 * force_ok)
+
+        # 2. Bounded per-step shaping strictly < STEP_COST (max 0.06 < 0.08 -> hovering always loses >= 0.02/step!)
+        grip_score = 0.0
+        if grip_z_mm is not None and math.isfinite(float(grip_z_mm)):
+            grip_score = math.exp(-(((float(grip_z_mm) - 146.0) / 15.0) ** 2))
+        oppose_score = 1.0 if (thumb_opp and n_belly >= 3) else 0.0
+        step_shaping = force_ok * (0.04 * grip_score + 0.02 * oppose_score)
+
+        # 3. Monotonic hold-step HWM progression (breaking & restarting hold cannot farm reward!)
+        if stage == 2 and bool(handoff["handoff_ready"]):
+            self.hold_steps += 1
         else:
-            capture_rew = 0.40 if (thumb_opp and n_belly >= 3) else (0.10 if supported else 0.0)
-            lift_rew = 0.0
-            align_rew = 12.0 * max(0.0, d_align) - 4.0 * max(0.0, -d_align) if supported else 0.0
-            align_rew += 0.35 * max(0.0, float(cos_align)) if supported else 0.0
-            if grip_z_mm is not None and math.isfinite(float(grip_z_mm)):
-                grip_band_rew = 0.30 * math.exp(-(((float(grip_z_mm) - 146.0) / 15.0) ** 2))
-            else:
-                grip_band_rew = 0.0
+            self.hold_steps = 0
+        d_hold_hwm = 0
+        if self.hold_steps > self.best_hold_steps:
+            d_hold_hwm = self.hold_steps - self.best_hold_steps
+            self.best_hold_steps = self.hold_steps
+        hold_hwm_rew = 0.50 * float(d_hold_hwm)
 
-        # <= 4.0 N hardware-safe gentle-force barrier
+        # 4. <= 4.0 N hardware-safe gentle-force barrier + table collision + smoothness + time cost
         exc_soft = np.maximum(0.0, forces - 3.5)
         exc_hard = np.maximum(0.0, forces - 4.0)
         force_pen = min(
@@ -189,40 +242,38 @@ class ReorientRewardTracker:
             0.35 * float(np.sum(exc_soft)) + 0.30 * float(np.sum(np.minimum(exc_hard, 5.0) ** 2)),
         )
         table_pen = 0.25 if hand_table_contacts > 0 else 0.0
-
         da = act20 - prev_act20
         dda = act20 - 2.0 * prev_act20 + prev_prev_act20
         smooth_pen = 0.02 * float(np.dot(da, da)) + 0.01 * float(np.dot(dda, dda))
 
-        reward = capture_rew + lift_rew + align_rew + grip_band_rew - force_pen - table_pen - smooth_pen
-
-        # Handoff hold progression in Stage 2
-        if stage == 2 and bool(handoff["handoff_ready"]):
-            self.hold_steps += 1
-            reward += 1.25
-        else:
-            self.hold_steps = 0
-
+        reward = hwm_rew + hold_hwm_rew + step_shaping - self.STEP_COST - force_pen - table_pen - smooth_pen
         if reward > 0.0:
             self.earned_pos_reward += reward
 
-        # Failure / drop detection -> STRICT PROGRESS REVOCATION
+        # 5. Failure / drop / over-force (> 12 N) -> STRICT 100% PROGRESS REVOCATION
         dropped_after_lift = (stage == 2 or lifted_once) and (
             tip_z_mm < 15.0 or (tool_table_contacts > 0 and hand_tool_contacts == 0)
         )
-        over_force_abort = max_f > 25.0
+        over_force_abort = max_f > OVER_FORCE_ABORT_N
         bad_physics = (not all_finite) or over_force_abort or dropped_after_lift
 
         if bad_physics:
             reason = "non_finite" if not all_finite else ("over_force" if over_force_abort else "tool_dropped")
-            # Revoke 100% of prior positive progress plus explicit failure penalty!
             reward -= self.earned_pos_reward + 25.0
             self.earned_pos_reward = 0.0
             return float(reward), True, False, reason
 
+        # 6. Success: dominates any hover-to-timeout trajectory by > +60 points!
         if stage == 2 and self.hold_steps >= HANDOFF_HOLD_STEPS_REQUIRED:
-            reward += 40.0
+            pct_le4 = float(self.steps_le_4n) / max(float(self.total_steps), 1.0)
+            force_qual = 0.4 + 0.6 * pct_le4
+            reward += self.COMPLETION_BONUS * force_qual + self.TIME_EFFICIENCY_BONUS * float(np.clip(remaining_frac, 0.0, 1.0)) * force_qual
             return float(reward), True, True, "handoff_complete"
+
+        # 7. Timeout without completion: partial revocation + penalty so completion always dominates!
+        if is_last_step:
+            reward -= 0.5 * self.earned_pos_reward + 10.0
+            return float(reward), False, False, "timeout"
 
         return float(reward), False, False, "running"
 
@@ -271,12 +322,13 @@ class A32ReorientRLEnv:
         self.q_bias20 = np.zeros(ACT_DIM, dtype=np.float64)
         self.wrist_target2 = np.array([STAGE1_PREAPPROACH_Z_M, 0.0], dtype=np.float64)
         self.stage1_phase = "approach"
-        self.capture_steps = 0
+        self.capture_dwell_steps = 0
         self.act_delay_steps = 0
         self.obs_delay_steps = 0
         self.act_queue: deque[np.ndarray] = deque()
         self.obs_meas_queue: deque[tuple[np.ndarray, np.ndarray]] = deque()
         self.q_hist: deque[np.ndarray] = deque(maxlen=3)
+        self._last_raw: dict[str, Any] = {}
         self.dr_info: dict[str, Any] = {}
         self.stats: dict[str, Any] = {}
 
@@ -321,8 +373,8 @@ class A32ReorientRLEnv:
                 (float(dr.get("com_z_mm", 130.9)) - 130.9) / 15.0,
                 float(dr.get("mass_kg", 0.065)) / 0.065 - 1.0,
                 float(dr.get("mu_scale", 1.0)) - 1.0,
-                float(self.act_delay_steps) / 2.0,
-                float(self.obs_delay_steps),
+                float(dr.get("kp_scale", 1.0)) - 1.0,
+                float(dr.get("effort_scale", 1.0)) - 1.0,
             ],
             dtype=np.float64,
         )
@@ -331,6 +383,13 @@ class A32ReorientRLEnv:
         if priv.shape != (PRIV_OBS_DIM,):
             raise ValueError(f"Expected PRIV_OBS_DIM={PRIV_OBS_DIM}, got {priv.shape}")
         return np.clip(priv, -20.0, 20.0).astype(np.float32)
+
+    def _lift_progress(self, wrist_q: np.ndarray) -> float:
+        if not self.include_stage1_wrist or self.stage == 2:
+            return 1.0
+        if self.stage1_phase != "lift":
+            return 0.0
+        return float(np.clip(float(wrist_q[0]) / STAGE1_LIFT_Z_M, 0.0, 1.0))
 
     def _build_obs(self, raw: dict[str, Any], handoff: dict[str, Any]) -> np.ndarray:
         q20_m, qd20_m = self._noisy_proprio(raw)
@@ -341,11 +400,6 @@ class A32ReorientRLEnv:
         self.q_hist.append(q20_obs.copy())
         q_prev2 = self.q_hist[0]
 
-        lift_prog = (
-            float(np.clip(self.sim.current_wrist_cmd[0] / STAGE1_LIFT_Z_M, 0.0, 1.0))
-            if self.include_stage1_wrist
-            else 1.0
-        )
         prop = build_pure_proprio_obs(
             q_meas20=q20_obs,
             qd_meas20=qd20_obs,
@@ -358,7 +412,7 @@ class A32ReorientRLEnv:
             stage=self.stage,
             wrist_q_meas2=raw["wrist_q"],
             wrist_cmd2=self.sim.current_wrist_cmd,
-            lift_progress=lift_prog,
+            lift_progress=self._lift_progress(raw["wrist_q"]),
             ep_time_frac=float(self.steps) / max(float(self.max_steps), 1.0),
         )
         priv = self._priv_obs(raw, handoff)
@@ -393,6 +447,11 @@ class A32ReorientRLEnv:
         com_z_m = 0.1309
         mass_kg = 0.065
         mu_scale = 1.0
+        kp_scale = 1.0
+        kd_scale = 1.0
+        effort_scale = 1.0
+        slew_scale = 1.0
+        stage2_init_tilt_deg = 0.0
         tool_pos_m = None
         tool_quat_wxyz = None
 
@@ -402,6 +461,11 @@ class A32ReorientRLEnv:
             com_z_m = float(self.rng.uniform(com_lo, com_hi))
             mass_kg = float(np.clip(0.065 + dr * self.rng.uniform(-0.010, 0.060), 0.055, 0.125))
             mu_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.35, 0.35), 0.60, 1.40))
+            # +-25% PD & actuator DR per spec section 2.3
+            kp_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.25, 0.25), 0.70, 1.30))
+            kd_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.25, 0.25), 0.70, 1.30))
+            effort_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.25, 0.25), 0.70, 1.30))
+            slew_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.25, 0.25), 0.70, 1.30))
             self.q_bias20 = self.rng.uniform(-0.004 * dr, 0.004 * dr, size=20)
             p_d2 = min(0.25, 0.20 * dr)
             p_d1 = min(0.45, 0.45 * dr)
@@ -421,30 +485,46 @@ class A32ReorientRLEnv:
             self.act_delay_steps = 0
             self.obs_delay_steps = 0
 
+        if self.stage_mode == "full":
+            self.stage = 1
+            self.lifted_once = False
+            self.stage1_phase = "approach"
+            self.capture_dwell_steps = 0
+            init_q = self.sim.open_q.copy()
+            init_w = np.array([STAGE1_PREAPPROACH_Z_M, 0.0], dtype=np.float64)
+            self.wrist_target2 = init_w.copy()
+        else:
+            # Stage 2-only reorientation curriculum: spawn tilted/near-horizontal around handle waist (world-Y plane,
+            # verified collision-free across [-70, +70] deg with open_q) so Stage 2 genuinely learns in-hand pivot!
+            self.stage = 2
+            self.lifted_once = True
+            self.stage1_phase = "stage2"
+            self.capture_dwell_steps = 0
+            init_q = self.sim.open_q.copy()
+            init_w = None
+            base_tool_pos = np.asarray(self.meta["tool_init_pos_m"], dtype=np.float64)
+            waist_world = base_tool_pos + np.array([0.0, 0.0, 0.146], dtype=np.float64)
+            tilt_mag_deg = float(self.rng.uniform(15.0, 15.0 + 55.0 * max(dr, 0.25)))
+            tilt_sign = float(self.rng.choice([-1.0, 1.0]))
+            stage2_init_tilt_deg = tilt_sign * tilt_mag_deg
+            axial_roll_deg = float(self.rng.uniform(-180.0, 180.0))
+            rot_s2 = Rotation.from_euler("y", math.radians(stage2_init_tilt_deg)) * Rotation.from_euler("z", math.radians(axial_roll_deg))
+            tool_pos_m = waist_world - rot_s2.apply(np.array([0.0, 0.0, 0.146], dtype=np.float64))
+            tool_quat_wxyz = quat(rot_s2)
+
         self.dr_info = {
             "dr_level": round(dr, 3),
             "com_z_mm": round(com_z_m * 1000.0, 2),
             "mass_kg": round(mass_kg, 4),
             "mu_scale": round(mu_scale, 3),
+            "kp_scale": round(kp_scale, 3),
+            "kd_scale": round(kd_scale, 3),
+            "effort_scale": round(effort_scale, 3),
+            "slew_scale": round(slew_scale, 3),
+            "stage2_init_tilt_deg": round(stage2_init_tilt_deg, 2),
             "act_delay_steps": self.act_delay_steps,
             "obs_delay_steps": self.obs_delay_steps,
         }
-
-        if self.stage_mode == "full":
-            self.stage = 1
-            self.lifted_once = False
-            self.stage1_phase = "approach"
-            self.capture_steps = 0
-            init_q = self.sim.open_q.copy()
-            init_w = np.array([STAGE1_PREAPPROACH_Z_M, 0.0], dtype=np.float64)
-            self.wrist_target2 = init_w.copy()
-        else:
-            self.stage = 2
-            self.lifted_once = True
-            self.stage1_phase = "stage2"
-            self.capture_steps = 0
-            init_q = self.sim.stage2_q.copy()
-            init_w = None
 
         raw = self.sim.reset(
             hand_q=init_q,
@@ -453,11 +533,16 @@ class A32ReorientRLEnv:
             tool_quat_wxyz=tool_quat_wxyz,
             com_z_m=com_z_m,
             mass_kg=mass_kg,
+            kp_scale=kp_scale,
+            kd_scale=kd_scale,
+            effort_scale=effort_scale,
+            slew_scale=slew_scale,
         )
         if mu_scale != 1.0:
             for g in self.sim.tool_geoms + self.sim.hand_collision_geoms:
                 self.sim.native.geom_friction[g, 0] = self.sim.nom_geom_friction[g, 0] * mu_scale
 
+        self._last_raw = raw
         self.steps = 0
         self.res20.fill(0.0)
         self.prev_act20.fill(0.0)
@@ -482,33 +567,46 @@ class A32ReorientRLEnv:
         handoff = self._evaluate_handoff(raw)
         return self._build_obs(raw, handoff)
 
-    def _update_stage1_wrist_schedule(self, raw: dict[str, Any]) -> np.ndarray | None:
-        """Smooth, non-teleporting bounded Stage 1 lift schedule (zero wrist_yaw) transitioning monotonically to Stage 2."""
+    def _update_stage1_wrist_schedule(
+        self,
+        wrist_q_meas: np.ndarray,
+        q_cmd20: np.ndarray,
+        q_meas20: np.ndarray,
+    ) -> np.ndarray | None:
+        """Pure-proprioception Stage 1 lift schedule (ZERO privileged contact oracles, zero wrist_yaw).
+
+        Uses ONLY deployable encoder signals:
+          - `approach`: descend to tabletop grasp height until `wrist_z <= 0.008 m`.
+          - `capture`: dwell at least `STAGE1_MIN_CAPTURE_DWELL_STEPS` (0.30 s) and trigger lift once either
+            encoder tracking residual `||q_cmd[:16] - q_meas[:16]||_2 >= STAGE1_GRIP_TRACKING_ERR_RAD` (physical grasp
+            load) OR `capture_dwell_steps >= STAGE1_MAX_CAPTURE_DWELL_STEPS` (0.70 s deterministic fallback).
+          - `lift`: smoothly lift to `(STAGE1_LIFT_Z_M, STAGE1_PITCH_DELTA_RAD)` then transition monotonically to Stage 2
+            and permanently freeze the wrist (`return None`).
+        """
         if not self.include_stage1_wrist or self.stage == 2:
             return None
 
+        wz = float(wrist_q_meas[0])
+        wp = float(wrist_q_meas[1])
+
         if self.stage1_phase == "approach":
-            # Smoothly descend from pre-approach standoff (45 mm) to tabletop grasp height (0 mm)
             self.wrist_target2 = np.array([0.0, 0.0], dtype=np.float64)
-            if float(raw["wrist_q"][0]) <= 0.008:
+            if wz <= 0.008:
                 self.stage1_phase = "capture"
         elif self.stage1_phase == "capture":
             self.wrist_target2 = np.array([0.0, 0.0], dtype=np.float64)
-            if int(raw["hand_tool_contacts"]) >= 2 and int(np.sum(raw["belly_pad_contact_mask"])) >= 2:
-                self.capture_steps += 1
-            else:
-                self.capture_steps = max(0, self.capture_steps - 1)
-            # Begin smooth bounded lift once handle is captured for >= 0.12 s (6 steps)
-            if self.capture_steps >= 6:
+            self.capture_dwell_steps += 1
+            grip_track_err = float(np.linalg.norm(q_cmd20[:16] - q_meas20[:16]))
+            if (
+                self.capture_dwell_steps >= STAGE1_MIN_CAPTURE_DWELL_STEPS
+                and grip_track_err >= STAGE1_GRIP_TRACKING_ERR_RAD
+            ) or self.capture_dwell_steps >= STAGE1_MAX_CAPTURE_DWELL_STEPS:
                 self.stage1_phase = "lift"
         elif self.stage1_phase == "lift":
             self.wrist_target2 = np.array([STAGE1_LIFT_Z_M, STAGE1_PITCH_DELTA_RAD], dtype=np.float64)
-            if float(raw["wrist_q"][0]) >= 0.12:
+            if wz >= 0.12:
                 self.lifted_once = True
-            if (
-                float(raw["wrist_q"][0]) >= STAGE1_LIFT_Z_M - 0.005
-                and float(raw["wrist_q"][1]) >= STAGE1_PITCH_DELTA_RAD - 0.03
-            ):
+            if wz >= STAGE1_LIFT_Z_M - 0.005 and wp >= STAGE1_PITCH_DELTA_RAD - 0.03:
                 self.stage = 2
                 self.stage1_phase = "stage2"
                 self.stats["reached_stage2"] = True
@@ -518,7 +616,14 @@ class A32ReorientRLEnv:
 
     def step(self, action20: np.ndarray, *, full_info: bool = False) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         act = np.clip(np.asarray(action20, dtype=np.float64).reshape(ACT_DIM), -1.0, 1.0)
-        q_ref = self.sim.stage1_q if self.stage == 1 else self.sim.stage2_q
+
+        # 1. Update pure-proprioception Stage 1 wrist schedule & `self.stage` BEFORE computing blended `q_ref`!
+        raw_prev = self._last_raw
+        q_meas_prev = self.obs_meas_queue[0][0]
+        w_target = self._update_stage1_wrist_schedule(raw_prev["wrist_q"], self.q_cmd20, q_meas_prev)
+        lift_prog = self._lift_progress(raw_prev["wrist_q"])
+        q_ref = compute_blended_q_ref(self.sim.stage1_q, self.sim.stage2_q, lift_prog)
+
         q_des20, self.res20 = compute_sdk2_action_target_20(
             act,
             q_ref20=q_ref,
@@ -530,15 +635,16 @@ class A32ReorientRLEnv:
         q_applied20 = self.act_queue.popleft()
         self.q_cmd20 = q_des20.copy()
 
-        raw_prev = self.sim.observe()
-        w_target = self._update_stage1_wrist_schedule(raw_prev)
         raw = self.sim.step(q_applied20, wrist_target_2d=w_target, stage=self.stage)
+        self._last_raw = raw
         self.steps += 1
 
         handoff = self._evaluate_handoff(raw)
         rot_t = Rotation.from_quat([raw["tool_quat_wxyz"][1], raw["tool_quat_wxyz"][2], raw["tool_quat_wxyz"][3], raw["tool_quat_wxyz"][0]])
         cos_align = float(np.dot(rot_t.apply([0.0, 0.0, -1.0]), [0.0, 0.0, -1.0]))
 
+        is_last = self.steps >= self.max_steps
+        rem_frac = max(0.0, float(self.max_steps - self.steps) / max(float(self.max_steps), 1.0))
         reward, terminated, success, reason = self.reward_tracker.compute(
             stage=self.stage,
             tool_z_m=float(raw["tool_pos_m"][2]),
@@ -553,11 +659,12 @@ class A32ReorientRLEnv:
             prev_prev_act20=self.prev_prev_act20,
             all_finite=bool(raw["all_finite"]),
             lifted_once=self.lifted_once,
+            is_last_step=is_last,
+            remaining_frac=rem_frac,
         )
 
-        truncated = False
-        if not terminated and self.steps >= self.max_steps:
-            truncated = True
+        truncated = bool((not terminated) and is_last)
+        if truncated and reason == "running":
             reason = "timeout"
 
         max_f = float(np.max(raw["finger_forces_n"]))
@@ -591,5 +698,6 @@ class A32ReorientRLEnv:
                 "handoff_ready": bool(handoff["handoff_ready"]),
                 "hand_side": self.hand_side,
                 "dr_level": round(self.dr_level, 3),
+                "dr_info": dict(self.dr_info),
             }
         return obs, float(reward), terminated, truncated, info

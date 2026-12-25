@@ -971,6 +971,8 @@ class ReorientPhysicsEnv:
         self.nom_geom_friction = m.geom_friction.copy()
         self.nom_act_forcerange = m.actuator_forcerange.copy()
         self.nom_act_gainprm = m.actuator_gainprm.copy()
+        self.nom_act_biasprm = m.actuator_biasprm.copy()
+        self.nom_hand_rate = self.hand_rate.copy()
 
     def contract_summary(self) -> dict[str, Any]:
         m = self.native
@@ -998,6 +1000,10 @@ class ReorientPhysicsEnv:
         tool_quat_wxyz: np.ndarray | None = None,
         com_z_m: float | None = None,
         mass_kg: float | None = None,
+        kp_scale: float = 1.0,
+        kd_scale: float = 1.0,
+        effort_scale: float = 1.0,
+        slew_scale: float = 1.0,
         zero_hand_torque: bool = False,
     ) -> dict[str, Any]:
         m, d = self.native, self.data
@@ -1007,6 +1013,15 @@ class ReorientPhysicsEnv:
         m.geom_friction[:] = self.nom_geom_friction
         m.actuator_forcerange[:] = self.nom_act_forcerange
         m.actuator_gainprm[:] = self.nom_act_gainprm
+        m.actuator_biasprm[:] = self.nom_act_biasprm
+        self.hand_rate[:] = self.nom_hand_rate * float(slew_scale)
+
+        if kp_scale != 1.0 or kd_scale != 1.0 or effort_scale != 1.0:
+            for ai in self.hand_act_ids:
+                m.actuator_gainprm[ai, 0] = self.nom_act_gainprm[ai, 0] * float(kp_scale)
+                m.actuator_biasprm[ai, 1] = self.nom_act_biasprm[ai, 1] * float(kp_scale)
+                m.actuator_biasprm[ai, 2] = self.nom_act_biasprm[ai, 2] * float(kd_scale)
+                m.actuator_forcerange[ai] = self.nom_act_forcerange[ai] * float(effort_scale)
 
         if com_z_m is not None:
             m.body_ipos[self.tool_body, 2] = float(com_z_m)

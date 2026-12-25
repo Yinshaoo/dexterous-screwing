@@ -19,14 +19,21 @@ export MKL_NUM_THREADS=1
 RL_PY="${DATA_ROOT}/envs/rl/bin/python"
 HAND_SIDE="${HAND_SIDE:-left}"
 STAGE_MODE="${STAGE_MODE:-full}"
-SCENE_DIR="${SCENE_DIR:-${DATA_ROOT}/platform-migration/a32-screwdriver-reorient/cpu_verify_32891/scene_${HAND_SIDE}}"
+SCENE_DIR="${SCENE_DIR:-${DATA_ROOT}/platform-migration/a32-screwdriver-reorient/scene_${HAND_SIDE}}"
 if [ "$STAGE_MODE" = "stage2_only" ]; then
   DEFAULT_META="${SCENE_DIR}/scene_stage2_meta.json"
 else
   DEFAULT_META="${SCENE_DIR}/scene_meta.json"
 fi
 SCENE_META="${SCENE_META:-${DEFAULT_META}}"
+if [ ! -f "$SCENE_META" ]; then
+  echo "ERROR: Missing canonical scene metadata: ${SCENE_META}" >&2
+  echo "Build canonical scenes first via: OUT_DIR=${DATA_ROOT}/platform-migration/a32-screwdriver-reorient sbatch a32_screwdriver_reorient/run_cpu_verify.sbatch" >&2
+  exit 1
+fi
+
 OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-screwdriver-reorient/smoke-${HAND_SIDE}-${STAGE_MODE}-${SLURM_JOB_ID}}"
+mkdir -p "$OUT_DIR"
 
 "$RL_PY" -u -m a32_screwdriver_reorient.train_reorient_ppo \
   --mode smoke \
