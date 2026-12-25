@@ -19,6 +19,7 @@ Every simulation, training, or deployment change must preserve these non-negotia
 - **Pure Contact-Driven Physics**: Zero external force/torque injection (`qfrc_applied == 0`, `xfrc_applied == 0` on screws/knobs/tools), zero screw/tool actuators, zero hand-object weld constraints, and strictly zero wrist yaw (`wrist_yaw == 0`).
 - **No State Projection or Cheating**: Do not mutate screw/knob `qpos` directly or bypass mechanical URDF limits; explicit simulation assumptions (PD gains, effort caps, friction, ideal pre-engaged helical pitch) must remain documented as simulation assumptions rather than calibrated hardware specs.
 - **Verification Order**: Static hygiene & syntax (`repo_guard.py` + `compileall`) → scene/contract verification → short smoke test → full training/independent held-out audit + open-loop exact replay.
+- **Compute Hygiene (CPU vs GPU Allocation)**: Small-MLP PPO jobs whose physics rollouts execute on CPU (e.g., CPU MuJoCo / CPU Newton workers) **must** default to `--device cpu` and `--gres=none` (using CPU batch scripts such as `run_train_cpu.sbatch` / `run_polish_cpu.sbatch`) rather than allocating an idle GPU. Reserve `--gres=gpu:1` strictly for genuinely GPU-bound rollouts (e.g., Warp/CUDA vectorized simulation) or large neural models that actually saturate GPU utilization.
 
 ---
 

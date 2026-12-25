@@ -29,7 +29,12 @@ from a32_knob_sim2real.asym_ppo import (
     export_deploy_actor,
     verify_zero_privilege_leakage,
 )
-from a32_knob_sim2real.gait_math import ACT_DIM, CRITIC_OBS_DIM, POLICY_OBS_DIM
+from a32_knob_sim2real.gait_math import (
+    ACT_DIM,
+    POLICY_OBS_DIM,
+    TACTILE_SIM_FORCE_FULL_SCALE_N,
+    obs_dims_for_modality,
+)
 from a32_knob_sim2real.hand_v12 import load_hand_from_scene_meta
 from a32_knob_sim2real.sdk_v2 import (
     A3_SDK_INTERFACE_RELEASE,
@@ -38,6 +43,17 @@ from a32_knob_sim2real.sdk_v2 import (
     SDK2_SAFE_LOWER_RAD_20,
     SDK2_SAFE_UPPER_RAD_20,
     update_dual_hand_bundle,
+)
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    VALID_MODALITIES,
+    TactileDRParams,
+    apply_tactile_dr,
+    build_modality_metadata,
+    tactile_contract_check,
+    tactile_feature_dim_for_modality,
+    verify_no_tactile_zero_leakage,
 )
 
 
@@ -88,8 +104,11 @@ class BinarySim2RealClient:
         goal_turns: float = 9.0,
         dr_level: float = 0.0,
         polish: bool = False,
+        obs_modality: str = MODALITY_NO_TACTILE,
         wait_ready: bool = True,
     ):
+        self.obs_modality = str(obs_modality)
+        self.policy_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
         cmd = [
             str(WORKER_PY),
             "-u",
@@ -99,6 +118,7 @@ class BinarySim2RealClient:
             "--episode-seconds", str(episode_seconds),
             "--goal-turns", str(goal_turns),
             "--dr-level", str(dr_level),
+            "--obs-modality", self.obs_modality,
         ]
         if polish:
             cmd.append("--polish")
@@ -120,8 +140,10 @@ class BinarySim2RealClient:
         if self._ready:
             return
         magic, obs_dim, act_dim = struct.unpack("<BII", _read_exact(self.proc.stdout, 9))
-        if magic != 0xAA or obs_dim != CRITIC_OBS_DIM or act_dim != ACT_DIM:
-            raise RuntimeError(f"Worker handshake mismatch: magic={magic:#x}, obs={obs_dim}, act={act_dim}")
+        if magic != 0xAA or obs_dim != self.critic_obs_dim or act_dim != ACT_DIM:
+            raise RuntimeError(
+                f"Worker handshake mismatch: magic={magic:#x}, obs={obs_dim} (expected {self.critic_obs_dim}), act={act_dim}"
+            )
         self._ready = True
 
     def set_dr_level(self, dr_level: float) -> None:
@@ -141,7 +163,7 @@ class BinarySim2RealClient:
 
     def recv_reset(self) -> np.ndarray:
         assert self.proc.stdout is not None
-        return np.frombuffer(_read_exact(self.proc.stdout, CRITIC_OBS_DIM * 4), dtype=np.float32).copy()
+        return np.frombuffer(_read_exact(self.proc.stdout, self.critic_obs_dim * 4), dtype=np.float32).copy()
 
     def send_step(self, action: np.ndarray, *, full_info: bool = False) -> None:
         assert self.proc.stdin is not None
@@ -151,7 +173,7 @@ class BinarySim2RealClient:
 
     def recv_step(self) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         assert self.proc.stdout is not None
-        obs = np.frombuffer(_read_exact(self.proc.stdout, CRITIC_OBS_DIM * 4), dtype=np.float32).copy()
+        obs = np.frombuffer(_read_exact(self.proc.stdout, self.critic_obs_dim * 4), dtype=np.float32).copy()
         rew, term, trunc, info_len = struct.unpack("<fBBI", _read_exact(self.proc.stdout, 10))
         info = json.loads(_read_exact(self.proc.stdout, info_len).decode("utf-8")) if info_len > 0 else {}
         return obs, float(rew), bool(term), bool(trunc), info
@@ -186,8 +208,11 @@ class NewtonSim2RealVecEnv(VecEnv):
         goal_turns: float = 9.0,
         dr_level: float = 0.35,
         polish: bool = False,
+        obs_modality: str = MODALITY_NO_TACTILE,
     ):
-        obs_space = gym.spaces.Box(-20.0, 20.0, shape=(CRITIC_OBS_DIM,), dtype=np.float32)
+        self.obs_modality = str(obs_modality)
+        self.policy_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
+        obs_space = gym.spaces.Box(-20.0, 20.0, shape=(self.critic_obs_dim,), dtype=np.float32)
         act_space = gym.spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
         super().__init__(n_envs, obs_space, act_space)
         self.base_seed = int(seed)
@@ -200,6 +225,7 @@ class NewtonSim2RealVecEnv(VecEnv):
             goal_turns=goal_turns,
             dr_level=dr_level,
             polish=polish,
+            obs_modality=self.obs_modality,
         )
         self._pending_actions: np.ndarray | None = None
 
@@ -272,8 +298,10 @@ def evaluate_suite_parallel(
     yaws_deg: list[float | None],
     dr_level: float,
     max_steps: int,
+    policy_obs_dim: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate strictly deterministic Actor across a suite of (seed, yaw, dr_level) episodes in parallel."""
+    p_dim = int(model.policy.mlp_extractor.policy_dim) if policy_obs_dim is None else int(policy_obs_dim)
     n_ep = len(seeds)
     n_w = len(eval_workers)
     for w in eval_workers:
@@ -296,7 +324,7 @@ def evaluate_suite_parallel(
                 break
             obs_arr = np.stack([obs_batch[j] for j in live], axis=0)
             # Zero out privileged channels explicitly during eval as an extra belt-and-suspenders guard!
-            obs_arr[:, POLICY_OBS_DIM:] = 0.0
+            obs_arr[:, p_dim:] = 0.0
             norm_obs = vecnorm.normalize_obs(obs_arr)
             acts, _ = model.predict(norm_obs, deterministic=True)
             for k, j in enumerate(live):
@@ -348,7 +376,16 @@ def evaluate_suite_parallel(
     }
 
 
-def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal_turns: float) -> Path:
+def write_deploy_config(
+    scene_meta: dict,
+    gait_ref: dict,
+    out_dir: Path,
+    *,
+    goal_turns: float,
+    obs_modality: str = MODALITY_NO_TACTILE,
+    touch_mode: int | None = None,
+    calibrated_for_hardware: bool = False,
+) -> Path:
     if "hand_urdf_lower_20" in scene_meta and "hand_urdf_upper_20" in scene_meta:
         urdf_lo = np.asarray(scene_meta["hand_urdf_lower_20"], dtype=np.float64)
         urdf_hi = np.asarray(scene_meta["hand_urdf_upper_20"], dtype=np.float64)
@@ -363,7 +400,16 @@ def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal
     lower12 = np.maximum(sdk_lo[:12], flex_floor)
     upper12 = sdk_hi[:12].copy()
     hand_side = str(scene_meta.get("hand_side", "left"))
-    cfg = {
+    mod_meta = build_modality_metadata(
+        obs_modality,
+        proprio_obs_dim=POLICY_OBS_DIM,
+        hand_side=hand_side,
+        touch_mode=touch_mode,
+        calibrated_for_hardware=calibrated_for_hardware,
+    )
+    policy_obs_dim, _ = obs_dims_for_modality(obs_modality)
+    cfg: dict[str, Any] = {
+        **mod_meta,
         "hand_model": scene_meta["hand_model"],
         "hand_side": hand_side,
         "sdk_version": A3_SDK_VERSION,
@@ -392,8 +438,16 @@ def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal
             "note": "Simulation assumptions randomized +-25% in DR; tune real A3.2 hand impedance to keep fingertip force <= 4.0 N.",
         },
     }
+    if obs_modality == MODALITY_WITH_TACTILE:
+        cfg["tactile_sim_force_full_scale_n"] = float(TACTILE_SIM_FORCE_FULL_SCALE_N)
     if hand_side == "right":
         cfg["right_hand_linkage_note"] = RIGHT_HAND_SDK2_LINKAGE_NOTE
+    tactile_contract_check(
+        cfg,
+        expected_modality=obs_modality,
+        actor_obs_dim=policy_obs_dim,
+        expected_hand_side=hand_side,
+    )
     p = out_dir / "deploy_config.json"
     p.write_text(json.dumps(cfg, indent=2) + "\n")
     return p
@@ -477,6 +531,7 @@ class Sim2RealCurriculumCallback(BaseCallback):
         max_steps: int,
         goal_turns: float,
         fixed_dr: float | None = None,
+        obs_modality: str = MODALITY_NO_TACTILE,
     ):
         super().__init__(verbose=0)
         self.raw_vec = raw_vec
@@ -490,6 +545,8 @@ class Sim2RealCurriculumCallback(BaseCallback):
         self.max_steps = int(max_steps)
         self.goal_turns = float(goal_turns)
         self.fixed_dr = fixed_dr
+        self.obs_modality = str(obs_modality)
+        self.policy_obs_dim, _ = obs_dims_for_modality(self.obs_modality)
         self.updates = 0
         self.best_score = -1e9
         self.best_qualified = False
@@ -592,8 +649,14 @@ class Sim2RealCurriculumCallback(BaseCallback):
             self.model.save(str(self.out_dir / "best_model.zip"))
             self.vecnorm.save(str(self.out_dir / "best_vecnorm.pkl"))
             deploy_dir = self.out_dir / "deploy_bundle"
-            export_info = export_deploy_actor(self.model, self.vecnorm, deploy_dir)
-            write_deploy_config(self.scene_meta, self.gait_ref, deploy_dir, goal_turns=self.goal_turns)
+            export_info = export_deploy_actor(self.model, self.vecnorm, deploy_dir, obs_modality=self.obs_modality)
+            write_deploy_config(
+                self.scene_meta,
+                self.gait_ref,
+                deploy_dir,
+                goal_turns=self.goal_turns,
+                obs_modality=self.obs_modality,
+            )
             (self.out_dir / "best_eval_summary.json").write_text(json.dumps({**rec, "export": export_info}, indent=2) + "\n")
             print(
                 f"    >>> NEW BEST SAVED (QUAL={qualified}, score={score:.1f}, "
@@ -602,16 +665,87 @@ class Sim2RealCurriculumCallback(BaseCallback):
             )
 
 
+def _verify_dual_bundle_modality_isolation(dual_bundle_root: Path | None, obs_modality: str) -> None:
+    """Fail fast before training if `dual_bundle_root` already holds a different observation modality."""
+    if dual_bundle_root is None:
+        return
+    mpath = Path(dual_bundle_root) / "dual_hand_manifest.json"
+    if mpath.is_file():
+        prior = json.loads(mpath.read_text())
+        prior_mod = prior.get("obs_modality", MODALITY_NO_TACTILE)
+        if prior_mod != obs_modality:
+            raise ValueError(
+                f"Refusing to run obs_modality={obs_modality!r} targeting {dual_bundle_root} "
+                f"which already stores obs_modality={prior_mod!r}. Pass a distinct --dual-bundle-root."
+            )
+
+
+def _audit_exported_bundle_contract(bundle_dir: Path, *, obs_modality: str, hand_side: str, export_info: dict[str, Any]) -> dict[str, Any]:
+    """Enforce zero privileged leakage, <1e-6 NumPy parity, no_tactile zero-leakage, and deploy contract check."""
+    if float(export_info["zero_priv_leakage_diff"]) != 0.0:
+        raise RuntimeError(f"Non-zero privileged leakage: {export_info['zero_priv_leakage_diff']}")
+    if float(export_info["numpy_vs_pytorch_max_err"]) >= 1e-6:
+        raise RuntimeError(f"NumPy parity error >= 1e-6: {export_info['numpy_vs_pytorch_max_err']:.3e}")
+    cfg = json.loads((bundle_dir / "deploy_config.json").read_text())
+    contract = tactile_contract_check(
+        cfg,
+        expected_modality=obs_modality,
+        actor_obs_dim=int(export_info["policy_obs_dim"]),
+        expected_hand_side=hand_side,
+    )
+    if obs_modality == MODALITY_NO_TACTILE:
+        from a32_knob_sim2real.deploy_real_hand import PureNumpyActor
+        actor = PureNumpyActor(bundle_dir / "actor_policy_weights.npz")
+        rng = np.random.default_rng(1234)
+        prop = rng.normal(0.0, 1.0, size=(POLICY_OBS_DIM,)).astype(np.float32)
+        ta = apply_tactile_dr(np.zeros(6, dtype=np.float64), dr_params=TactileDRParams.nominal())
+        tb = apply_tactile_dr(np.ones(6, dtype=np.float64), dr_params=TactileDRParams.nominal())
+        verify_no_tactile_zero_leakage(lambda p, _tf: actor(p), prop, ta, tb)
+    return contract
+
+
+def resolve_torch_device(device_arg: str) -> str:
+    """Resolve `--device {cpu,cuda,auto}` cleanly without requiring CUDA for CPU-bound MuJoCo rollouts."""
+    dev = str(device_arg).strip().lower()
+    if dev == "cpu":
+        return "cpu"
+    if dev == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested via --device cuda, but torch.cuda.is_available() is False.")
+        return "cuda"
+    if dev == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    raise ValueError(f"Invalid --device={device_arg!r}; expected one of ('cpu', 'cuda', 'auto')")
+
+
+def _configure_torch_threads(device: str) -> None:
+    if device == "cpu":
+        # Keep main-process PyTorch CPU threads compact so 16 MuJoCo worker processes never thrash cores.
+        n_threads = int(os.environ.get("TORCH_NUM_THREADS", "4"))
+        torch.set_num_threads(max(1, n_threads))
+
+
 def run_smoke(args: argparse.Namespace) -> None:
-    """Real CUDA Asymmetric Actor-Critic smoke: leakage check + update + save/reload + NumPy parity!"""
-    assert torch.cuda.is_available(), "CUDA required for GPU smoke test!"
+    """Real Asymmetric Actor-Critic smoke (`cpu` default for CPU MuJoCo rollouts, or `cuda`): leakage + update + save/reload + NumPy parity!"""
+    device = resolve_torch_device(args.device)
+    _configure_torch_threads(device)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     meta = json.loads(args.scene_meta.read_text())
     gait_ref = json.loads((args.scene_meta.parent / "tripod_gait_sim2real.json").read_text())
+    obs_modality = str(args.obs_modality)
+    policy_obs_dim, critic_obs_dim = obs_dims_for_modality(obs_modality)
     set_random_seed(args.seed)
 
-    raw_vec = NewtonSim2RealVecEnv(4, args.scene_meta, seed=args.seed, episode_seconds=12.0, goal_turns=args.goal_turns, dr_level=0.5)
+    raw_vec = NewtonSim2RealVecEnv(
+        4,
+        args.scene_meta,
+        seed=args.seed,
+        episode_seconds=12.0,
+        goal_turns=args.goal_turns,
+        dr_level=0.5,
+        obs_modality=obs_modality,
+    )
     vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
     try:
         model = PPO(
@@ -625,8 +759,8 @@ def run_smoke(args: argparse.Namespace) -> None:
             gae_lambda=0.95,
             clip_range=0.2,
             ent_coef=0.005,
-            policy_kwargs={"pi_arch": (256, 256), "vf_arch": (256, 256)},
-            device="cuda",
+            policy_kwargs={"policy_dim": policy_obs_dim, "pi_arch": (256, 256), "vf_arch": (256, 256)},
+            device=device,
             seed=args.seed,
             verbose=0,
         )
@@ -639,38 +773,63 @@ def run_smoke(args: argparse.Namespace) -> None:
         model.save(str(ckpt))
         vecnorm.save(str(vn_p))
 
-        # Reload & continue updating on CUDA
-        raw_vec2 = NewtonSim2RealVecEnv(4, args.scene_meta, seed=args.seed + 1, episode_seconds=12.0, goal_turns=args.goal_turns, dr_level=1.0)
+        # Reload & continue updating on target device
+        raw_vec2 = NewtonSim2RealVecEnv(
+            4,
+            args.scene_meta,
+            seed=args.seed + 1,
+            episode_seconds=12.0,
+            goal_turns=args.goal_turns,
+            dr_level=1.0,
+            obs_modality=obs_modality,
+        )
         vecnorm2 = VecNormalize.load(str(vn_p), raw_vec2)
         try:
-            model2 = PPO.load(str(ckpt), env=vecnorm2, device="cuda")
+            model2 = PPO.load(str(ckpt), env=vecnorm2, device=device)
             model2.learn(total_timesteps=256, reset_num_timesteps=False, progress_bar=False)
             leak2 = verify_zero_privilege_leakage(model2)
-            export_info = export_deploy_actor(model2, vecnorm2, out_dir / "smoke_deploy")
-            write_deploy_config(meta, gait_ref, out_dir / "smoke_deploy", goal_turns=args.goal_turns)
+            smoke_deploy = out_dir / "smoke_deploy"
+            export_info = export_deploy_actor(model2, vecnorm2, smoke_deploy, obs_modality=obs_modality)
+            write_deploy_config(meta, gait_ref, smoke_deploy, goal_turns=args.goal_turns, obs_modality=obs_modality)
+            contract = _audit_exported_bundle_contract(
+                smoke_deploy,
+                obs_modality=obs_modality,
+                hand_side=str(meta.get("hand_side", "left")),
+                export_info=export_info,
+            )
         finally:
             vecnorm2.close()
 
         summary = {
             "mode": "smoke",
-            "cuda_device": torch.cuda.get_device_name(0),
+            "device": device,
+            "obs_modality": obs_modality,
+            "policy_obs_dim": policy_obs_dim,
+            "critic_obs_dim": critic_obs_dim,
+            "tactile_feature_dim": tactile_feature_dim_for_modality(obs_modality),
+            "cuda_device": (torch.cuda.get_device_name(0) if device == "cuda" else "cpu"),
             "zero_priv_leakage_before_after_reload": [leak0, leak1, leak2],
+            "contract_check": contract,
             "export": export_info,
             "pass": True,
         }
         (out_dir / "smoke_report.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2), flush=True)
-        print("SIM2REAL ASYMMETRIC PPO CUDA SMOKE PASSED!", flush=True)
+        print(f"SIM2REAL ASYMMETRIC PPO {device.upper()} SMOKE PASSED!", flush=True)
     finally:
         vecnorm.close()
 
 
 def run_train(args: argparse.Namespace) -> None:
-    assert torch.cuda.is_available(), "CUDA required for 1-GPU training!"
+    device = resolve_torch_device(args.device)
+    _configure_torch_threads(device)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     meta = json.loads(args.scene_meta.read_text())
     gait_ref = json.loads((args.scene_meta.parent / "tripod_gait_sim2real.json").read_text())
+    obs_modality = str(args.obs_modality)
+    policy_obs_dim, critic_obs_dim = obs_dims_for_modality(obs_modality)
+    _verify_dual_bundle_modality_isolation(args.dual_bundle_root, obs_modality)
     set_random_seed(args.seed)
 
     n_envs = int(args.n_envs)
@@ -686,6 +845,7 @@ def run_train(args: argparse.Namespace) -> None:
         goal_turns=args.goal_turns,
         dr_level=init_dr,
         polish=args.polish,
+        obs_modality=obs_modality,
     )
     if args.init_vecnorm is not None:
         vecnorm = VecNormalize.load(str(args.init_vecnorm), raw_vec)
@@ -700,6 +860,7 @@ def run_train(args: argparse.Namespace) -> None:
         goal_turns=args.goal_turns,
         dr_level=0.0,
         polish=args.polish,
+        obs_modality=obs_modality,
     )
 
     try:
@@ -709,7 +870,12 @@ def run_train(args: argparse.Namespace) -> None:
             return float(base_lr * (0.15 + 0.85 * progress_remaining))
 
         if args.init_model is not None:
-            model = PPO.load(str(args.init_model), env=vecnorm, device="cuda")
+            model = PPO.load(str(args.init_model), env=vecnorm, device=device)
+            if int(model.policy.mlp_extractor.policy_dim) != policy_obs_dim:
+                raise ValueError(
+                    f"Loaded --init-model has policy_dim={model.policy.mlp_extractor.policy_dim}, "
+                    f"which does not match --obs-modality={obs_modality!r} (expected {policy_obs_dim})."
+                )
             model.learning_rate = lr_schedule
             model.lr_schedule = lr_schedule
             model.ent_coef = 0.001 if args.polish else 0.002
@@ -731,8 +897,13 @@ def run_train(args: argparse.Namespace) -> None:
                 vf_coef=0.5,
                 max_grad_norm=0.5,
                 target_kl=0.03,
-                policy_kwargs={"pi_arch": (256, 256), "vf_arch": (256, 256), "log_std_init": -1.2},
-                device="cuda",
+                policy_kwargs={
+                    "policy_dim": policy_obs_dim,
+                    "pi_arch": (256, 256),
+                    "vf_arch": (256, 256),
+                    "log_std_init": -1.2,
+                },
+                device=device,
                 seed=args.seed,
                 verbose=0,
             )
@@ -742,6 +913,9 @@ def run_train(args: argparse.Namespace) -> None:
         run_meta = {
             "scene_meta": str(args.scene_meta),
             "scene_sha256": meta["scene_sha256"],
+            "device": device,
+            "obs_modality": obs_modality,
+            "tactile_feature_dim": tactile_feature_dim_for_modality(obs_modality),
             "goal_turns": args.goal_turns,
             "episode_seconds": args.episode_seconds,
             "n_envs": n_envs,
@@ -749,14 +923,14 @@ def run_train(args: argparse.Namespace) -> None:
             "total_timesteps": args.total_timesteps,
             "seed": args.seed,
             "slurm_job_id": os.environ.get("SLURM_JOB_ID", "local"),
-            "cuda_device": torch.cuda.get_device_name(0),
-            "policy_obs_dim": POLICY_OBS_DIM,
-            "critic_obs_dim": CRITIC_OBS_DIM,
+            "cuda_device": (torch.cuda.get_device_name(0) if device == "cuda" else "cpu"),
+            "policy_obs_dim": policy_obs_dim,
+            "critic_obs_dim": critic_obs_dim,
             "act_dim": ACT_DIM,
             "fixed_wrist": True,
         }
         (out_dir / "run_meta.json").write_text(json.dumps(run_meta, indent=2) + "\n")
-        print(f"Starting 1-GPU Asymmetric Sim-to-Real PPO: {json.dumps(run_meta)}", flush=True)
+        print(f"Starting Asymmetric Sim-to-Real PPO (device={device}): {json.dumps(run_meta)}", flush=True)
 
         cb = Sim2RealCurriculumCallback(
             raw_vec=raw_vec,
@@ -770,17 +944,27 @@ def run_train(args: argparse.Namespace) -> None:
             max_steps=max_steps,
             goal_turns=args.goal_turns,
             fixed_dr=(1.0 if args.polish else None),
+            obs_modality=obs_modality,
         )
         model.learn(total_timesteps=args.total_timesteps, callback=cb, reset_num_timesteps=True, progress_bar=False)
 
         # Final save & export best if never saved
         model.save(str(out_dir / "final_model.zip"))
         vecnorm.save(str(out_dir / "final_vecnorm.pkl"))
+        deploy_dir = out_dir / "deploy_bundle"
         if not (out_dir / "best_model.zip").exists():
             model.save(str(out_dir / "best_model.zip"))
             vecnorm.save(str(out_dir / "best_vecnorm.pkl"))
-            export_deploy_actor(model, vecnorm, out_dir / "deploy_bundle")
-            write_deploy_config(meta, gait_ref, out_dir / "deploy_bundle", goal_turns=args.goal_turns)
+            export_info = export_deploy_actor(model, vecnorm, deploy_dir, obs_modality=obs_modality)
+            write_deploy_config(meta, gait_ref, deploy_dir, goal_turns=args.goal_turns, obs_modality=obs_modality)
+        else:
+            export_info = json.loads((deploy_dir / "export_manifest.json").read_text())
+        _audit_exported_bundle_contract(
+            deploy_dir,
+            obs_modality=obs_modality,
+            hand_side=str(meta.get("hand_side", "left")),
+            export_info=export_info,
+        )
         if args.dual_bundle_root is not None:
             if should_promote_to_dual_bundle(
                 best_qualified=cb.best_qualified,
@@ -791,9 +975,10 @@ def run_train(args: argparse.Namespace) -> None:
                 update_dual_hand_bundle(
                     droot,
                     side=side,
-                    bundle_dir=out_dir / "deploy_bundle",
+                    bundle_dir=deploy_dir,
                     hand_model=str(meta.get("hand_model", "A3.2_v1.2")),
                     screw_direction=str(meta.get("screw_direction", "cw_tighten")),
+                    obs_modality=obs_modality,
                     source_run=str(out_dir),
                 )
                 print(f"Updated dual-hand bundle manifest at {droot / 'dual_hand_manifest.json'}", flush=True)
@@ -823,6 +1008,13 @@ def main() -> None:
     p.add_argument("--goal-turns", type=float, default=9.0)
     p.add_argument("--eval-every-updates", type=int, default=8)
     p.add_argument("--polish", action="store_true")
+    p.add_argument("--obs-modality", choices=VALID_MODALITIES, default=MODALITY_NO_TACTILE)
+    p.add_argument(
+        "--device",
+        choices=("cpu", "cuda", "auto"),
+        default="cpu",
+        help="Torch device for small-MLP PPO updates (default: cpu since Newton/MuJoCo rollouts are CPU-bound)",
+    )
     p.add_argument("--init-model", type=Path, default=None)
     p.add_argument("--init-vecnorm", type=Path, default=None)
     p.add_argument("--dual-bundle-root", type=Path, default=None)

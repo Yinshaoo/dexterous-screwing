@@ -23,6 +23,16 @@ import numpy as np
 
 from a32_knob_sim2real.deploy_real_hand import Sim2RealKnobController
 from a32_knob_sim2real.env_sim2real import A32KnobSim2RealEnv
+from a32_knob_sim2real.gait_math import TACTILE_SIM_FORCE_FULL_SCALE_N
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_WITH_TACTILE,
+    VALID_MODALITIES,
+    TactileDRParams,
+    TactileLatencyBuffer,
+    TactileProxyConfig,
+    apply_tactile_dr,
+    sample_tactile_dr_params,
+)
 
 
 AUDIT_NOM_24_YAWS = [float((i * 15.0 + 3.7) % 360.0) for i in range(24)]
@@ -83,6 +93,18 @@ def run_deploy_episode(
     ctrl.reset(q20_m)
     act_q = deque([init_q.copy() for _ in range(act_delay + 1)])
     obs_q = deque([(q20_m, qd20_m) for _ in range(obs_delay + 1)])
+    is_tactile = ctrl.obs_modality == MODALITY_WITH_TACTILE
+    tactile_cfg = TactileProxyConfig()
+    tactile_buf = TactileLatencyBuffer(max_delay_steps=8)
+    tactile_scale_n = float(ctrl.cfg.get("tactile_sim_force_full_scale_n", TACTILE_SIM_FORCE_FULL_SCALE_N))
+    if is_tactile:
+        tactile_dr = (
+            sample_tactile_dr_params(tactile_cfg, rng=rng, dr_scale=dr_level)
+            if (dr_level > 0.0 and explicit_dr is None)
+            else TactileDRParams.nominal()
+        )
+    else:
+        tactile_dr = TactileDRParams.nominal()
 
     max_steps = int(round(max_seconds / env.dt))
     f_all = []
@@ -106,8 +128,21 @@ def run_deploy_episode(
 
     for k in range(max_steps):
         q_in, qd_in = obs_q[0]
+        t_frame = None
+        if is_tactile:
+            raw_slot_norm = np.asarray(raw["slot_force_norm_n"], dtype=np.float64) / tactile_scale_n
+            raw_slot_uv = np.asarray(raw["slot_centroid_uv"], dtype=np.float64)
+            t_frame = apply_tactile_dr(
+                raw_slot_norm,
+                dr_params=tactile_dr,
+                config=tactile_cfg,
+                raw_centroid_uv=raw_slot_uv,
+                elapsed_s=float(raw["time_s"]),
+                latency_buffer=tactile_buf,
+                rng=rng,
+            )
         t0 = time.perf_counter()
-        q_des, tel = ctrl.step(q_in, qd_in, apply_slew_clamp=False)  # env.step already applies physical slew rate!
+        q_des, tel = ctrl.step(q_in, qd_in, tactile_frame=t_frame, apply_slew_clamp=False)  # env.step already applies physical slew rate!
         infer_times_us.append((time.perf_counter() - t0) * 1e6)
 
         act_q.append(q_des)
@@ -253,6 +288,7 @@ def main() -> None:
     p.add_argument("--scene-meta", type=Path, required=True)
     p.add_argument("--bundle-dir", type=Path, required=True)
     p.add_argument("--hand-side", choices=("left", "right"), default=None, help="Override hand side (defaults to scene_meta.hand_side)")
+    p.add_argument("--obs-modality", choices=VALID_MODALITIES, default=None, help="Enforce observation modality against bundle metadata")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--goal-turns", type=float, default=9.0)
     p.add_argument("--episode-seconds", type=float, default=20.0)
@@ -263,7 +299,12 @@ def main() -> None:
     meta = json.loads(args.scene_meta.read_text())
     hand_side = args.hand_side or str(meta.get("hand_side", "left"))
     env = A32KnobSim2RealEnv(meta)
-    ctrl = Sim2RealKnobController(args.bundle_dir, hand_side=hand_side, startup_ramp_s=0.0)
+    ctrl = Sim2RealKnobController(
+        args.bundle_dir,
+        hand_side=hand_side,
+        obs_modality=args.obs_modality,
+        startup_ramp_s=0.0,
+    )
 
     # 1. 24 held-out 360-deg nominal episodes (DR=0.0) + save episode 0 trace for bit-exact replay & video!
     nom_rows = []
@@ -347,6 +388,7 @@ def main() -> None:
         "bundle_dir": str(ctrl.bundle_dir),
         "hand_model": ctrl.hand_model,
         "hand_side": ctrl.hand_side,
+        "obs_modality": ctrl.obs_modality,
         "sdk_version": ctrl.sdk_version,
         "screw_direction": ctrl.screw_direction,
         "goal_turns": args.goal_turns,

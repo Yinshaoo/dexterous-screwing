@@ -35,6 +35,7 @@ Direct CLI dry-run:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import argparse
 import json
 import math
@@ -66,6 +67,25 @@ from a32_knob_sim2real.sdk_v2 import (
     sdk2_rotary_violations,
     validate_dual_hand_bundle,
 )
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    SDK2_TOUCH_PROTOCOL,
+    TACTILE_FEATURE_DIM,
+    TOUCH_MODE_COMBINED,
+    TOUCH_MODE_FORCE,
+    TOUCH_SLOT_COUNT,
+    VALID_MODALITIES,
+    TactileContractError,
+    TactileFrame,
+    TactileProxyConfig,
+    TouchSlotReading,
+    assemble_actor_observation,
+    build_modality_metadata,
+    decode_sdk2_touch_slots,
+    tactile_contract_check,
+    tactile_feature_dim_for_modality,
+)
 
 # Optional SDK 2.0.0 tactile telemetry roadmap constants (`AGIMani/a3.2_cpp_sdk_v2` `Types.h`).
 SDK2_TOUCH_SLOT_NUM = 6
@@ -85,13 +105,18 @@ def _layer_norm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> np.n
 
 
 class PureNumpyActor:
-    """Exact pure-NumPy 197D -> 256 -> 256 -> 13 MLP matching exported PyTorch AsymmetricActorCriticPolicy."""
+    """Exact pure-NumPy 197D (`no_tactile`) or 233D (`with_tactile`) -> 256 -> 256 -> 13 MLP."""
 
     def __init__(self, weights_npz: Path | str):
         d = np.load(weights_npz)
         self.policy_obs_dim = int(d["policy_obs_dim"])
         self.act_dim = int(d["act_dim"])
-        assert self.policy_obs_dim == POLICY_OBS_DIM and self.act_dim == ACT_DIM
+        valid_dims = (POLICY_OBS_DIM, POLICY_OBS_DIM + TACTILE_FEATURE_DIM)
+        if self.policy_obs_dim not in valid_dims or self.act_dim != ACT_DIM:
+            raise ValueError(
+                f"Unsupported actor dims: policy_obs_dim={self.policy_obs_dim} (expected one of {valid_dims}), "
+                f"act_dim={self.act_dim} (expected {ACT_DIM})"
+            )
         self.obs_mean = d["obs_mean"].astype(np.float64)
         self.obs_inv_std = 1.0 / np.sqrt(d["obs_var"].astype(np.float64) + float(d["obs_eps"]))
         self.clip_obs = float(d["clip_obs"])
@@ -101,8 +126,8 @@ class PureNumpyActor:
         self.ln1_w, self.ln1_b, self.ln1_eps = d["ln1_w"].astype(np.float64), d["ln1_b"].astype(np.float64), float(d["ln1_eps"])
         self.w_out, self.b_out = d["w_out"].astype(np.float64), d["b_out"].astype(np.float64)
 
-    def __call__(self, proprio_obs_197: np.ndarray) -> np.ndarray:
-        x = np.asarray(proprio_obs_197, dtype=np.float64).reshape(POLICY_OBS_DIM)
+    def __call__(self, actor_obs: np.ndarray) -> np.ndarray:
+        x = np.asarray(actor_obs, dtype=np.float64).reshape(self.policy_obs_dim)
         x = np.clip((x - self.obs_mean) * self.obs_inv_std, -self.clip_obs, self.clip_obs)
         h0 = np.tanh(_layer_norm(self.w0 @ x + self.b0, self.ln0_w, self.ln0_b, self.ln0_eps))
         h1 = np.tanh(_layer_norm(self.w1 @ h0 + self.b1, self.ln1_w, self.ln1_b, self.ln1_eps))
@@ -110,11 +135,20 @@ class PureNumpyActor:
         return np.clip(act, -1.0, 1.0).astype(np.float32)
 
 
-def resolve_side_bundle_dir(bundle_dir: Path | str, hand_side: str | None = None) -> Path:
+def resolve_side_bundle_dir(
+    bundle_dir: Path | str,
+    hand_side: str | None = None,
+    *,
+    expected_obs_modality: str | None = None,
+) -> Path:
     """Resolve either a single-side bundle directory OR a dual-hand (`left/` + `right/`) root."""
     bdir = Path(bundle_dir)
     if (bdir / "dual_hand_manifest.json").is_file():
-        manifest = validate_dual_hand_bundle(bdir, require_both_ready=False)
+        manifest = validate_dual_hand_bundle(
+            bdir,
+            require_both_ready=False,
+            expected_obs_modality=expected_obs_modality,
+        )
         side = hand_side or "left"
         if side not in VALID_HAND_SIDES:
             raise ValueError(f"Invalid hand_side={side!r}; expected one of {VALID_HAND_SIDES}")
@@ -134,20 +168,28 @@ def resolve_side_bundle_dir(bundle_dir: Path | str, hand_side: str | None = None
 
 
 class Sim2RealKnobController:
-    """Hardware-ready 50 Hz Pure-Proprioception Controller with SDK 2.0.0 safety guardrails & stall detection."""
+    """Hardware-ready 50 Hz Dual-Modality (`no_tactile` / `with_tactile`) Controller with SDK 2.0.0 safety guardrails."""
 
     def __init__(
         self,
         bundle_dir: Path | str,
         *,
         hand_side: str | None = None,
+        obs_modality: str | None = None,
         dt: float = CONTROL_DT,
         slew_rate_rad_s: float = 4.5,
         startup_ramp_s: float = 0.0,
         stall_err_thresh_rad: float = 0.16,
         stall_hold_s: float = 1.2,
         enforce_sdk2_limits: bool = True,
+        tactile_config: TactileProxyConfig | None = None,
+        tactile_zero_baseline: np.ndarray | Sequence[float] | None = None,
+        tactile_calibration_gain: np.ndarray | Sequence[float] | None = None,
+        tactile_combined_layout: str | None = None,
+        require_hardware_calibrated: bool = False,
     ):
+        if obs_modality is not None and obs_modality not in VALID_MODALITIES:
+            raise TactileContractError(f"Invalid obs_modality={obs_modality!r}; expected one of {VALID_MODALITIES}")
         bdir = resolve_side_bundle_dir(bundle_dir, hand_side=hand_side)
         self.bundle_dir = bdir
         self.cfg = json.loads((bdir / "deploy_config.json").read_text())
@@ -166,6 +208,38 @@ class Sim2RealKnobController:
             self.hardware_linkage_note = ""
 
         self.actor = PureNumpyActor(bdir / "actor_policy_weights.npz")
+
+        # Strict deploy-time dual-modality contract verification via `tactile_contract_check()`:
+        # Legacy pre-2x2 bundles without a `modality` field are accepted as `no_tactile` ONLY if their Actor
+        # weights are strictly 197D; any `with_tactile` bundle MUST explicitly declare full modality metadata.
+        if "modality" in self.cfg:
+            contract_meta: Mapping[str, Any] = self.cfg
+        else:
+            if self.actor.policy_obs_dim != POLICY_OBS_DIM:
+                raise TactileContractError(
+                    f"Bundle {bdir} omits 'modality' metadata yet has policy_obs_dim={self.actor.policy_obs_dim} != {POLICY_OBS_DIM}."
+                )
+            contract_meta = build_modality_metadata(
+                MODALITY_NO_TACTILE,
+                proprio_obs_dim=POLICY_OBS_DIM,
+                hand_side=self.hand_side,
+            )
+        expected_mod = obs_modality if obs_modality is not None else str(contract_meta.get("modality", MODALITY_NO_TACTILE))
+        self.modality_contract = tactile_contract_check(
+            contract_meta,
+            expected_modality=expected_mod,
+            actor_obs_dim=self.actor.policy_obs_dim,
+            expected_hand_side=self.hand_side,
+            require_hardware_calibrated=require_hardware_calibrated,
+        )
+        self.obs_modality = expected_mod
+        self.tactile_config = tactile_config if tactile_config is not None else TactileProxyConfig()
+        self.tactile_zero_baseline = tactile_zero_baseline
+        self.tactile_calibration_gain = tactile_calibration_gain
+        self.tactile_combined_layout = tactile_combined_layout
+        self._prev_tactile_force: np.ndarray | None = None
+        self._prev_tactile_valid: np.ndarray | None = None
+
         self.knots12 = np.asarray(self.cfg["gait_knots_12"], dtype=np.float64)
         self.q_start20 = np.asarray(self.cfg["start_qpos_rad"], dtype=np.float64)
         self.q_rl_curled8 = self.q_start20[12:].copy()
@@ -205,20 +279,66 @@ class Sim2RealKnobController:
         self.err_ema = 0.0
         self.stall_counter = 0
         self.stall_detected = False
+        self._prev_tactile_force = None
+        self._prev_tactile_valid = None
         self.hist.reset(q0[:12], self.q_cmd20[:12])
 
     def reset_sdk2_deg(self, q20_current_deg: np.ndarray | None = None) -> None:
         """Reset controller from SDK 2.0.0 joint angles in degrees."""
         self.reset(None if q20_current_deg is None else sdk2_deg_to_rad(q20_current_deg))
 
+    def _resolve_tactile_frame(
+        self,
+        *,
+        touch_slots: Sequence[TouchSlotReading | Mapping[str, Any] | Any] | None,
+        tactile_frame: TactileFrame | None,
+        combined_layout: str | None,
+    ) -> TactileFrame | None:
+        if self.obs_modality == MODALITY_NO_TACTILE:
+            if touch_slots is not None or tactile_frame is not None:
+                raise TactileContractError(
+                    "Zero-leakage violation: tactile input provided to a 'no_tactile' pure-proprioception controller."
+                )
+            return None
+        if touch_slots is not None and tactile_frame is not None:
+            raise TactileContractError("Provide either touch_slots or tactile_frame, not both.")
+        if touch_slots is None and tactile_frame is None:
+            raise TactileContractError(
+                "Missing tactile input: 'with_tactile' policy requires SDK 2.0.0 kFunTouchData (0x04) "
+                "touch_slots (or pre-decoded TactileFrame)."
+            )
+        if touch_slots is not None:
+            eff_layout = combined_layout if combined_layout is not None else self.tactile_combined_layout
+            frame = decode_sdk2_touch_slots(
+                touch_slots,
+                config=self.tactile_config,
+                zero_baseline=self.tactile_zero_baseline,
+                calibration_gain=self.tactile_calibration_gain,
+                prev_force_norm=self._prev_tactile_force,
+                prev_valid_mask=self._prev_tactile_valid,
+                combined_layout=eff_layout,
+                calibrated_for_hardware=bool(self.cfg.get("calibrated_for_hardware", False)),
+            )
+            self._prev_tactile_force = frame.force_norm.copy()
+            self._prev_tactile_valid = frame.valid_mask.copy()
+            return frame
+        if not isinstance(tactile_frame, TactileFrame):
+            raise TactileContractError(f"Expected TactileFrame, got {type(tactile_frame).__name__}")
+        self._prev_tactile_force = tactile_frame.force_norm.copy()
+        self._prev_tactile_valid = tactile_frame.valid_mask.copy()
+        return tactile_frame
+
     def step(
         self,
         q20_meas_rad: np.ndarray,
         qd20_meas_rad_s: np.ndarray | None = None,
         *,
+        touch_slots: Sequence[TouchSlotReading | Mapping[str, Any] | Any] | None = None,
+        tactile_frame: TactileFrame | None = None,
+        combined_layout: str | None = None,
         apply_slew_clamp: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Run one 50 Hz control tick using STRICTLY real proprioceptive measurements (radians)."""
+        """Run one 50 Hz control tick using real proprioception (+ SDK 2.0.0 `TouchSlot` in `with_tactile` mode)."""
         q_meas = np.asarray(q20_meas_rad, dtype=np.float64).reshape(20)
         if not np.isfinite(q_meas).all():
             raise RuntimeError("WATCHDOG: non-finite joint encoder reading!")
@@ -235,6 +355,11 @@ class Sim2RealKnobController:
 
         # Optional smooth hardware startup ramp from arbitrary initial posture -> safe wide q_start20
         if self.step_idx < self.startup_ramp_steps:
+            # Enforce modality hygiene during startup ramp as well (reject tactile stream on no_tactile!).
+            if self.obs_modality == MODALITY_NO_TACTILE and (touch_slots is not None or tactile_frame is not None):
+                raise TactileContractError(
+                    "Zero-leakage violation: tactile input provided to a 'no_tactile' controller during startup ramp."
+                )
             alpha = 0.5 - 0.5 * math.cos(math.pi * (self.step_idx + 1) / self.startup_ramp_steps)
             q_des = self._clamp_target20((1.0 - alpha) * self._q_init_hw + alpha * self.q_start20)
             if apply_slew_clamp:
@@ -248,6 +373,7 @@ class Sim2RealKnobController:
             return self.q_cmd20.copy(), {
                 "mode": "startup_ramp",
                 "hand_side": self.hand_side,
+                "obs_modality": self.obs_modality,
                 "sdk_version": A3_SDK_VERSION,
                 "step": self.step_idx,
                 "phi": 0.0,
@@ -256,7 +382,7 @@ class Sim2RealKnobController:
                 "stall_detected": False,
             }
 
-        # Build exact 197D pure-proprioception observation (ZERO privileged variables!)
+        # Build exact 197D pure-proprioception vector (+ 36D SDK 2.0.0 skin tactile in `with_tactile` mode)
         obs197 = self.hist.build(
             q_meas[:12],
             qd_meas[:12],
@@ -266,7 +392,18 @@ class Sim2RealKnobController:
             self.freq_hz,
             push_history=True,
         )
-        act13 = self.actor(obs197).astype(np.float64)
+        t_frame = self._resolve_tactile_frame(
+            touch_slots=touch_slots,
+            tactile_frame=tactile_frame,
+            combined_layout=combined_layout,
+        )
+        actor_obs = assemble_actor_observation(
+            obs197,
+            t_frame,
+            modality=self.obs_modality,
+            expected_proprio_dim=POLICY_OBS_DIM,
+        )
+        act13 = self.actor(actor_obs).astype(np.float64)
 
         q_des, self.res12, self.phi, self.freq_hz = compute_residual_target_20(
             act13,
@@ -288,7 +425,7 @@ class Sim2RealKnobController:
         else:
             q_out = q_des
 
-        # Pure-proprioceptive bottom-out / torque-stall monitor (no tactile or screw_z needed!)
+        # Pure-proprioceptive bottom-out / torque-stall monitor
         err_rms = float(np.sqrt(np.mean((self.q_cmd20[:12] - q_meas[:12]) ** 2)))
         self.err_ema = 0.90 * self.err_ema + 0.10 * err_rms
         if self.policy_step_idx > BLEND_STEPS + 40 and self.err_ema >= self.stall_err_thresh:
@@ -302,9 +439,10 @@ class Sim2RealKnobController:
         self.q_cmd20 = q_out.copy()
         self.step_idx += 1
         self.policy_step_idx += 1
-        return q_out.copy(), {
+        tel: dict[str, Any] = {
             "mode": "screwing",
             "hand_side": self.hand_side,
+            "obs_modality": self.obs_modality,
             "sdk_version": A3_SDK_VERSION,
             "step": self.step_idx,
             "policy_step": self.policy_step_idx,
@@ -315,18 +453,32 @@ class Sim2RealKnobController:
             "stall_detected": bool(self.stall_detected),
             "action13": act13.astype(np.float32),
         }
+        if t_frame is not None:
+            tel["tactile_valid_slots"] = int(np.sum(t_frame.valid_mask > 0.5))
+            tel["tactile_nan_replaced"] = int(t_frame.nan_replaced_count)
+        return q_out.copy(), tel
 
     def step_sdk2_deg(
         self,
         q20_meas_deg: np.ndarray,
         qd20_meas_deg_s: np.ndarray | None = None,
         *,
+        touch_slots: Sequence[TouchSlotReading | Mapping[str, Any] | Any] | None = None,
+        tactile_frame: TactileFrame | None = None,
+        combined_layout: str | None = None,
         apply_slew_clamp: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Run one 50 Hz tick in native A3 C++ SDK 2.0.0 degree units (`setJointAnglesDeg` ready)."""
         q_rad = sdk2_deg_to_rad(q20_meas_deg)
         qd_rad_s = None if qd20_meas_deg_s is None else sdk2_deg_to_rad(qd20_meas_deg_s)
-        q_cmd_rad, tel = self.step(q_rad, qd_rad_s, apply_slew_clamp=apply_slew_clamp)
+        q_cmd_rad, tel = self.step(
+            q_rad,
+            qd_rad_s,
+            touch_slots=touch_slots,
+            tactile_frame=tactile_frame,
+            combined_layout=combined_layout,
+            apply_slew_clamp=apply_slew_clamp,
+        )
         q_cmd_deg = rad_to_sdk2_deg(q_cmd_rad, strict=True)
         return q_cmd_deg, tel
 
@@ -339,23 +491,64 @@ class Sim2RealKnobController:
         return rad_to_sdk2_deg(self.safe_release_target(), strict=True)
 
 
+def _synthetic_sdk2_touch_slots(step_idx: int, *, combined_layout: str = "chw") -> list[TouchSlotReading]:
+    """Generate synthetic 6-slot SDK 2.0.0 `kFunTouchData (0x04)` readings for offline `with_tactile` dry-run."""
+    phase = 0.08 * step_idx
+    slots: list[TouchSlotReading] = []
+    for slot_i in range(TOUCH_SLOT_COUNT):
+        base = 0.35 + 0.15 * math.sin(phase + 0.9 * slot_i) if slot_i < 3 else 0.0
+        if slot_i == 5:
+            # Exercise offline palm slot (valid=False) every 5th tick
+            is_valid = (step_idx % 5) != 0
+            vals = np.zeros((2, 2), dtype=np.float64)
+            slots.append(TouchSlotReading(rows=2, cols=2, mode=TOUCH_MODE_FORCE, valid=is_valid, vals=vals, slot_index=slot_i))
+        elif slot_i == 1:
+            # Exercise SDK 2.0.0 Combined mode (2) with explicit 2x2x2 combined_layout & periodic NaN taxel masking
+            adc_g = np.full((2, 2), base * 0.9, dtype=np.float64)
+            frc_g = np.full((2, 2), base, dtype=np.float64)
+            if step_idx % 7 == 0:
+                frc_g[0, 1] = float("nan")
+            arr = np.stack([adc_g, frc_g], axis=0) if combined_layout == "chw" else np.stack([adc_g, frc_g], axis=-1)
+            slots.append(
+                TouchSlotReading(
+                    rows=2,
+                    cols=2,
+                    mode=TOUCH_MODE_COMBINED,
+                    valid=True,
+                    vals=arr,
+                    slot_index=slot_i,
+                    combined_layout=combined_layout,
+                )
+            )
+        else:
+            grid = np.full((2, 2), max(0.0, base), dtype=np.float64)
+            if slot_i == 0 and step_idx % 11 == 0:
+                grid[1, 0] = float("nan")
+            slots.append(TouchSlotReading(rows=2, cols=2, mode=TOUCH_MODE_FORCE, valid=True, vals=grid, slot_index=slot_i))
+    return slots
+
+
 def run_sdk2_dry_run(
     bundle_dir: Path | str,
     *,
     hand_side: str | None = None,
+    obs_modality: str | None = None,
     seconds: float = 10.0,
     startup_ramp_s: float = 1.0,
     slew_rate_rad_s: float = 4.5,
     require_v12: bool = False,
+    combined_layout: str = "chw",
 ) -> dict[str, Any]:
-    """Run an offline 50 Hz SDK 2.0.0 dry-run verifying degree framing, rotary limits, slew, stall & safe release."""
+    """Run an offline 50 Hz SDK 2.0.0 dry-run verifying degree framing, modality contract, rotary limits, slew, stall & safe release."""
     ctrl = Sim2RealKnobController(
         bundle_dir,
         hand_side=hand_side,
+        obs_modality=obs_modality,
         dt=CONTROL_DT,
         slew_rate_rad_s=slew_rate_rad_s,
         startup_ramp_s=startup_ramp_s,
         enforce_sdk2_limits=True,
+        tactile_combined_layout=combined_layout,
     )
     if require_v12 and ctrl.hand_model != A3_HAND_MODEL_V12:
         raise ValueError(f"Expected hand_model={A3_HAND_MODEL_V12!r}, got {ctrl.hand_model!r}")
@@ -371,13 +564,23 @@ def run_sdk2_dry_run(
     max_slew_rad_s = 0.0
     prev_cmd_rad = np.deg2rad(q_deg)
     rotary_violations = 0
+    nan_replaced_total = 0
     last_tel: dict[str, Any] = {}
+    is_tactile = ctrl.obs_modality == MODALITY_WITH_TACTILE
 
-    for _ in range(n_steps):
+    for step_i in range(n_steps):
+        slots = _synthetic_sdk2_touch_slots(step_i, combined_layout=combined_layout) if is_tactile else None
         t0 = time.perf_counter()
-        cmd_deg, tel = ctrl.step_sdk2_deg(q_deg, qd_deg, apply_slew_clamp=True)
+        cmd_deg, tel = ctrl.step_sdk2_deg(
+            q_deg,
+            qd_deg,
+            touch_slots=slots,
+            combined_layout=combined_layout if is_tactile else None,
+            apply_slew_clamp=True,
+        )
         infer_us.append((time.perf_counter() - t0) * 1e6)
         last_tel = tel
+        nan_replaced_total += int(tel.get("tactile_nan_replaced", 0))
 
         cmd_rad = np.deg2rad(cmd_deg.astype(np.float64))
         if sdk2_rotary_violations(cmd_rad):
@@ -393,16 +596,25 @@ def run_sdk2_dry_run(
     ctrl_stall = Sim2RealKnobController(
         bundle_dir,
         hand_side=hand_side,
+        obs_modality=ctrl.obs_modality,
         dt=CONTROL_DT,
         slew_rate_rad_s=slew_rate_rad_s,
         startup_ramp_s=0.0,
         enforce_sdk2_limits=True,
+        tactile_combined_layout=combined_layout,
     )
     q_frozen_deg = np.zeros(20, dtype=np.float64)
     ctrl_stall.reset_sdk2_deg(q_frozen_deg)
     stall_triggered = False
-    for _ in range(180):
-        _, st_tel = ctrl_stall.step_sdk2_deg(q_frozen_deg, np.zeros(20, dtype=np.float64), apply_slew_clamp=True)
+    for st_i in range(180):
+        st_slots = _synthetic_sdk2_touch_slots(st_i, combined_layout=combined_layout) if is_tactile else None
+        _, st_tel = ctrl_stall.step_sdk2_deg(
+            q_frozen_deg,
+            np.zeros(20, dtype=np.float64),
+            touch_slots=st_slots,
+            combined_layout=combined_layout if is_tactile else None,
+            apply_slew_clamp=True,
+        )
         if st_tel["stall_detected"]:
             stall_triggered = True
             break
@@ -422,6 +634,9 @@ def run_sdk2_dry_run(
         "bundle_dir": str(ctrl.bundle_dir),
         "hand_model": ctrl.hand_model,
         "hand_side": ctrl.hand_side,
+        "obs_modality": ctrl.obs_modality,
+        "policy_obs_dim": int(ctrl.actor.policy_obs_dim),
+        "tactile_feature_dim": tactile_feature_dim_for_modality(ctrl.obs_modality),
         "screw_direction": ctrl.screw_direction,
         "sdk_version": A3_SDK_VERSION,
         "steps": n_steps,
@@ -434,8 +649,16 @@ def run_sdk2_dry_run(
         "safe_release_deg_range": [round(float(q_rel_deg.min()), 2), round(float(q_rel_deg.max()), 2)],
         "stall_detector_verified": stall_triggered,
         "right_hand_linkage_note": ctrl.hardware_linkage_note or None,
+        "tactile_contract": {
+            "modality": ctrl.obs_modality,
+            "touch_protocol": SDK2_TOUCH_PROTOCOL if is_tactile else "none",
+            "sdk2_touch_slot_num": SDK2_TOUCH_SLOT_NUM if is_tactile else 0,
+            "combined_layout": combined_layout if is_tactile else None,
+            "tactile_nan_replaced_total": nan_replaced_total,
+            "uses_iq_feed_0x212": False,
+        },
         "tactile_roadmap": {
-            "required_for_current_policy": False,
+            "required_for_current_policy": is_tactile,
             "sdk2_touch_slot_num": SDK2_TOUCH_SLOT_NUM,
             "sdk2_modes": {"force": hex(SDK2_TOUCH_CMD_FORCE), "combined": hex(SDK2_TOUCH_CMD_COMBINED)},
         },
@@ -446,6 +669,13 @@ def main() -> None:
     p = argparse.ArgumentParser(description="A3.2_v1.2 + SDK 2.0.0 pure-NumPy single-knob deployment CLI")
     p.add_argument("--bundle", type=Path, required=True, help="Single-side bundle dir OR dual-hand bundle root")
     p.add_argument("--hand-side", choices=("left", "right"), default=None, help="Select left or right side")
+    p.add_argument(
+        "--obs-modality",
+        choices=VALID_MODALITIES,
+        default=None,
+        help="Require specific observation modality (default: auto-verify against bundle metadata)",
+    )
+    p.add_argument("--combined-layout", choices=("chw", "hwc"), default="chw", help="3D layout for SDK 2.0.0 Combined TouchSlot")
     p.add_argument("--dry-run", action="store_true", help="Run offline SDK 2.0.0 framing, limit, stall & release verification")
     p.add_argument("--seconds", type=float, default=6.0)
     p.add_argument("--startup-ramp-s", type=float, default=1.0)
@@ -457,10 +687,12 @@ def main() -> None:
     summary = run_sdk2_dry_run(
         args.bundle,
         hand_side=args.hand_side,
+        obs_modality=args.obs_modality,
         seconds=args.seconds,
         startup_ramp_s=args.startup_ramp_s,
         slew_rate_rad_s=args.slew_rate,
         require_v12=args.require_v12,
+        combined_layout=args.combined_layout,
     )
     print(json.dumps(summary, indent=2))
 

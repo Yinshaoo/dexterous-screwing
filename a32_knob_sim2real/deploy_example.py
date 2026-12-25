@@ -20,8 +20,13 @@ import time
 
 import numpy as np
 
-from a32_knob_sim2real.deploy_real_hand import A32_JOINT_ORDER, Sim2RealKnobController
+from a32_knob_sim2real.deploy_real_hand import (
+    A32_JOINT_ORDER,
+    Sim2RealKnobController,
+    _synthetic_sdk2_touch_slots,
+)
 from a32_knob_sim2real.sdk_v2 import A3_SDK_VERSION, sdk2_rotary_violations
+from a32_knob_sim2real.tactile_proxy import MODALITY_WITH_TACTILE, VALID_MODALITIES
 
 
 class A32SDK2HardwareInterfaceTemplate:
@@ -46,6 +51,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--bundle", type=Path, required=True, help="Single-side bundle dir OR dual-hand bundle root")
     p.add_argument("--hand-side", choices=("left", "right"), default=None, help="Select hand side when loading a dual-hand bundle")
+    p.add_argument("--obs-modality", choices=VALID_MODALITIES, default=None, help="Require specific observation modality")
     p.add_argument("--seconds", type=float, default=10.0)
     p.add_argument("--startup-ramp-s", type=float, default=1.0, help="Smooth cosine ramp from current pose -> safe pre-approach q_start")
     p.add_argument("--slew-rate", type=float, default=4.5, help="Hard per-step slew clamp (rad/s)")
@@ -55,6 +61,7 @@ def main() -> None:
     ctrl = Sim2RealKnobController(
         args.bundle,
         hand_side=args.hand_side,
+        obs_modality=args.obs_modality,
         dt=0.02,
         slew_rate_rad_s=args.slew_rate,
         startup_ramp_s=args.startup_ramp_s,
@@ -65,7 +72,10 @@ def main() -> None:
     q0_deg, _ = hw.read_joint_state_deg()
     ctrl.reset_sdk2_deg(q0_deg)
     print(f"Loaded pure-NumPy Sim2RealKnobController from {ctrl.bundle_dir}")
-    print(f"Hand model: {ctrl.hand_model} | Side: {ctrl.hand_side} | Screw dir: {ctrl.screw_direction} | SDK: {A3_SDK_VERSION}")
+    print(
+        f"Hand model: {ctrl.hand_model} | Side: {ctrl.hand_side} | Modality: {ctrl.obs_modality} | "
+        f"Screw dir: {ctrl.screw_direction} | SDK: {A3_SDK_VERSION}"
+    )
     if ctrl.hardware_linkage_note:
         print(f"NOTE: {ctrl.hardware_linkage_note}")
     print(f"Joint order (20D a3::Joint): {A32_JOINT_ORDER[0]} .. {A32_JOINT_ORDER[-1]}")
@@ -77,10 +87,12 @@ def main() -> None:
     max_slew_seen = 0.0
     prev_cmd_rad = np.deg2rad(q0_deg)
 
+    is_tactile = ctrl.obs_modality == MODALITY_WITH_TACTILE
     for k in range(n_steps):
         t_tick = time.perf_counter()
         q_meas_deg, qd_meas_deg = hw.read_joint_state_deg()
-        q_cmd_deg, tel = ctrl.step_sdk2_deg(q_meas_deg, qd_meas_deg, apply_slew_clamp=True)
+        slots = _synthetic_sdk2_touch_slots(k, combined_layout="chw") if is_tactile else None
+        q_cmd_deg, tel = ctrl.step_sdk2_deg(q_meas_deg, qd_meas_deg, touch_slots=slots, apply_slew_clamp=True)
         infer_us.append((time.perf_counter() - t_tick) * 1e6)
 
         q_cmd_rad = np.deg2rad(q_cmd_deg.astype(np.float64))

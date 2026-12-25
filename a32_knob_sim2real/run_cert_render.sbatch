@@ -19,55 +19,71 @@ export OMP_NUM_THREADS=1
 SIM_PY="${DATA_ROOT}/platform-migration/env-ae4adf9-mjcf/bin/python"
 RL_PY="${DATA_ROOT}/envs/rl/bin/python"
 HAND_SIDE="${HAND_SIDE:-left}"
+OBS_MODALITY="${OBS_MODALITY:-no_tactile}"
+case "${OBS_MODALITY}" in
+  no_tactile|with_tactile) ;;
+  *) echo "ERROR: Invalid OBS_MODALITY='${OBS_MODALITY}' (expected no_tactile or with_tactile)" >&2; exit 1 ;;
+esac
+export OBS_MODALITY
 SCENE_META="${SCENE_META:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/scene_${HAND_SIDE}/scene_meta.json}"
 RUN_DIR="${RUN_DIR:?Set RUN_DIR to trained run directory containing deploy_bundle and final_model.zip}"
-DUAL_BUNDLE_ROOT="${DUAL_BUNDLE_ROOT:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/dual_deploy_bundle}"
+if [ "${OBS_MODALITY}" = "with_tactile" ]; then
+  DUAL_BUNDLE_ROOT="${DUAL_BUNDLE_ROOT:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/dual_deploy_bundle_with_tactile}"
+  OUT_MP4="${OUT_MP4:-${DATA_ROOT}/platform-migration/latest-videos/00_a32_knob_sim2real_v12_${HAND_SIDE}_with_tactile_fixed_wrist_4N_1x.mp4}"
+else
+  DUAL_BUNDLE_ROOT="${DUAL_BUNDLE_ROOT:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/dual_deploy_bundle}"
+  OUT_MP4="${OUT_MP4:-${DATA_ROOT}/platform-migration/latest-videos/00_a32_knob_sim2real_v12_${HAND_SIDE}_fixed_wrist_4N_1x.mp4}"
+fi
 BEST_BUNDLE="${RUN_DIR}/deploy_bundle"
 FINAL_BUNDLE="${RUN_DIR}/final_deploy_bundle"
-OUT_MP4="${OUT_MP4:-${DATA_ROOT}/platform-migration/latest-videos/00_a32_knob_sim2real_v12_${HAND_SIDE}_fixed_wrist_4N_1x.mp4}"
 
-echo "=== [1/4] Export Final Pure-NumPy Deploy Bundle (${HAND_SIDE}) ==="
+echo "=== [1/4] Export Final Pure-NumPy Deploy Bundle (${HAND_SIDE}, ${OBS_MODALITY}) ==="
 "$RL_PY" -u -c "
-import json
+import json, os
 from pathlib import Path
 import gymnasium as gym, numpy as np
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from a32_knob_sim2real.asym_ppo import export_deploy_actor
 from a32_knob_sim2real.train_sim2real_ppo import write_deploy_config
-from a32_knob_sim2real.gait_math import CRITIC_OBS_DIM, ACT_DIM
+from a32_knob_sim2real.gait_math import ACT_DIM, obs_dims_for_modality
+
+obs_mod = os.environ['OBS_MODALITY']
+_, critic_dim = obs_dims_for_modality(obs_mod)
 
 class _Dummy(gym.Env):
     def __init__(self):
-        self.observation_space = gym.spaces.Box(-20, 20, shape=(CRITIC_OBS_DIM,), dtype=np.float32)
+        self.observation_space = gym.spaces.Box(-20, 20, shape=(critic_dim,), dtype=np.float32)
         self.action_space = gym.spaces.Box(-1, 1, shape=(ACT_DIM,), dtype=np.float32)
-    def reset(self, **kw): return np.zeros(CRITIC_OBS_DIM, np.float32), {}
-    def step(self, a): return np.zeros(CRITIC_OBS_DIM, np.float32), 0.0, True, False, {}
+    def reset(self, **kw): return np.zeros(critic_dim, np.float32), {}
+    def step(self, a): return np.zeros(critic_dim, np.float32), 0.0, True, False, {}
 
 rdir = Path('${RUN_DIR}')
 meta = json.loads(Path('${SCENE_META}').read_text())
 gait = json.loads((Path('${SCENE_META}').parent / 'tripod_gait_sim2real.json').read_text())
 vn = VecNormalize.load(str(rdir / 'final_vecnorm.pkl'), DummyVecEnv([_Dummy]))
 model = PPO.load(str(rdir / 'final_model.zip'), device='cpu')
-info = export_deploy_actor(model, vn, Path('${FINAL_BUNDLE}'), export_onnx=False)
-write_deploy_config(meta, gait, Path('${FINAL_BUNDLE}'), goal_turns=9.0)
+info = export_deploy_actor(model, vn, Path('${FINAL_BUNDLE}'), export_onnx=False, obs_modality=obs_mod)
+write_deploy_config(meta, gait, Path('${FINAL_BUNDLE}'), goal_turns=9.0, obs_modality=obs_mod)
 print('Exported final_deploy_bundle:', json.dumps(info, indent=2))
 "
 
-echo "=== [2/4] Independent 84-Episode Pure-NumPy Certification: best_deploy_bundle (${HAND_SIDE}) ==="
+echo "=== [2/4] Independent 84-Episode Pure-NumPy Certification: best_deploy_bundle (${HAND_SIDE}, ${OBS_MODALITY}) ==="
 "$SIM_PY" -u -m a32_knob_sim2real.eval_sim2real \
   --scene-meta "${SCENE_META}" \
   --bundle-dir "${BEST_BUNDLE}" \
   --hand-side "${HAND_SIDE}" \
+  --obs-modality "${OBS_MODALITY}" \
   --out-dir "${RUN_DIR}/cert_best" \
   --goal-turns 9.0 \
   --episode-seconds 20.0
 
-echo "=== [3/4] Independent 84-Episode Pure-NumPy Certification: final_deploy_bundle (${HAND_SIDE}) ==="
+echo "=== [3/4] Independent 84-Episode Pure-NumPy Certification: final_deploy_bundle (${HAND_SIDE}, ${OBS_MODALITY}) ==="
 "$SIM_PY" -u -m a32_knob_sim2real.eval_sim2real \
   --scene-meta "${SCENE_META}" \
   --bundle-dir "${FINAL_BUNDLE}" \
   --hand-side "${HAND_SIDE}" \
+  --obs-modality "${OBS_MODALITY}" \
   --out-dir "${RUN_DIR}/cert_final" \
   --goal-turns 9.0 \
   --episode-seconds 20.0
@@ -104,7 +120,7 @@ if [ "${CHAMPION_DIR}" = "cert_final" ]; then
 fi
 
 "$RL_PY" -u -c "
-import json
+import json, os
 from pathlib import Path
 from a32_knob_sim2real.sdk_v2 import update_dual_hand_bundle
 meta = json.loads(Path('${SCENE_META}').read_text())
@@ -114,9 +130,10 @@ update_dual_hand_bundle(
     bundle_dir='${CHAMPION_BUNDLE}',
     hand_model=str(meta.get('hand_model', 'A3.2_v1.2')),
     screw_direction=str(meta.get('screw_direction', 'cw_tighten')),
+    obs_modality=os.environ['OBS_MODALITY'],
     source_run='${RUN_DIR}',
 )
-print('Updated dual-hand bundle (${HAND_SIDE}) at ${DUAL_BUNDLE_ROOT}')
+print('Updated dual-hand bundle (${HAND_SIDE}, ' + os.environ['OBS_MODALITY'] + ') at ${DUAL_BUNDLE_ROOT}')
 "
 
 "$RL_PY" -u -m a32_knob_sim2real.render_sim2real_video \

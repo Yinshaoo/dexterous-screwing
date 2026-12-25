@@ -10,6 +10,12 @@ import math
 import numpy as np
 
 
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    tactile_feature_dim_for_modality,
+)
+
+
 # Control & Residual Tripod Gait constants (50 Hz real-hardware interface)
 CONTROL_HZ = 50.0
 CONTROL_DT = 1.0 / CONTROL_HZ
@@ -40,7 +46,18 @@ POLICY_OBS_DIM = CURR_FRAME_DIM + HIST_LEN * HIST_FRAME_DIM  # 53 + 144 = 197D
 #   knob_kin (9) + finger_forces_3d_and_norm (12) + board_force (1) + pad_rel_knob (9)
 #   + tau_shares (3) + dr_params (9) = 43D
 PRIV_OBS_DIM = 43
-CRITIC_OBS_DIM = POLICY_OBS_DIM + PRIV_OBS_DIM  # 197 + 43 = 240D
+CRITIC_OBS_DIM = POLICY_OBS_DIM + PRIV_OBS_DIM  # 197 + 43 = 240D (no_tactile default)
+
+# Reference simulation full-scale contact force (N) normalizing 6-slot tactile proxy into [0, 1].
+# Heavy tactile DR (gain 0.5-2.0x) covers effective full-scale [3.0, 12.0] N across episodes.
+TACTILE_SIM_FORCE_FULL_SCALE_N = 6.0
+
+
+def obs_dims_for_modality(obs_modality: str = MODALITY_NO_TACTILE) -> tuple[int, int]:
+    """Return `(policy_obs_dim, critic_obs_dim)` for `no_tactile` (197, 240) or `with_tactile` (233, 276)."""
+    t_dim = tactile_feature_dim_for_modality(obs_modality)
+    policy_dim = POLICY_OBS_DIM + t_dim
+    return policy_dim, policy_dim + PRIV_OBS_DIM
 
 
 def eval_gait_knots(knots12: np.ndarray, phi: float) -> np.ndarray:

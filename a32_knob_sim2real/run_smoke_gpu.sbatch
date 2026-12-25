@@ -1,4 +1,5 @@
 #!/bin/bash
+# NOTE: a32_knob_sim2real rollouts run on CPU MuJoCo; prefer run_smoke_cpu.sbatch (--gres=none, --device cpu).
 #SBATCH --job-name=a32-s2r-smk
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:1
@@ -18,11 +19,23 @@ export MKL_NUM_THREADS=1
 
 RL_PY="${DATA_ROOT}/envs/rl/bin/python"
 HAND_SIDE="${HAND_SIDE:-left}"
+OBS_MODALITY="${OBS_MODALITY:-no_tactile}"
+case "${OBS_MODALITY}" in
+  no_tactile|with_tactile) ;;
+  *) echo "ERROR: Invalid OBS_MODALITY='${OBS_MODALITY}' (expected no_tactile or with_tactile)" >&2; exit 1 ;;
+esac
 SCENE_META="${SCENE_META:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/scene_${HAND_SIDE}/scene_meta.json}"
-OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/smoke-${HAND_SIDE}-${SLURM_JOB_ID}}"
+if [ "${OBS_MODALITY}" = "with_tactile" ]; then
+  OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/smoke-${HAND_SIDE}-with_tactile-${SLURM_JOB_ID:-local}}"
+else
+  OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/smoke-${HAND_SIDE}-${SLURM_JOB_ID:-local}}"
+fi
 
+DEVICE="${DEVICE:-cuda}"
 "$RL_PY" -u -m a32_knob_sim2real.train_sim2real_ppo \
   --mode smoke \
+  --device "${DEVICE}" \
+  --obs-modality "${OBS_MODALITY}" \
   --scene-meta "$SCENE_META" \
   --out-dir "$OUT_DIR" \
   --goal-turns 9.0

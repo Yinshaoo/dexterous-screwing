@@ -482,6 +482,32 @@ class A32KnobSim2RealEnv:
         total_normal = 0.0
         tighten_torque_nm = 0.0
 
+        # 6-slot skin tactile proxy channels matching SDK 2.0.0 kTouchSlotNum=6:
+        #   slots 0..4 = thumb/index/middle/ring/little, slot 5 = palm/aux
+        slot_force_world = np.zeros((6, 3), dtype=np.float64)
+        slot_normal_n = np.zeros(6, dtype=np.float64)
+        slot_contact_count = np.zeros(6, dtype=int)
+        slot_centroid_wsum = np.zeros((6, 2), dtype=np.float64)
+        slot_centroid_wtot = np.zeros(6, dtype=np.float64)
+
+        def _accum_slot_tactile(hand_body: int, grp_idx: int, c_obj, f_vec_local: np.ndarray, force_sign: float) -> None:
+            if not (0 <= grp_idx < 6):
+                return
+            f_world = force_sign * (c_obj.frame.reshape(3, 3).T @ f_vec_local[:3])
+            fn_pos = max(0.0, float(f_vec_local[0]))
+            f_mag = float(np.linalg.norm(f_vec_local[:3]))
+            slot_force_world[grp_idx] += f_world
+            slot_normal_n[grp_idx] += fn_pos
+            slot_contact_count[grp_idx] += 1
+            if f_mag > 1e-9:
+                local_p = (c_obj.pos - d.xpos[hand_body]) @ d.xmat[hand_body].reshape(3, 3)
+                scale = 0.04 if grp_idx == 5 else 0.015
+                u_val = float(np.clip(local_p[0] / scale, -1.0, 1.0))
+                v_val = float(np.clip(local_p[1] / scale, -1.0, 1.0))
+                slot_centroid_wsum[grp_idx, 0] += f_mag * u_val
+                slot_centroid_wsum[grp_idx, 1] += f_mag * v_val
+                slot_centroid_wtot[grp_idx] += f_mag
+
         for idx in range(int(d.ncon)):
             c = d.contact[idx]
             b1, b2 = int(m.geom_bodyid[c.geom1]), int(m.geom_bodyid[c.geom2])
@@ -490,12 +516,16 @@ class A32KnobSim2RealEnv:
             elif b2 == self.knob_body:
                 other, sign = b1, 1.0
             else:
-                if (b1 == self.board_body and self.body_finger_group[b2] >= 0) or (
-                    b2 == self.board_body and self.body_finger_group[b1] >= 0
-                ):
+                if b1 == self.board_body and self.body_finger_group[b2] >= 0:
                     mujoco.mj_contactForce(m, d, idx, fbuf)
                     board_contacts += 1
                     board_force_n += float(np.linalg.norm(fbuf[:3]))
+                    _accum_slot_tactile(b2, int(self.body_finger_group[b2]), c, fbuf, -1.0)
+                elif b2 == self.board_body and self.body_finger_group[b1] >= 0:
+                    mujoco.mj_contactForce(m, d, idx, fbuf)
+                    board_contacts += 1
+                    board_force_n += float(np.linalg.norm(fbuf[:3]))
+                    _accum_slot_tactile(b1, int(self.body_finger_group[b1]), c, fbuf, 1.0)
                 continue
 
             grp = int(self.body_finger_group[other])
@@ -503,6 +533,7 @@ class A32KnobSim2RealEnv:
                 continue
 
             mujoco.mj_contactForce(m, d, idx, fbuf)
+            _accum_slot_tactile(other, grp, c, fbuf, sign)
             fn = max(0.0, float(fbuf[0]))
             f_world_on_knob = sign * (c.frame.reshape(3, 3).T @ fbuf[:3])
             r = c.pos - knob_pos
@@ -533,6 +564,14 @@ class A32KnobSim2RealEnv:
 
         # Strict 3D resultant contact force magnitude per finger (||F_i||_2 >= normal_force!)
         finger_force_norm_n = np.linalg.norm(finger_force, axis=1)
+        slot_force_norm_n = np.linalg.norm(slot_force_world, axis=1)
+        slot_centroid_uv = np.zeros((6, 2), dtype=np.float64)
+        nz_slot = slot_centroid_wtot > 1e-12
+        slot_centroid_uv[nz_slot] = np.clip(
+            slot_centroid_wsum[nz_slot] / slot_centroid_wtot[nz_slot, None],
+            -1.0,
+            1.0,
+        )
         return {
             "hand_knob_contacts": total_contacts,
             "pad_contacts": pad_contacts,
@@ -548,6 +587,11 @@ class A32KnobSim2RealEnv:
             "finger_torque_cw_nm": finger_torque_cw,
             "finger_count": finger_count,
             "finger_pad": finger_pad,
+            "slot_force_world": slot_force_world,
+            "slot_force_norm_n": slot_force_norm_n,
+            "slot_normal_n": slot_normal_n,
+            "slot_centroid_uv": slot_centroid_uv,
+            "slot_contact_count": slot_contact_count,
         }
 
     def observe(self) -> dict:

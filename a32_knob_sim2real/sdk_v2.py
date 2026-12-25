@@ -417,7 +417,11 @@ def _copy_side_bundle(src_dir: Path, dst_dir: Path) -> dict[str, Any]:
         "hand_side": cfg.get("hand_side", "left"),
         "sdk_version": cfg.get("sdk_version", A3_SDK_VERSION),
         "screw_direction": cfg.get("screw_direction", "cw_tighten"),
+        "obs_modality": cfg.get("modality", "no_tactile"),
     }}
+
+
+VALID_BUNDLE_OBS_MODALITIES: tuple[str, ...] = ("no_tactile", "with_tactile")
 
 
 def _package_dual_hand_bundle_unlocked(
@@ -427,12 +431,22 @@ def _package_dual_hand_bundle_unlocked(
     right_bundle_dir: Path | str | None = None,
     hand_model: str = A3_HAND_MODEL_V12,
     screw_direction: str = "cw_tighten",
+    obs_modality: str = "no_tactile",
     left_source_run: str | None = None,
     right_source_run: str | None = None,
     prior_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if screw_direction not in VALID_SCREW_DIRECTIONS:
         raise ValueError(f"Invalid screw_direction={screw_direction!r}; expected one of {VALID_SCREW_DIRECTIONS}")
+    if obs_modality not in VALID_BUNDLE_OBS_MODALITIES:
+        raise ValueError(f"Invalid obs_modality={obs_modality!r}; expected one of {VALID_BUNDLE_OBS_MODALITIES}")
+    if prior_manifest is not None:
+        prior_mod = prior_manifest.get("obs_modality", "no_tactile")
+        if prior_mod != obs_modality:
+            raise ValueError(
+                f"Modality isolation violation: dual-hand bundle {out} has obs_modality={prior_mod!r}, "
+                f"cannot overwrite with {obs_modality!r}. Use a separate modality bundle directory."
+            )
     prior_sides = (prior_manifest or {}).get("sides", {})
     sides_meta: dict[str, dict[str, Any]] = {}
 
@@ -445,8 +459,9 @@ def _package_dual_hand_bundle_unlocked(
                 "status": "pending_retrain",
                 "subdir": side,
                 "hand_side": side,
+                "obs_modality": obs_modality,
                 "screw_direction": screw_direction,
-                "note": f"Dedicated {side}-hand {screw_direction} policy not yet trained; mirroring opposite hand is forbidden due to thread chirality.",
+                "note": f"Dedicated {side}-hand {screw_direction} ({obs_modality}) policy not yet trained; mirroring opposite hand is forbidden due to thread chirality.",
             }
             continue
         src_p = Path(src)
@@ -461,6 +476,12 @@ def _package_dual_hand_bundle_unlocked(
             raise ChiralityViolationError(
                 f"Screw direction mismatch for {side}/: expected '{screw_direction}', got '{cfg_dir}'."
             )
+        cfg_mod = info["deploy_config_summary"]["obs_modality"]
+        if cfg_mod != obs_modality:
+            raise ValueError(
+                f"Modality mismatch for {side}/: bundle {src_p} declares modality={cfg_mod!r}, "
+                f"expected obs_modality={obs_modality!r}."
+            )
         # Preserve original source_run provenance when re-referencing an already-packaged side directory.
         resolved_source_run = src_run
         if resolved_source_run is None:
@@ -473,6 +494,7 @@ def _package_dual_hand_bundle_unlocked(
             "status": "ready",
             "subdir": side,
             "hand_side": side,
+            "obs_modality": cfg_mod,
             "screw_direction": cfg_dir,
             "hand_model": info["deploy_config_summary"]["hand_model"],
             "sdk_version": info["deploy_config_summary"]["sdk_version"],
@@ -494,6 +516,7 @@ def _package_dual_hand_bundle_unlocked(
         "schema_version": 1,
         "policy_retention_rule": "dual_hand_left_and_right_per_single_hand_policy",
         "hand_model": hand_model,
+        "obs_modality": obs_modality,
         "sdk_version": A3_SDK_VERSION,
         "sdk_interface_release": A3_SDK_INTERFACE_RELEASE,
         "sdk_source_repo": A3_SDK_SOURCE_REPO,
@@ -516,6 +539,7 @@ def package_dual_hand_bundle(
     right_bundle_dir: Path | str | None = None,
     hand_model: str = A3_HAND_MODEL_V12,
     screw_direction: str = "cw_tighten",
+    obs_modality: str = "no_tactile",
     left_source_run: str | None = None,
     right_source_run: str | None = None,
 ) -> dict[str, Any]:
@@ -536,6 +560,7 @@ def package_dual_hand_bundle(
                 right_bundle_dir=right_bundle_dir,
                 hand_model=hand_model,
                 screw_direction=screw_direction,
+                obs_modality=obs_modality,
                 left_source_run=left_source_run,
                 right_source_run=right_source_run,
                 prior_manifest=prior,
@@ -551,6 +576,7 @@ def update_dual_hand_bundle(
     bundle_dir: Path | str,
     hand_model: str = A3_HAND_MODEL_V12,
     screw_direction: str = "cw_tighten",
+    obs_modality: str = "no_tactile",
     source_run: str | None = None,
 ) -> dict[str, Any]:
     """Concurrency-safe single-side update to a shared dual-hand bundle preserving the opposite side verbatim."""
@@ -582,6 +608,7 @@ def update_dual_hand_bundle(
                 right_bundle_dir=existing_right,
                 hand_model=hand_model,
                 screw_direction=screw_direction,
+                obs_modality=obs_modality,
                 left_source_run=left_src_run,
                 right_source_run=right_src_run,
                 prior_manifest=prior,
@@ -595,8 +622,9 @@ def validate_dual_hand_bundle(
     *,
     require_both_ready: bool = False,
     expected_screw_direction: str | None = "cw_tighten",
+    expected_obs_modality: str | None = None,
 ) -> dict[str, Any]:
-    """Verify integrity, SHA-256 checksums, SDK 2.0.0 compatibility, and chirality safety of a dual-hand bundle."""
+    """Verify integrity, SHA-256 checksums, SDK 2.0.0 compatibility, modality consistency, and chirality safety."""
     root = Path(bundle_root)
     mpath = root / "dual_hand_manifest.json"
     if not mpath.is_file():
@@ -610,6 +638,13 @@ def validate_dual_hand_bundle(
     if expected_screw_direction is not None and manifest_dir != expected_screw_direction:
         raise ChiralityViolationError(
             f"Expected screw_direction={expected_screw_direction!r}, got {manifest_dir!r}"
+        )
+    manifest_mod = manifest.get("obs_modality", "no_tactile")
+    if manifest_mod not in VALID_BUNDLE_OBS_MODALITIES:
+        raise ValueError(f"Invalid manifest obs_modality={manifest_mod!r}")
+    if expected_obs_modality is not None and manifest_mod != expected_obs_modality:
+        raise ValueError(
+            f"Dual-hand bundle {root} has obs_modality={manifest_mod!r}, expected {expected_obs_modality!r}"
         )
 
     sides = manifest.get("sides", {})
@@ -628,6 +663,10 @@ def validate_dual_hand_bundle(
                 raise ChiralityViolationError(
                     f"Side '{side}' manifest entry screw_direction={entry.get('screw_direction')!r} != {manifest_dir!r}"
                 )
+            if entry.get("obs_modality", manifest_mod) != manifest_mod:
+                raise ValueError(
+                    f"Side '{side}' manifest entry obs_modality={entry.get('obs_modality')!r} != {manifest_mod!r}"
+                )
             sdir = root / entry["subdir"]
             for fname, expected_sha in files_sha.items():
                 fp = sdir / fname
@@ -643,6 +682,11 @@ def validate_dual_hand_bundle(
             if cfg_dir != manifest_dir:
                 raise ChiralityViolationError(
                     f"{side}/deploy_config.json declares screw_direction={cfg_dir!r}, expected {manifest_dir!r}"
+                )
+            cfg_mod = cfg.get("modality", "no_tactile")
+            if cfg_mod != manifest_mod:
+                raise ValueError(
+                    f"{side}/deploy_config.json declares modality={cfg_mod!r}, expected {manifest_mod!r}"
                 )
         elif st == "pending_retrain":
             if require_both_ready:

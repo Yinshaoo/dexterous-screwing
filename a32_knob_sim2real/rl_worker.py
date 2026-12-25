@@ -28,11 +28,23 @@ from a32_knob_sim2real.gait_math import (
     ACT_DIM,
     BASE_FREQ_HZ,
     BLEND_STEPS,
-    CRITIC_OBS_DIM,
     POLICY_OBS_DIM,
     PRIV_OBS_DIM,
+    TACTILE_SIM_FORCE_FULL_SCALE_N,
     ProprioceptionHistory,
     compute_residual_target_20,
+    obs_dims_for_modality,
+)
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    VALID_MODALITIES,
+    TactileDRParams,
+    TactileLatencyBuffer,
+    TactileProxyConfig,
+    apply_tactile_dr,
+    assemble_actor_observation,
+    sample_tactile_dr_params,
 )
 
 
@@ -48,7 +60,16 @@ class A32Sim2RealRLCore:
         goal_turns: float = 10.5,
         dr_level: float = 0.0,
         polish_mode: bool = False,
+        obs_modality: str = MODALITY_NO_TACTILE,
     ):
+        if obs_modality not in VALID_MODALITIES:
+            raise ValueError(f"Invalid obs_modality={obs_modality!r}; expected one of {VALID_MODALITIES}")
+        self.obs_modality = str(obs_modality)
+        self.policy_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
+        self.tactile_cfg = TactileProxyConfig()
+        self.tactile_dr_params = TactileDRParams.nominal()
+        self.tactile_latency_buf = TactileLatencyBuffer(max_delay_steps=8)
+
         self.meta = json.loads(scene_meta_path.read_text())
         gait_path = gait_ref_path or (scene_meta_path.parent / "tripod_gait_sim2real.json")
         self.gait = json.loads(gait_path.read_text())
@@ -157,9 +178,34 @@ class A32Sim2RealRLCore:
             self.freq_hz,
             push_history=push_history,
         )
+        if self.obs_modality == MODALITY_NO_TACTILE:
+            actor_obs = assemble_actor_observation(
+                prop,
+                None,
+                modality=MODALITY_NO_TACTILE,
+                expected_proprio_dim=POLICY_OBS_DIM,
+            )
+        else:
+            raw_slot_norm = np.asarray(raw["slot_force_norm_n"], dtype=np.float64) / TACTILE_SIM_FORCE_FULL_SCALE_N
+            raw_slot_uv = np.asarray(raw["slot_centroid_uv"], dtype=np.float64)
+            t_frame = apply_tactile_dr(
+                raw_slot_norm,
+                dr_params=self.tactile_dr_params,
+                config=self.tactile_cfg,
+                raw_centroid_uv=raw_slot_uv,
+                elapsed_s=float(raw["time_s"]),
+                latency_buffer=self.tactile_latency_buf,
+                rng=self.rng,
+            )
+            actor_obs = assemble_actor_observation(
+                prop,
+                t_frame,
+                modality=MODALITY_WITH_TACTILE,
+                expected_proprio_dim=POLICY_OBS_DIM,
+            )
         priv = self._priv_obs(raw)
-        full = np.concatenate([prop, priv])
-        assert full.shape == (CRITIC_OBS_DIM,)
+        full = np.concatenate([actor_obs, priv])
+        assert full.shape == (self.critic_obs_dim,)
         return full
 
     def reset(
@@ -222,6 +268,15 @@ class A32Sim2RealRLCore:
         q12_m, qd12_m = self._noisy_proprio(raw)
         self.obs_meas_queue = deque([(q12_m, qd12_m) for _ in range(self.obs_delay_steps + 1)])
         self.hist.reset(q12_m, self.q_cmd20[:12])
+        self.tactile_latency_buf.reset()
+        if self.obs_modality == MODALITY_WITH_TACTILE:
+            self.tactile_dr_params = sample_tactile_dr_params(
+                self.tactile_cfg,
+                rng=self.rng,
+                dr_scale=self.dr_level,
+            )
+        else:
+            self.tactile_dr_params = TactileDRParams.nominal()
 
         self.stats = {
             "init_yaw_deg": self.init_yaw_deg,
@@ -460,6 +515,7 @@ def main() -> None:
     p.add_argument("--goal-turns", type=float, default=10.5)
     p.add_argument("--dr-level", type=float, default=0.0)
     p.add_argument("--polish", action="store_true")
+    p.add_argument("--obs-modality", choices=VALID_MODALITIES, default=MODALITY_NO_TACTILE)
     args = p.parse_args()
 
     core = A32Sim2RealRLCore(
@@ -469,10 +525,11 @@ def main() -> None:
         goal_turns=args.goal_turns,
         dr_level=args.dr_level,
         polish_mode=args.polish,
+        obs_modality=args.obs_modality,
     )
     stdin = sys.stdin.buffer
     stdout = proto_out
-    stdout.write(struct.pack("<BII", 0xAA, CRITIC_OBS_DIM, ACT_DIM))
+    stdout.write(struct.pack("<BII", 0xAA, core.critic_obs_dim, ACT_DIM))
     stdout.flush()
 
     while True:
@@ -500,7 +557,13 @@ def main() -> None:
                 stdout.write(ib)
             stdout.flush()
         elif cmd == b"Q":
-            payload = json.dumps({"contract": core.sim.contract_summary(), "dr_level": core.dr_level}).encode("utf-8")
+            payload = json.dumps({
+                "contract": core.sim.contract_summary(),
+                "dr_level": core.dr_level,
+                "obs_modality": core.obs_modality,
+                "policy_obs_dim": core.policy_obs_dim,
+                "critic_obs_dim": core.critic_obs_dim,
+            }).encode("utf-8")
             stdout.write(struct.pack("<I", len(payload)))
             stdout.write(payload)
             stdout.flush()

@@ -12,7 +12,19 @@ import unittest
 
 import numpy as np
 
-from a32_knob_sim2real.deploy_real_hand import Sim2RealKnobController, resolve_side_bundle_dir, run_sdk2_dry_run
+from a32_knob_sim2real.asym_ppo import (
+    AsymmetricActorCriticPolicy,
+    export_deploy_actor,
+    verify_zero_privilege_leakage,
+)
+from a32_knob_sim2real.deploy_real_hand import (
+    PureNumpyActor,
+    Sim2RealKnobController,
+    _synthetic_sdk2_touch_slots,
+    resolve_side_bundle_dir,
+    run_sdk2_dry_run,
+)
+from a32_knob_sim2real.gait_math import ACT_DIM, CRITIC_OBS_DIM, POLICY_OBS_DIM, obs_dims_for_modality
 from a32_knob_sim2real.hand_v12 import (
     DEFAULT_DATA_ROOT,
     load_hand_asset,
@@ -20,7 +32,31 @@ from a32_knob_sim2real.hand_v12 import (
     pad_frames,
 )
 from a32_knob_sim2real.render_sim2real_video import camera_presets_for_side, resolve_hand_base_link
-from a32_knob_sim2real.train_sim2real_ppo import compute_eval_score, should_promote_to_dual_bundle
+from a32_knob_sim2real.train_sim2real_ppo import (
+    _verify_dual_bundle_modality_isolation,
+    compute_eval_score,
+    resolve_torch_device,
+    should_promote_to_dual_bundle,
+    write_deploy_config,
+)
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    SDK2_TOUCH_PROTOCOL,
+    TACTILE_FEATURE_DIM,
+    TOUCH_MODE_COMBINED,
+    TOUCH_MODE_FORCE,
+    TactileContractError,
+    TactileDRParams,
+    TactileLatencyBuffer,
+    TactileProxyConfig,
+    TouchSlotReading,
+    apply_tactile_dr,
+    decode_sdk2_touch_slots,
+    sample_tactile_dr_params,
+    tactile_contract_check,
+    verify_no_tactile_zero_leakage,
+)
 from a32_knob_sim2real.sdk_v2 import (
     A3_HAND_MODEL_LEGACY,
     A3_HAND_MODEL_V12,
@@ -446,6 +482,308 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
             self.assertEqual(sdk2_rotary_violations(np.deg2rad(cmd_deg.astype(np.float64))), [])
             q_deg = 0.7 * q_deg + 0.3 * cmd_deg.astype(np.float64)
         self.assertEqual(tel["sdk_version"], "2.0.0")
+
+    def _make_dummy_scene_and_gait(self, hand_side: str) -> tuple[dict, dict]:
+        v12 = load_hand_asset(A3_HAND_MODEL_V12, hand_side)
+        q_start = np.clip(np.zeros(20, dtype=np.float64), v12.limits[:, 0], v12.limits[:, 1])
+        scene_meta = {
+            "hand_model": A3_HAND_MODEL_V12,
+            "hand_side": hand_side,
+            "hand_base_link": "palm_link",
+            "screw_direction": "cw_tighten",
+            "hand_position_m": [0.0, 0.0, 0.1],
+            "hand_quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
+            "hand_euler_xyz_deg": [0.0, 0.0, 0.0],
+            "start_qpos_rad": q_start.tolist(),
+            "nominal_qpos_rad": q_start.tolist(),
+            "hand_urdf_lower_20": v12.limits[:, 0].tolist(),
+            "hand_urdf_upper_20": v12.limits[:, 1].tolist(),
+            "physics": {
+                "natural_flexion_floor_rad": np.zeros(12, dtype=np.float64).tolist(),
+                "hand_kp": 3.5,
+                "hand_kd": 0.15,
+                "hand_effort_limit_nm": 0.35,
+                "hand_target_rate_rad_s": 5.0,
+            },
+        }
+        gait_ref = {
+            "knots_12": np.tile(np.full(12, 0.35, dtype=np.float64), (8, 1)).tolist(),
+        }
+        return scene_meta, gait_ref
+
+    def _export_cpu_ppo_bundle(self, out_dir: Path, *, hand_side: str, obs_modality: str, seed: int) -> dict:
+        import gymnasium as gym
+        from stable_baselines3 import PPO
+        from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+
+        policy_dim, critic_dim = obs_dims_for_modality(obs_modality)
+
+        class _ZeroEnv(gym.Env):
+            def __init__(self):
+                self.observation_space = gym.spaces.Box(-20.0, 20.0, shape=(critic_dim,), dtype=np.float32)
+                self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
+
+            def reset(self, *, seed=None, options=None):
+                return np.zeros(critic_dim, dtype=np.float32), {}
+
+            def step(self, action):
+                return np.zeros(critic_dim, dtype=np.float32), 0.0, True, False, {}
+
+        vn = VecNormalize(DummyVecEnv([_ZeroEnv]), norm_obs=True, norm_reward=False, clip_obs=10.0)
+        rng = np.random.default_rng(seed)
+        vn.obs_rms.mean = rng.normal(0.0, 0.2, size=(critic_dim,)).astype(np.float64)
+        vn.obs_rms.var = rng.uniform(0.5, 2.0, size=(critic_dim,)).astype(np.float64)
+        model = PPO(
+            AsymmetricActorCriticPolicy,
+            vn,
+            n_steps=16,
+            batch_size=16,
+            policy_kwargs={"policy_dim": policy_dim, "pi_arch": (256, 256), "vf_arch": (256, 256)},
+            device="cpu",
+            seed=seed,
+            verbose=0,
+        )
+        leak = verify_zero_privilege_leakage(model)
+        self.assertEqual(leak, 0.0)
+        export_info = export_deploy_actor(model, vn, out_dir, export_onnx=False, obs_modality=obs_modality)
+        scene_meta, gait_ref = self._make_dummy_scene_and_gait(hand_side)
+        write_deploy_config(scene_meta, gait_ref, out_dir, goal_turns=9.0, obs_modality=obs_modality)
+        return export_info
+
+    def test_dual_modality_obs_dims_export_parity_and_no_tactile_zero_leakage(self) -> None:
+        self.assertEqual(obs_dims_for_modality(MODALITY_NO_TACTILE), (197, 240))
+        self.assertEqual(obs_dims_for_modality(MODALITY_WITH_TACTILE), (233, 276))
+        self.assertEqual(POLICY_OBS_DIM, 197)
+        self.assertEqual(CRITIC_OBS_DIM, 240)
+        self.assertEqual(TACTILE_FEATURE_DIM, 36)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            nt_dir = troot / "no_tactile_left"
+            wt_dir = troot / "with_tactile_left"
+            nt_info = self._export_cpu_ppo_bundle(nt_dir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, seed=101)
+            wt_info = self._export_cpu_ppo_bundle(wt_dir, hand_side="left", obs_modality=MODALITY_WITH_TACTILE, seed=202)
+
+            # Strict 0.0 privileged leakage & < 1e-6 NumPy vs PyTorch parity for BOTH modalities
+            self.assertEqual(nt_info["policy_obs_dim"], 197)
+            self.assertEqual(nt_info["zero_priv_leakage_diff"], 0.0)
+            self.assertEqual(nt_info["no_tactile_leakage_diff"], 0.0)
+            self.assertLess(nt_info["numpy_vs_pytorch_max_err"], 1e-6)
+
+            self.assertEqual(wt_info["policy_obs_dim"], 233)
+            self.assertEqual(wt_info["tactile_feature_dim"], 36)
+            self.assertEqual(wt_info["zero_priv_leakage_diff"], 0.0)
+            self.assertLess(wt_info["numpy_vs_pytorch_max_err"], 1e-6)
+
+            # Explicit NaN-safe verify_no_tactile_zero_leakage on the exported 197D actor
+            actor_nt = PureNumpyActor(nt_dir / "actor_policy_weights.npz")
+            prop = np.random.default_rng(7).normal(0.0, 1.0, size=(197,)).astype(np.float32)
+            tf_a = apply_tactile_dr(np.array([0.0, float("nan"), 0.2, 0.0, 0.0, 0.0]), dr_params=TactileDRParams.nominal())
+            tf_b = apply_tactile_dr(np.array([0.9, 0.8, 0.7, 0.6, 0.5, 0.4]), dr_params=TactileDRParams.nominal())
+            self.assertEqual(
+                verify_no_tactile_zero_leakage(lambda p, _tf: actor_nt(p), prop, tf_a, tf_b),
+                0.0,
+            )
+
+    def test_with_tactile_dr_nan_masking_and_modality_mismatch_rejection(self) -> None:
+        cfg = TactileProxyConfig()
+        rng = np.random.default_rng(321)
+        dr = sample_tactile_dr_params(cfg, rng=rng, dr_scale=1.0)
+        self.assertTrue(np.all((dr.gain >= 0.5) & (dr.gain <= 2.0)))
+        buf = TactileLatencyBuffer(max_delay_steps=8)
+        raw_nan = np.array([0.5, float("nan"), 0.3, float("inf"), 0.0, 0.2], dtype=np.float64)
+        for step_i in range(dr.latency_steps + 2):
+            frame = apply_tactile_dr(
+                raw_nan,
+                dr_params=dr,
+                config=cfg,
+                elapsed_s=step_i * 0.02,
+                latency_buffer=buf,
+                rng=rng,
+            )
+            self.assertEqual(frame.feature_vector.shape, (36,))
+            self.assertTrue(np.isfinite(frame.feature_vector).all())
+        # Slots 1 (NaN) and 3 (Inf) must be masked invalid with strict zero force
+        self.assertEqual(float(frame.valid_mask[1]), 0.0)
+        self.assertEqual(float(frame.force_norm[1]), 0.0)
+        self.assertEqual(float(frame.valid_mask[3]), 0.0)
+        self.assertEqual(float(frame.force_norm[3]), 0.0)
+
+        # Decode SDK 2.0.0 TouchSlot frames with both CHW & HWC combined layouts and NaN masking
+        for layout in ("chw", "hwc"):
+            slots = _synthetic_sdk2_touch_slots(0, combined_layout=layout)
+            dec = decode_sdk2_touch_slots(slots, combined_layout=layout)
+            self.assertEqual(dec.feature_vector.shape, (36,))
+            self.assertTrue(np.isfinite(dec.feature_vector).all())
+            self.assertEqual(float(dec.valid_mask[5]), 0.0)  # step 0 palm slot offline
+            self.assertGreater(dec.nan_replaced_count, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            nt_l = troot / "nt_left"
+            wt_l = troot / "wt_left"
+            self._export_cpu_ppo_bundle(nt_l, hand_side="left", obs_modality=MODALITY_NO_TACTILE, seed=11)
+            self._export_cpu_ppo_bundle(wt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE, seed=22)
+
+            # Deploy-time modality mismatch MUST raise TactileContractError in both directions
+            with self.assertRaises(TactileContractError):
+                Sim2RealKnobController(nt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
+            with self.assertRaises(TactileContractError):
+                Sim2RealKnobController(wt_l, hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+
+            # Runtime zero-leakage: passing touch_slots to no_tactile controller is rejected
+            ctrl_nt = Sim2RealKnobController(nt_l, hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            with self.assertRaises(TactileContractError):
+                ctrl_nt.step_sdk2_deg(
+                    np.zeros(20, dtype=np.float64),
+                    touch_slots=_synthetic_sdk2_touch_slots(1, combined_layout="chw"),
+                )
+
+            # Runtime requirement: omitting touch_slots on with_tactile controller is rejected
+            ctrl_wt = Sim2RealKnobController(wt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
+            with self.assertRaises(TactileContractError):
+                ctrl_wt.step_sdk2_deg(np.zeros(20, dtype=np.float64))
+
+            # Forbidden setTouchIqFeed / CAN 0x212 metadata is rejected at deploy time
+            bad_cfg_path = wt_l / "deploy_config.json"
+            bad_cfg = json.loads(bad_cfg_path.read_text())
+            bad_cfg["uses_iq_feed_0x212"] = True
+            bad_cfg_path.write_text(json.dumps(bad_cfg))
+            with self.assertRaises(TactileContractError):
+                Sim2RealKnobController(wt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
+
+    def test_deploy_dry_run_both_modalities_left_and_right_and_dual_bundle_isolation(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            dual_nt = troot / "dual_no_tactile"
+            dual_wt = troot / "dual_with_tactile"
+
+            for side, s_nt, s_wt in (("left", 301, 401), ("right", 302, 402)):
+                nt_dir = troot / f"nt_{side}"
+                wt_dir = troot / f"wt_{side}"
+                self._export_cpu_ppo_bundle(nt_dir, hand_side=side, obs_modality=MODALITY_NO_TACTILE, seed=s_nt)
+                self._export_cpu_ppo_bundle(wt_dir, hand_side=side, obs_modality=MODALITY_WITH_TACTILE, seed=s_wt)
+                update_dual_hand_bundle(
+                    dual_nt, side=side, bundle_dir=nt_dir, obs_modality=MODALITY_NO_TACTILE, source_run=f"/runs/nt-{side}"
+                )
+                update_dual_hand_bundle(
+                    dual_wt, side=side, bundle_dir=wt_dir, obs_modality=MODALITY_WITH_TACTILE, source_run=f"/runs/wt-{side}"
+                )
+
+            m_nt = validate_dual_hand_bundle(dual_nt, require_both_ready=True, expected_obs_modality=MODALITY_NO_TACTILE)
+            m_wt = validate_dual_hand_bundle(dual_wt, require_both_ready=True, expected_obs_modality=MODALITY_WITH_TACTILE)
+            self.assertEqual(m_nt["obs_modality"], MODALITY_NO_TACTILE)
+            self.assertEqual(m_wt["obs_modality"], MODALITY_WITH_TACTILE)
+
+            # Modality isolation: cannot overwrite no_tactile dual bundle with with_tactile (and vice versa)
+            with self.assertRaises(ValueError):
+                _verify_dual_bundle_modality_isolation(dual_nt, MODALITY_WITH_TACTILE)
+            with self.assertRaises(ValueError):
+                update_dual_hand_bundle(
+                    dual_nt, side="left", bundle_dir=troot / "wt_left", obs_modality=MODALITY_WITH_TACTILE
+                )
+
+            # Dry-run verification on BOTH no_tactile AND with_tactile for BOTH left AND right
+            for dual_root, mod, exp_dim in (
+                (dual_nt, MODALITY_NO_TACTILE, 197),
+                (dual_wt, MODALITY_WITH_TACTILE, 233),
+            ):
+                for side in ("left", "right"):
+                    layout = "hwc" if (mod == MODALITY_WITH_TACTILE and side == "right") else "chw"
+                    res = run_sdk2_dry_run(
+                        dual_root,
+                        hand_side=side,
+                        obs_modality=mod,
+                        seconds=2.0,
+                        require_v12=True,
+                        combined_layout=layout,
+                    )
+                    self.assertEqual(res["hand_model"], A3_HAND_MODEL_V12)
+                    self.assertEqual(res["hand_side"], side)
+                    self.assertEqual(res["obs_modality"], mod)
+                    self.assertEqual(res["policy_obs_dim"], exp_dim)
+                    self.assertEqual(res["sdk_version"], "2.0.0")
+                    self.assertEqual(res["rotary_violations"], 0)
+                    self.assertTrue(res["stall_detector_verified"])
+                    self.assertFalse(res["tactile_contract"]["uses_iq_feed_0x212"])
+                    if mod == MODALITY_WITH_TACTILE:
+                        self.assertEqual(res["tactile_contract"]["touch_protocol"], SDK2_TOUCH_PROTOCOL)
+                        self.assertGreater(res["tactile_contract"]["tactile_nan_replaced_total"], 0)
+                    else:
+                        self.assertEqual(res["tactile_contract"]["touch_protocol"], "none")
+                        self.assertEqual(res["tactile_contract"]["tactile_nan_replaced_total"], 0)
+
+            # CLI --dry-run check on with_tactile right bundle & mismatch exit code check
+            cli_ok = subprocess.run(
+                [
+                    sys.executable, "-m", "a32_knob_sim2real.deploy_real_hand",
+                    "--bundle", str(dual_wt), "--hand-side", "right",
+                    "--obs-modality", "with_tactile", "--dry-run", "--seconds", "1.5", "--require-v12",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_ok.returncode, 0, msg=cli_ok.stderr)
+            parsed = json.loads(cli_ok.stdout)
+            self.assertEqual(parsed["obs_modality"], "with_tactile")
+            self.assertEqual(parsed["hand_side"], "right")
+            self.assertEqual(parsed["rotary_violations"], 0)
+
+            cli_bad = subprocess.run(
+                [
+                    sys.executable, "-m", "a32_knob_sim2real.deploy_real_hand",
+                    "--bundle", str(dual_wt), "--hand-side", "right",
+                    "--obs-modality", "no_tactile", "--dry-run", "--seconds", "1.0",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(cli_bad.returncode, 0)
+
+    def test_sbatch_obs_modality_isolation_and_validation(self) -> None:
+        import subprocess
+
+        self.assertEqual(resolve_torch_device("cpu"), "cpu")
+        self.assertIn(resolve_torch_device("auto"), ("cpu", "cuda"))
+        with self.assertRaises(ValueError):
+            resolve_torch_device("tpu")
+
+        pkg = Path(__file__).resolve().parents[1] / "a32_knob_sim2real"
+        cpu_scripts = ("run_smoke_cpu.sbatch", "run_train_cpu.sbatch", "run_polish_cpu.sbatch")
+        all_scripts = (
+            *cpu_scripts,
+            "run_smoke_gpu.sbatch",
+            "run_train_gpu.sbatch",
+            "run_polish_gpu.sbatch",
+            "run_cert_render.sbatch",
+        )
+        for name in cpu_scripts:
+            txt = (pkg / name).read_text(encoding="utf-8")
+            self.assertIn("#SBATCH --gres=none", txt, msg=name)
+            self.assertIn('export CUDA_VISIBLE_DEVICES=""', txt, msg=name)
+            self.assertIn("--device cpu", txt, msg=name)
+            self.assertNotIn("--gres=gpu", txt, msg=name)
+
+        for name in all_scripts:
+            txt = (pkg / name).read_text(encoding="utf-8")
+            self.assertIn('OBS_MODALITY="${OBS_MODALITY:-no_tactile}"', txt, msg=name)
+            if "smoke" not in name:
+                self.assertIn("dual_deploy_bundle_with_tactile", txt, msg=name)
+            # Fail fast on invalid OBS_MODALITY
+            res = subprocess.run(
+                ["bash", str(pkg / name)],
+                env={"PATH": "/usr/bin:/bin", "OBS_MODALITY": "invalid_mod"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, msg=name)
+            self.assertIn("Invalid OBS_MODALITY", res.stderr, msg=name)
 
 
 if __name__ == "__main__":

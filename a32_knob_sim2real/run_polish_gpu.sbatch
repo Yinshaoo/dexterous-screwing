@@ -1,4 +1,5 @@
 #!/bin/bash
+# NOTE: a32_knob_sim2real rollouts run on CPU MuJoCo; prefer run_polish_cpu.sbatch (--gres=none, --device cpu).
 #SBATCH --job-name=a32-s2r-pol
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:1
@@ -18,6 +19,11 @@ export MKL_NUM_THREADS=1
 
 RL_PY="${DATA_ROOT}/envs/rl/bin/python"
 HAND_SIDE="${HAND_SIDE:-left}"
+OBS_MODALITY="${OBS_MODALITY:-no_tactile}"
+case "${OBS_MODALITY}" in
+  no_tactile|with_tactile) ;;
+  *) echo "ERROR: Invalid OBS_MODALITY='${OBS_MODALITY}' (expected no_tactile or with_tactile)" >&2; exit 1 ;;
+esac
 SCENE_META="${SCENE_META:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/scene_${HAND_SIDE}/scene_meta.json}"
 INIT_DIR="${INIT_DIR:?Set INIT_DIR to Stage-1 checkpoint directory containing final_model.zip/final_vecnorm.pkl (or latest_*)}"
 INIT_PREFIX_EXPLICIT="${INIT_PREFIX+1}"
@@ -32,16 +38,24 @@ if [ ! -f "${INIT_MODEL}" ] || [ ! -f "${INIT_VECNORM}" ]; then
   exit 1
 fi
 
-OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/ppo-polish-${HAND_SIDE}-${SLURM_JOB_ID:-local}}"
-# Default to an isolated per-run candidate bundle so live Stage-1 dual_deploy_bundle is NEVER silently overwritten;
-# promotion into live dual_deploy_bundle happens post-certification (run_cert_render.sbatch) or only when qualified.
-DUAL_BUNDLE_ROOT="${DUAL_BUNDLE_ROOT:-${OUT_DIR}/dual_deploy_bundle_candidate}"
+if [ "${OBS_MODALITY}" = "with_tactile" ]; then
+  OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/ppo-polish-${HAND_SIDE}-with_tactile-${SLURM_JOB_ID:-local}}"
+  DUAL_BUNDLE_ROOT="${DUAL_BUNDLE_ROOT:-${OUT_DIR}/dual_deploy_bundle_with_tactile_candidate}"
+else
+  OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/ppo-polish-${HAND_SIDE}-${SLURM_JOB_ID:-local}}"
+  # Default to an isolated per-run candidate bundle so live Stage-1 dual_deploy_bundle is NEVER silently overwritten;
+  # promotion into live dual_deploy_bundle happens post-certification (run_cert_render.sbatch) or only when qualified.
+  DUAL_BUNDLE_ROOT="${DUAL_BUNDLE_ROOT:-${OUT_DIR}/dual_deploy_bundle_candidate}"
+fi
 SEED="${SEED:-42}"
 TOTAL_TIMESTEPS="${TOTAL_TIMESTEPS:-720000}"
 
+DEVICE="${DEVICE:-cuda}"
 "$RL_PY" -u -m a32_knob_sim2real.train_sim2real_ppo \
   --mode train \
+  --device "${DEVICE}" \
   --polish \
+  --obs-modality "${OBS_MODALITY}" \
   --init-model "${INIT_MODEL}" \
   --init-vecnorm "${INIT_VECNORM}" \
   --scene-meta "${SCENE_META}" \
