@@ -5,18 +5,20 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=24G
 #SBATCH --time=00:45:00
-#SBATCH --output=/data/shared/yinsh/lyn-bolt-nut/logs/a32-s2r-cert-%j.out
+#SBATCH --output=/data/shared/yinsh/dexterous-screwing/logs/a32-s2r-cert-%j.out
 
 set -euo pipefail
+REPO_ROOT="${REPO_ROOT:-/home/yinsh/code/dexterous-screwing}"
+DATA_ROOT="${DATA_ROOT:-/data/shared/yinsh/dexterous-screwing}"
 export CUDA_VISIBLE_DEVICES=""
-export PYTHONPATH="/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/src:/home/yinsh/code/lyn-bolt-nut"
-export WARP_CACHE_PATH="/data/shared/yinsh/lyn-bolt-nut/platform-migration/warp-cache"
+export PYTHONPATH="${DATA_ROOT}/platform-migration/platform-ae4adf9/src:${REPO_ROOT}"
+export WARP_CACHE_PATH="${DATA_ROOT}/platform-migration/warp-cache"
 export OMP_NUM_THREADS=1
 
-SIM_PY="/data/shared/yinsh/lyn-bolt-nut/platform-migration/env-ae4adf9-mjcf/bin/python"
-RL_PY="/data/shared/yinsh/lyn-bolt-nut/envs/rl/bin/python"
-SCENE_META="/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/scene/scene_meta.json"
-RUN_DIR="/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/ppo-polish-31239"
+SIM_PY="${DATA_ROOT}/platform-migration/env-ae4adf9-mjcf/bin/python"
+RL_PY="${DATA_ROOT}/envs/rl/bin/python"
+SCENE_META="${DATA_ROOT}/platform-migration/a32-knob-sim2real/scene/scene_meta.json"
+RUN_DIR="${DATA_ROOT}/platform-migration/a32-knob-sim2real/ppo-polish-31239"
 BEST_BUNDLE="$RUN_DIR/deploy_bundle"
 FINAL_BUNDLE="$RUN_DIR/final_deploy_bundle"
 
@@ -68,7 +70,7 @@ echo "=== [4/4] Select Undisputed Champion & Render 8-Worker Parallel 1.0x Dual-
 export MUJOCO_GL=osmesa
 export PYOPENGL_PLATFORM=osmesa
 export LIBGL_ALWAYS_SOFTWARE=1
-export LD_LIBRARY_PATH="/data/shared/yinsh/lyn-bolt-nut/envs/osmesa-speed/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${DATA_ROOT}/envs/osmesa-speed/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 
 CHAMPION_DIR="$("$SIM_PY" -c "
 import json
@@ -94,6 +96,6 @@ echo "$CHAMPION_DIR" > "$RUN_DIR/champion_choice.txt"
 "$RL_PY" -u -m a32_knob_sim2real.render_sim2real_video \
   --scene-meta "$SCENE_META" \
   --eval-dir "$RUN_DIR/$CHAMPION_DIR" \
-  --out-mp4 "/data/shared/yinsh/lyn-bolt-nut/platform-migration/latest-videos/00_a32_knob_sim2real_fixed_wrist_4N_1x.mp4" \
+  --out-mp4 "${DATA_ROOT}/platform-migration/latest-videos/00_a32_knob_sim2real_fixed_wrist_4N_1x.mp4" \
   --workers 8 \
   --keyframes-dir "$RUN_DIR/$CHAMPION_DIR/keyframes"

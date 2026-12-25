@@ -28,9 +28,9 @@ from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import VecEnv, VecNormalize
 
 
-REPO_ROOT = Path("/home/yinsh/code/lyn-bolt-nut")
-WORKER_PY = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/env-ae4adf9-mjcf/bin/python")
-DEFAULT_SCENE_META = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-board/scene/scene_meta.json")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKER_PY = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/env-ae4adf9-mjcf/bin/python")
+DEFAULT_SCENE_META = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-knob-board/scene/scene_meta.json")
 OBS_DIM = 96
 ACT_DIM = 12
 OLD_KNOB25_BEST_TURNS_S = 0.13826756174836694  # Legacy m6-25-ppo-17752 60s 24-angle average
@@ -47,8 +47,8 @@ def sha256_file(path: Path) -> str:
 
 def _worker_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["PYTHONPATH"] = f"/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/src:{REPO_ROOT}"
-    env["WARP_CACHE_PATH"] = "/data/shared/yinsh/lyn-bolt-nut/platform-migration/warp-cache"
+    env["PYTHONPATH"] = f"/data/shared/yinsh/dexterous-screwing/platform-migration/platform-ae4adf9/src:{REPO_ROOT}"
+    env["WARP_CACHE_PATH"] = "/data/shared/yinsh/dexterous-screwing/platform-migration/warp-cache"
     env["OMP_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"

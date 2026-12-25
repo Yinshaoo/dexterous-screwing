@@ -25,7 +25,7 @@ from scipy.spatial import ConvexHull
 
 
 SOURCE_DIR = Path("/data/shared/yinsh/dexscrew/assets/ph2_detailed")
-ASSET_DIR = Path("/data/shared/yinsh/lyn-bolt-nut/assets/ph2_a32_stock")
+ASSET_DIR = Path("/data/shared/yinsh/dexterous-screwing/assets/ph2_a32_stock")
 SOURCE_FILES = (
     "ph2_handle.stl",
     "ph2_blade.stl",

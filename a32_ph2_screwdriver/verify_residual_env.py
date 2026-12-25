@@ -12,8 +12,8 @@ import numpy as np
 from a32_ph2_screwdriver.extract_reference import main as extract_ref_main
 from a32_ph2_screwdriver.residual_worker import PH2ResidualWorker
 
-SRC_DIR = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-continuous-55c")
-OUT_DIR = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl")
+SRC_DIR = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-continuous-55c")
+OUT_DIR = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl")
 
 
 def main() -> None:

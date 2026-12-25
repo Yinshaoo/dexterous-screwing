@@ -36,7 +36,7 @@ def main() -> None:
     p.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/scene"),
+        default=Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/scene"),
     )
     args = p.parse_args()
     if os.uname().nodename != "TenseiNode1" or not os.environ.get("SLURM_JOB_ID"):

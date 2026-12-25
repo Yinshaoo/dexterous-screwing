@@ -26,9 +26,13 @@ import newton
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from robot_sim.scenes.screwdriver.grasp import _pad_frames
-from robot_sim.scenes.screwdriver.scene import Hand, platform_hand, quat
-from robot_sim.scenes.screwdriver.simulation import named_index
+from a32_knob_sim2real.hand_v12 import (
+    HandAsset,
+    load_hand_from_scene_meta,
+    named_index,
+    pad_frames,
+    quat,
+)
 
 
 ACTIVE_DISTAL_LINKS = (
@@ -46,10 +50,10 @@ class A32KnobSim2RealEnv:
         self,
         scene_meta: dict,
         *,
-        hand: Hand | None = None,
+        hand: HandAsset | None = None,
     ):
         self.meta = scene_meta
-        self.hand = hand or platform_hand()
+        self.hand = hand or load_hand_from_scene_meta(scene_meta)
         self.physics = scene_meta["physics"]
         self.belly_zones = scene_meta["belly_pad_zones"]
         self.pitch = float(self.physics["dimensions_m"]["pitch"])
@@ -106,7 +110,7 @@ class A32KnobSim2RealEnv:
         self.native, self.data = self.solver.mj_model, self.solver.mj_data
         self.initial_state_q = self.state_in.joint_q.numpy().copy()
         self.initial_targets = self.model.joint_target_q.numpy().copy()
-        self.pads_local, self.pad_normals_local = _pad_frames(self.hand)
+        self.pads_local, self.pad_normals_local = pad_frames(self.hand)
         self._resolve_and_verify()
         self._snapshot_nominal_model()
         self.dr_info: dict = {}

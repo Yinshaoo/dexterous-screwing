@@ -1,6 +1,8 @@
 # `a32_knob_sim2real` — Sim-to-Real Hardware-Deployable Single-Knob Screwing
 
-Direct-to-hardware **100% Fixed-Wrist, Pure-Proprioception, `≤ 4.0 N` Force-Safe** 3-finger cooperative screwing controller for the **A3.2 left hand (`tsensei_v3_2_20d_1204`)** on a **25 mm 6-lobe M6 star knob** (`pitch = 1.0 mm`, `head_height = 11.0 mm`).
+Direct-to-hardware **100% Fixed-Wrist, Pure-Proprioception, `≤ 4.0 N` Force-Safe** 3-finger cooperative screwing controller for the **A3.2 20-DoF hand** on a **25 mm 6-lobe M6 star knob** (`pitch = 1.0 mm`, `head_height = 11.0 mm`), supporting both **official `A3.2_v1.2` (left & right hands, 24 convex hulls, wrist-flange origin)** with **A3 C++ Control SDK `2.0.0`** (`setJointAnglesDeg`, degrees, strict rotary limits) and backwards-compatible `v0.4.0` (`tsensei_v3_2_20d_1204` left hand) bundles.
+
+> **Dual Left + Right Policy Rule**: Every single-hand policy retains both `left/` and `right/` entries in `dual_hand_manifest.json`. Because M6 threads are chiral (CW = tighten) and the `A3.2_v1.2` right hand is the palm-XZ mirror of the left hand, mirroring a left-hand CW policy yields right-hand CCW unscrewing; `left/` and `right/` CW policies are therefore built and trained separately (and any untrained side is marked `pending_retrain`). Before energizing physical right-hand hardware, verify right-hand linear linkage parameters against the device delivery config per A3.2 developer docs.
 
 ## Key Hardware-Deployability Guarantees
 

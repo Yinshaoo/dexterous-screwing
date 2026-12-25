@@ -52,7 +52,7 @@ from a32_multi_knob.train_coop_ppo import (
 )
 
 
-DEFAULT_DEMO_META = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/scene/demo_scene_meta.json")
+DEFAULT_DEMO_META = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/scene/demo_scene_meta.json")
 
 
 def quintic(u: float) -> float:

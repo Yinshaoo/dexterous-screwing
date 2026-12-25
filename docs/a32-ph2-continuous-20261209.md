@@ -2,7 +2,7 @@
 
 ## 任务与边界
 - **主平台**：`tsensei_v3_2_20d_1204` 左手 + Newton `SolverMuJoCo`（CPU 原生零间隙接触 `rigid_gap = 0.0`，`newton 1.9.0.dev0+a32.2` / `mujoco 4.1.0`）。保留原 URDF 视觉/碰撞网格、惯量与机械关节限位，保留手部自碰撞。
-- **工具与螺丝资产**：按用户确认改用自定心十字槽资产，只读复用经哈希核对的既有 PH2 Phillips CAD（`/data/shared/yinsh/dexscrew/assets/ph2_detailed` 的 `ph2_handle.stl`、`ph2_blade.stl`、`m4_ph2_screw.stl` 与 `fit-check.json`，未修改 `dexscrew` 任何文件），复制到 `/data/shared/yinsh/lyn-bolt-nut/assets/ph2_a32_stock/` 并生成 25 个紧致 CAD 顶点凸分解碰撞体（7 片刀柄 + 4 翼刀头与刀杆 + 8 象限槽壁 + 4 槽端封盖 + 槽底），经 Slurm `24723` 静态 MuJoCo 距离审计：
+- **工具与螺丝资产**：按用户确认改用自定心十字槽资产，只读复用经哈希核对的既有 PH2 Phillips CAD（`/data/shared/yinsh/dexscrew/assets/ph2_detailed` 的 `ph2_handle.stl`、`ph2_blade.stl`、`m4_ph2_screw.stl` 与 `fit-check.json`，未修改 `dexscrew` 任何文件），复制到 `/data/shared/yinsh/dexterous-screwing/assets/ph2_a32_stock/` 并生成 25 个紧致 CAD 顶点凸分解碰撞体（7 片刀柄 + 4 翼刀头与刀杆 + 8 象限槽壁 + 4 槽端封盖 + 槽底），经 Slurm `24723` 静态 MuJoCo 距离审计：
   - 对齐落座高度 `0.38–0.43 mm`（间隙 `+0.021 ~ +0.045 mm`，零初始穿透）；
   - 旋转 `±5°..±20°` 四翼对称咬合；8 个侧向方向 `0.5 mm` 均对称自定心（`-0.262 ~ -0.405 mm`）。
 - **物理真实性**：
@@ -39,9 +39,9 @@
   - 关闭刀头-螺丝接触 10 s 负对照：螺丝转角 `+1.40e-5 圈`（`0.005°`），最大槽口接触 `0`。
 
 ## 文件与产出
-- 代码目录：`/home/yinsh/code/lyn-bolt-nut/a32_ph2_screwdriver/`
+- 代码目录：`/home/yinsh/code/dexterous-screwing/a32_ph2_screwdriver/`
   - `prepare_ph2_assets.py`、`scene_ph2.py`、`env_ph2.py`、`cyclic_gait.py`、`verify_scene.py`、`run_continuous_ph2.py`、`render_ph2_video.py`、`run_cpu.sbatch`、`run_render_cpu.sbatch`
-- 资产清单：`/data/shared/yinsh/lyn-bolt-nut/assets/ph2_a32_stock/manifest.json`
-- 正式运行产出：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-continuous-55c/`
+- 资产清单：`/data/shared/yinsh/dexterous-screwing/assets/ph2_a32_stock/manifest.json`
+- 正式运行产出：`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-continuous-55c/`
   - 报告：`report.json`（`scene_sha256`、`commands_sha256`、`cycle_metrics`）
   - 1.0x 视频：`video/a32-ph2-continuous-1x.mp4`（SHA256 `461b40679d2ff98d7753f56aa00b8a181a7b0dba7eb3d0217159cae65ec10e0b`）

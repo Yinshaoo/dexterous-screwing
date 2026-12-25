@@ -17,10 +17,10 @@
 
 ## 2. 架构、参考轨迹与域随机化配置
 
-- **代码入口**：详见 [a32_ph2_screwdriver/README.md](file:///home/yinsh/code/lyn-bolt-nut/a32_ph2_screwdriver/README.md)
-  - 参考提取：[extract_reference.py](file:///home/yinsh/code/lyn-bolt-nut/a32_ph2_screwdriver/extract_reference.py) → `/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/reference_cycle.npz`（27 周期平均 79 步，$C^0$ 闭合 `0.020 rad`，SHA256 `47ed1820a107b77d721012d3ef2c16dcfe43c0794a701be313c5c1793b84058a`；场景 XML SHA256 `a1d3e6631cde57197b6a6433da2b9d8b635211416042fcced2aae27d9f909a6e`）
-  - 残差环境：[residual_worker.py](file:///home/yinsh/code/lyn-bolt-nut/a32_ph2_screwdriver/residual_worker.py)（平滑残差 `res_t = clip(0.65 * res_{t-1} + 0.098 * a_t, -0.28, +0.28)` rad，时间常数 `0.057 s`）
-  - 训练与审计：[train_residual_ppo.py](file:///home/yinsh/code/lyn-bolt-nut/a32_ph2_screwdriver/train_residual_ppo.py)（`MlpPolicy(pi=[384, 256], vf=[384, 256], Tanh)` + `VecNormalize(norm_obs=True, norm_reward=False)`，末层 `action_net` 零初始化，按留出存活率 + 回报联合筛选最优权重）
+- **代码入口**：详见 [a32_ph2_screwdriver/README.md](../a32_ph2_screwdriver/README.md)
+  - 参考提取：[extract_reference.py](../a32_ph2_screwdriver/extract_reference.py) → `/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/reference_cycle.npz`（27 周期平均 79 步，$C^0$ 闭合 `0.020 rad`，SHA256 `47ed1820a107b77d721012d3ef2c16dcfe43c0794a701be313c5c1793b84058a`；场景 XML SHA256 `a1d3e6631cde57197b6a6433da2b9d8b635211416042fcced2aae27d9f909a6e`）
+  - 残差环境：[residual_worker.py](../a32_ph2_screwdriver/residual_worker.py)（平滑残差 `res_t = clip(0.65 * res_{t-1} + 0.098 * a_t, -0.28, +0.28)` rad，时间常数 `0.057 s`）
+  - 训练与审计：[train_residual_ppo.py](../a32_ph2_screwdriver/train_residual_ppo.py)（`MlpPolicy(pi=[384, 256], vf=[384, 256], Tanh)` + `VecNormalize(norm_obs=True, norm_reward=False)`，末层 `action_net` 零初始化，按留出存活率 + 回报联合筛选最优权重）
 - **域随机化（按 `dr_level` 线性缩放，训练课程 `0.85 → 1.15 → 1.35` / `1.05 → 1.30 → 1.50`）**：
   1. 螺丝+螺丝刀同步初始偏航 `[0, 360°)`（棱纹椭圆手柄全周相位，并平移 `eq_data[0]` 保持螺距零误差）；
   2. 未补偿静态手腕 XY 安装误差：`±2.8 mm × dr`（`DR=1.5` 达 **`±4.2 mm`**），`t=0` 通过有限差分外张间隙梯度做严格单调单指微退确保零初始穿透；
@@ -80,13 +80,13 @@
 ## 5. 最新终版产物索引（`run_v3_robust/final_train/`）
 
 - **最优策略与归一化器**：
-  - [best_model.zip](file:///data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/best_model.zip)（SHA256 `3850fd462e969771baa26f70b62a58b0c68fb336efd61597946466f7ac663556`）
-  - [best_vecnorm.pkl](file:///data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/best_vecnorm.pkl)（SHA256 `09dfe9cd6f9addf0390447d2df631b22cb4d8ef9e66b646a9c99a07232acbbd2`）
+  - best_model.zip (`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/best_model.zip`)（SHA256 `3850fd462e969771baa26f70b62a58b0c68fb336efd61597946466f7ac663556`）
+  - best_vecnorm.pkl (`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/best_vecnorm.pkl`)（SHA256 `09dfe9cd6f9addf0390447d2df631b22cb4d8ef9e66b646a9c99a07232acbbd2`）
 - **完整审计报告与 smoke 留档**：
-  - [eval_report.json](file:///data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval/eval_report.json)
-  - [smoke_report.json](file:///data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/smoke/smoke_report.json)
+  - eval_report.json (`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval/eval_report.json`)
+  - smoke_report.json (`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/smoke/smoke_report.json`)
 - **1.0x 原速展示视频（`1280×720 @ 25 fps`，已解码并目视检查关键帧）**：
-  - **最新极端扰动左右对照视频（Slurm `28727`，`seed=4011, DR=1.5`，`XY err=[-1.859, 3.487] mm, Yaw=87°, Mass=1.75×, Thread=3.11 mNm`：左开环运行 3.64 s 后倾倒 `24.12°` 止步 `+0.398` 圈 vs 右 `v3_robust` 132D 策略稳拧 15 s `+3.185` 圈，最大倾角 `3.53°`）**：[a32-ph2-residual-comparison-1x.mp4](file:///data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval/video_dr15_comparison/a32-ph2-residual-comparison-1x.mp4)（386 帧, 15.44 s, SHA256 `1d1300f764d29899c3e710124d489f84e5fad0ff5a0d862d899741f4493463dd`）
-  - **严苛扰动左右对照视频（Slurm `25253`，`seed=2015, DR=1.3`，`XY err=[1.03, 2.66] mm, Mass=2.12×, Thread=3.4×`：左开环 0.46 s 倾倒 `+0.117` 圈 vs 右 `v3_robust` 稳拧 15 s `+3.294` 圈，倾角 `< 3.1°`）**：[a32-ph2-residual-comparison-1x.mp4](file:///data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval/video_comparison/a32-ph2-residual-comparison-1x.mp4)（386 帧, 15.44 s, SHA256 `e42fdae2874cf14beffb09ef47e93de6a83d1d7081382e99f0ac0b05643c0ab7`）
-  - **50 s 连续多圈扰动耐力视频（Slurm `25253`，`seed=3002, DR=1.0`：13 次侧推冲击，连续净旋 `+9.94` 圈下沉 10 mm 平齐木块表面，最大倾角 `2.32°`）**：[a32-ph2-residual-endurance-1x.mp4](file:///data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval/video_endurance/a32-ph2-residual-endurance-1x.mp4)（1261 帧, 50.44 s, SHA256 `3589843651d103718af46c5b22681352ab85692079c56437ae5bc99cee73d078`）
-- **历史对照留档**：早期 131D 版本 `run_v1`、`run_v2` 及 55 周期参考轨迹 `a32-ph2-continuous-55c` 均完整保留在 `/data/shared/yinsh/lyn-bolt-nut/platform-migration/` 供复查。
+  - **最新极端扰动左右对照视频（Slurm `28727`，`seed=4011, DR=1.5`，`XY err=[-1.859, 3.487] mm, Yaw=87°, Mass=1.75×, Thread=3.11 mNm`：左开环运行 3.64 s 后倾倒 `24.12°` 止步 `+0.398` 圈 vs 右 `v3_robust` 132D 策略稳拧 15 s `+3.185` 圈，最大倾角 `3.53°`）**：a32-ph2-residual-comparison-1x.mp4 (`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval/video_dr15_comparison/a32-ph2-residual-comparison-1x.mp4`)（386 帧, 15.44 s, SHA256 `1d1300f764d29899c3e710124d489f84e5fad0ff5a0d862d899741f4493463dd`）
+  - **严苛扰动左右对照视频（Slurm `25253`，`seed=2015, DR=1.3`，`XY err=[1.03, 2.66] mm, Mass=2.12×, Thread=3.4×`：左开环 0.46 s 倾倒 `+0.117` 圈 vs 右 `v3_robust` 稳拧 15 s `+3.294` 圈，倾角 `< 3.1°`）**：a32-ph2-residual-comparison-1x.mp4 (`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval/video_comparison/a32-ph2-residual-comparison-1x.mp4`)（386 帧, 15.44 s, SHA256 `e42fdae2874cf14beffb09ef47e93de6a83d1d7081382e99f0ac0b05643c0ab7`）
+  - **50 s 连续多圈扰动耐力视频（Slurm `25253`，`seed=3002, DR=1.0`：13 次侧推冲击，连续净旋 `+9.94` 圈下沉 10 mm 平齐木块表面，最大倾角 `2.32°`）**：a32-ph2-residual-endurance-1x.mp4 (`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval/video_endurance/a32-ph2-residual-endurance-1x.mp4`)（1261 帧, 50.44 s, SHA256 `3589843651d103718af46c5b22681352ab85692079c56437ae5bc99cee73d078`）
+- **历史对照留档**：早期 131D 版本 `run_v1`、`run_v2` 及 55 周期参考轨迹 `a32-ph2-continuous-55c` 均完整保留在 `/data/shared/yinsh/dexterous-screwing/platform-migration/` 供复查。

@@ -33,8 +33,23 @@ from PIL import Image
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from robot_sim.scenes.screwdriver.grasp import _pad_frames
-from robot_sim.scenes.screwdriver.scene import Hand, _hand_mjcf, fmt, placement, platform_hand, quat, xyz
+from a32_knob_sim2real.hand_v12 import (
+    DEFAULT_DATA_ROOT,
+    HandAsset,
+    append_hand_mjcf,
+    fmt,
+    load_hand_asset,
+    pad_belly_zones,
+    pad_frames,
+    quat,
+)
+from a32_knob_sim2real.sdk_v2 import (
+    A3_HAND_MODEL_LEGACY,
+    A3_HAND_MODEL_V12,
+    A3_SDK_VERSION,
+    SDK2_SAFE_LOWER_RAD_20,
+    SDK2_SAFE_UPPER_RAD_20,
+)
 
 
 DEFAULT_PHYSICS: dict = {
@@ -137,32 +152,14 @@ def _write_birch_texture(path: Path, size: int = 512) -> Path:
     return path
 
 
-def _pad_belly_zones(hand: Hand) -> dict[str, dict]:
-    """Extract exact distal belly-pad geometric bounds from A3.2 authored tip_sensor_pad_skin OBJs."""
-    root = ET.parse(hand.source).getroot()
-    zones: dict[str, dict] = {}
-    for fname in hand.fingers:
-        link = root.find(f"link[@name='{fname}']")
-        skin = next(n for n in link.findall("visual") if "tip_sensor_pad_skin" in n.get("name", ""))
-        obj_file = hand.source.parent / skin.find("geometry/mesh").get("filename")
-        verts = np.asarray([xyz(line[2:])[:3] for line in obj_file.read_text().splitlines() if line.startswith("v ")])
-        pose = placement(skin.find("origin"))
-        rot = Rotation.from_quat(xyz(pose["quat"])[[1, 2, 3, 0]])
-        v_link = xyz(pose["pos"]) + rot.apply(verts)
-        vmin = v_link.min(axis=0)
-        vmax = v_link.max(axis=0)
-        zones[fname] = {
-            "x_max_m": float(vmax[0] + 0.0020),
-            "y_min_m": float(max(0.002, vmin[1] - 0.0035)),
-            "y_max_m": float(min(0.0225, vmax[1] + 0.0045)),
-            "pad_center_local_m": v_link.mean(axis=0).tolist(),
-        }
-    return zones
+def _pad_belly_zones(hand: HandAsset) -> dict[str, dict]:
+    """Extract side-aware distal belly-pad geometric bounds from A3.2 authored tip_sensor_pad_skin OBJs."""
+    return pad_belly_zones(hand)
 
 
 def build_fixed_wrist_scene(
     output_xml: Path,
-    hand: Hand,
+    hand: HandAsset,
     *,
     hand_pos: np.ndarray,
     hand_rot: Rotation,
@@ -347,8 +344,8 @@ def build_fixed_wrist_scene(
         solimp="0.9999 0.9999 0.0001",
     )
 
-    # Mount tsensei_v3_2_20d_1204 left hand directly on static worldbody (STRICTLY FIXED WRIST, ZERO wrist joints!)
-    _hand_mjcf(root, hand, np.asarray(hand_pos, dtype=float), hand_rot)
+    # Mount A3.2 hand (v1.2 or legacy 1204, left or right) directly on static worldbody (STRICTLY FIXED WRIST, ZERO wrist joints!)
+    append_hand_mjcf(root, hand, np.asarray(hand_pos, dtype=float), hand_rot)
 
     # Explicit knuckle-carrier exclusion (ONLY the 5 co-located 2-axis carrier-bridged knuckle pairs)
     knuckle_excludes = [
@@ -381,9 +378,16 @@ def build_fixed_wrist_scene(
         "birch_png": str(birch_png),
         "birch_sha256": sha256_file(birch_png),
         "hand_model": hand.model,
+        "hand_side": hand.side,
+        "hand_base_link": hand.base,
         "hand_urdf": str(hand.source),
         "hand_urdf_sha256": sha256_file(hand.source),
         "hand_bundle_digest": hand.bundle_digest,
+        "hand_collision_hull_count": int(hand.collision_hull_count),
+        "hand_urdf_lower_20": hand.limits[:, 0].tolist(),
+        "hand_urdf_upper_20": hand.limits[:, 1].tolist(),
+        "sdk_version": A3_SDK_VERSION,
+        "screw_direction": "cw_tighten",
         "fixed_wrist": True,
         "knob_bottom_z0_m": bottom,
         "knob_travel_m": travel,
@@ -395,7 +399,15 @@ def build_fixed_wrist_scene(
     }
 
 
-def fit_fixed_wrist_sim2real_scene(output_dir: Path, hand: Hand | None = None, *, seed: int = 42) -> dict:
+def fit_fixed_wrist_sim2real_scene(
+    output_dir: Path,
+    hand: HandAsset | None = None,
+    *,
+    hand_model: str = A3_HAND_MODEL_V12,
+    hand_side: str = "left",
+    hand_urdf: Path | str | None = None,
+    seed: int = 42,
+) -> dict:
     """Solve optimal FIXED wrist pose + close grasp `q_nom` + wide safe pre-approach `q_start`.
 
     Crucial fixed-wrist vertical span design:
@@ -408,8 +420,13 @@ def fit_fixed_wrist_sim2real_scene(output_dir: Path, hand: Hand | None = None, *
       - We explicitly verify 3-finger IK reachability at z_top=46.8 mm, z_mid=43.5 mm, z_low=39.8 mm using
         the EXACT SAME fixed wrist pose!
     """
-    hand = hand or platform_hand()
+    hand = hand or load_hand_asset(hand_model, hand_side, urdf_override=hand_urdf)
     cfg = json.loads(json.dumps(DEFAULT_PHYSICS))
+    cfg["model_scope"] = (
+        f"Sim-to-Real {hand.model} {hand.side} hand (SDK {A3_SDK_VERSION} rotary limits) on Newton SolverMuJoCo; "
+        f"100% FIXED WRIST (nu=20); {hand.collision_hull_count} collision hulls; 25 mm 6-lobe M6 star knob (CW tighten); "
+        "pure-proprioception 50 Hz residual RL over gentle tripod gait; <= 4.0 N target; pre-engaged ideal helical equality."
+    )
     d = cfg["dimensions_m"]
     board_top = float(d["board_xyz"][2])
     bottom = board_top + float(d["shaft_length"]) - float(d["initial_embedment"])  # 0.044 m
@@ -419,17 +436,19 @@ def fit_fixed_wrist_sim2real_scene(output_dir: Path, hand: Hand | None = None, *
     output_dir.mkdir(parents=True, exist_ok=True)
     tmp_xml = output_dir / "_sim2real_fit_tmp.xml"
     rot0 = Rotation.from_euler("y", np.deg2rad(114.0))
-    pos0 = np.array([-0.100, 0.012, grip_z + 0.115])
+    y_sign = 1.0 if hand.side == "left" else -1.0
+    pos0 = np.array([-0.100, 0.012 * y_sign, grip_z + 0.115])
     build_fixed_wrist_scene(tmp_xml, hand, hand_pos=pos0, hand_rot=rot0, physics=cfg)
 
     model = mujoco.MjModel.from_xml_path(str(tmp_xml))
     data = mujoco.MjData(model)
-    pads, pad_normals = _pad_frames(hand)
+    pads, pad_normals = pad_frames(hand)
     pad3, norm3 = pads[:3], pad_normals[:3]
 
     q_idx = np.array([model.joint(n).qposadr[0] for n in hand.joints], dtype=int)
     mount_id = model.body(hand.base).id
     palm_id = model.body("palm_link").id
+    palm_center_local = hand.palm_center_offset_m.copy()
     finger_ids = np.array([model.body(n).id for n in hand.fingers], dtype=int)
     knob_id = model.body("knob_screw").id
     board_id = model.body("board_fixture").id
@@ -456,10 +475,12 @@ def fit_fixed_wrist_sim2real_scene(output_dir: Path, hand: Hand | None = None, *
 
     q_curled_rl = np.asarray(cfg["ring_little_curled_q_rad"], dtype=float)
     flex_floor = np.asarray(cfg["natural_flexion_floor_rad"], dtype=float)
-    lo12 = np.maximum(hand.limits[:12, 0] + 1e-4, flex_floor)
-    hi12 = hand.limits[:12, 1] - 1e-4
+    # Intersect URDF limits with SDK 2.0.0 strict rotary limits!
+    lo12 = np.maximum(np.maximum(hand.limits[:12, 0], SDK2_SAFE_LOWER_RAD_20[:12]) + 1e-4, flex_floor)
+    hi12 = np.minimum(hand.limits[:12, 1], SDK2_SAFE_UPPER_RAD_20[:12]) - 1e-4
 
-    angles = np.deg2rad([-135.0, -20.0, 52.0])
+    # Symmetric tripod target angles around knob: left = [-135, -20, +52] deg, right = [+135, +20, -52] deg!
+    angles = np.deg2rad([-135.0, -20.0, 52.0]) if hand.side == "left" else np.deg2rad([135.0, 20.0, -52.0])
     radii = np.full(3, 0.0145, dtype=float)
 
     def _goals(r_vec: np.ndarray, z_val: float = grip_z) -> tuple[np.ndarray, np.ndarray]:
@@ -505,7 +526,7 @@ def fit_fixed_wrist_sim2real_scene(output_dir: Path, hand: Hand | None = None, *
 
     def residual(x: np.ndarray) -> np.ndarray:
         p3, n3, R_hand = _fk_pose(x[:3], x[3:6], x[6:18], 0.0, 0.0)
-        palm_pos = data.xpos[palm_id]
+        palm_pos = data.xpos[palm_id] + data.xmat[palm_id].reshape(3, 3) @ palm_center_local
         palm_down_err = R_hand[:, 0] - np.array([0.0, 0.0, -1.0])
         rl_pos = data.xpos[finger_ids[3:]]
         rl_z_low = np.maximum(0.0, 0.068 - rl_pos[:, 2]) / 0.005
@@ -565,7 +586,7 @@ def fit_fixed_wrist_sim2real_scene(output_dir: Path, hand: Hand | None = None, *
     rng = np.random.default_rng(seed)
     candidates = []
     for k in range(36):
-        start = np.r_[[-0.10, 0.015, grip_z + 0.115], [0.0, np.deg2rad(114.0), 0.0], q_seed12]
+        start = np.r_[[-0.10, 0.015 * y_sign, grip_z + 0.115], [0.0, np.deg2rad(114.0), 0.0], q_seed12]
         if k > 0:
             start += rng.normal(0.0, np.r_[[0.03, 0.03, 0.02], [0.12, 0.12, 1.2], np.full(12, 0.30)])
         start = np.clip(start, lo + 1e-5, hi - 1e-5)
@@ -614,7 +635,7 @@ def fit_fixed_wrist_sim2real_scene(output_dir: Path, hand: Hand | None = None, *
     # Solve WIDE SAFE PRE-APPROACH posture `q_start` (+7.5 mm radial & +3.5 mm upward lift -> >=5.5 mm clearance on ALL 3 fingers!)
     model.body_pos[mount_id] = hand_pos
     model.body_quat[mount_id] = quat(hand_rot)
-    lo12_open = hand.limits[:12, 0] + 0.005
+    lo12_open = np.maximum(hand.limits[:12, 0], SDK2_SAFE_LOWER_RAD_20[:12]) + 0.005
     q_start12 = x[6:18].copy()
     for fi in range(3):
         sl = slice(4 * fi, 4 * (fi + 1))
@@ -675,13 +696,25 @@ def main() -> None:
     p.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/scene"),
+        default=DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12" / "scene_left",
     )
+    p.add_argument("--hand-model", choices=(A3_HAND_MODEL_V12, A3_HAND_MODEL_LEGACY), default=A3_HAND_MODEL_V12)
+    p.add_argument("--hand-side", choices=("left", "right"), default="left")
+    p.add_argument("--hand-urdf", type=Path, default=None)
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
-    meta = fit_fixed_wrist_sim2real_scene(args.out_dir, seed=args.seed)
+    meta = fit_fixed_wrist_sim2real_scene(
+        args.out_dir,
+        hand_model=args.hand_model,
+        hand_side=args.hand_side,
+        hand_urdf=args.hand_urdf,
+        seed=args.seed,
+    )
     print(json.dumps({
         "scene_xml": meta["scene_xml"],
+        "hand_model": meta["hand_model"],
+        "hand_side": meta["hand_side"],
+        "collision_hulls": meta["hand_collision_hull_count"],
         "fixed_wrist": meta["fixed_wrist"],
         "grip_z_mm": round(meta["grip_z_m"] * 1000.0, 2),
         "hand_position_m": [round(v, 5) for v in meta["hand_position_m"]],

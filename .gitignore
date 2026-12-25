@@ -1,28 +1,44 @@
-# Python / build artifacts
+# Python / build / cache artifacts
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 dist/
 build/
 
 # Local private workspace rules / host IPs / secrets
 AGENTS.md
+CLAUDE.md
 .env
+.env.*
 *.pem
 *.key
+*.p12
+*credentials*
 
-# Large simulation checkpoints, datasets, rendered videos, and Slurm logs
+# Large simulation checkpoints, datasets, rendered videos, and runtime logs
 *.zip
 *.pkl
 *.npz
 *.pt
 *.pth
+*.onnx
+*.ckpt
+*.safetensors
 *.mp4
+*.avi
+*.mov
 *.tar.gz
 *.log
+*.tmp
+*.bak
 MUJOCO_LOG.TXT
 logs/
 results/
+outputs/
+tmp/
 .DS_Store
 ._*
