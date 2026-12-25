@@ -1,20 +1,24 @@
-"""Asymmetric Actor-Critic RL environment core, pure-proprioception obs builder, and anti-cheat reward for Demo 1.
+"""Asymmetric Actor-Critic RL environment core, 2x2 modality obs builder, and anti-cheat reward for Demo 1.
 
-Architecture guarantees:
-  - Flat observation vector `(CRITIC_OBS_DIM=196,) = [policy_obs (148D pure proprioception) | priv_obs (48D Critic)]`.
-  - Policy observation (`obs[:148]`) uses STRICTLY noisy/biased joint encoders `(q, qd)`, tracking error, commanded targets,
-    previous actions, joint delta history, and wrist/stage encoder/command scalars — ZERO tool pose, velocity, CoM,
-    friction, or ground-truth contacts ever enter the Actor OR the Stage 1 wrist-lift trigger!
-  - Action vector (`ACT_DIM=20`) outputs smoothed residual joint targets around a smoothly cosine-blended `q_ref(lift_prog)`
-    clamped strictly inside `SDK 2.0.0` safe bounds (`rad_to_sdk2_deg(q, strict=True)` float32-safe margin).
-  - Stage 1 bounded wrist lift (`wrist_z <= 0.280 m`, `wrist_pitch 66 -> 30 deg`, zero `wrist_yaw`) triggers purely from
-    deployable proprioception (dwell + encoder tracking residual) and transitions monotonically into Stage 2 (`nu = 20`
-    frozen wrist) with ZERO teleportation.
-  - Stage 2-only mode (`stage_mode="stage2_only"`) randomizes realistic tilted/near-horizontal tool poses around the
-    handle waist (verified collision-free) so Stage 2 genuinely learns in-hand reorientation.
-  - Anti-cheat reward: strictly monotonic high-water-mark progress (`best_tool_z_m`, `best_cos_align`, `best_hold_steps`),
-    `step_cost > max_per_step_shaping` (eliminating hover-profit and oscillation loopholes), `<= 4.0 N` gentle-force
-    barrier, `> 12.0 N` over-force abort matching spec, and 100% failure progress revocation.
+Supports the mandatory 2x2 real-robot policy matrix (`left`/`right` x `no_tactile`/`with_tactile`):
+  - `obs_modality="no_tactile"` (default):
+      * Actor sees STRICTLY `148D` pure proprioception (noisy/biased encoders, tracking error, commands, action
+        history, and wrist/stage encoder scalars) — ZERO tool dimensions, mass, CoM, friction, pose, or contacts!
+      * Critic sees `204D` (`148D` Actor + `56D` privileged tool pose/twist/contacts/geometry/physics DR).
+  - `obs_modality="with_tactile"`:
+      * Actor sees `172D` (`148D` proprioception + `24D` skin tactile proxy aligned to SDK 2.0.0 `kFunTouchData 0x04`
+        / `touch()` / `zeroTouch()`, `kTouchSlotNum = 6` slots: 5 fingers + palm/slot 6, `Force 0x21` / `Combined 0x22`;
+        strictly NOT `setTouchIqFeed` CAN `0x212`, which is motor touch-key IQ feedforward).
+      * Heavy skin-tactile calibration DR: gain `0.5-2.0x`, per-slot deadzone, zero-baseline drift, dead-slot &
+        per-step dropout, saturation, `0-2` step latency, and strict `NaN -> 0.0` sanitization + explicit `valid_mask`.
+      * Critic sees `228D` (`172D` Actor + `56D` privileged); privileged leakage into Actor remains EXACTLY `0.0`.
+
+Tool geometry & physics DR:
+  - Continuous 4-axis rigid-body screwdriver rescaling (handle diam `0.75..1.30x`, handle len `0.80..1.25x`,
+    blade diam/len `0.75..1.35x`), mass `0.040..0.140 kg`, scaled CoM around bistable front-bulge pivot,
+    coupled rigid-body inertia + jitter, separate handle/blade/hand/table friction, PD/effort/slew DR, and latency.
+  - Supports deterministic named OOD / in-distribution size evaluation buckets (`ood_small`, `small`, `nominal`,
+    `large`, `ood_large`, `slim_long`, `stubby_thick`).
 """
 
 from __future__ import annotations
@@ -36,10 +40,15 @@ from a32_knob_sim2real.sdk_v2 import (
     rad_to_sdk2_deg,
 )
 from a32_screwdriver_reorient.scene_reorient import (
-    COM_Z_DR_RANGE_M,
+    COM_OFFSET_FROM_PIVOT_DR_RANGE_M,
+    NOMINAL_TOOL_GEOMETRY,
+    PH2_NOM_MASS_KG,
     STAGE1_LIFT_Z_M,
     STAGE1_PITCH_DELTA_RAD,
+    TOOL_GEOMETRY_DR_RANGES,
+    TOOL_SIZE_EVAL_BUCKETS,
     ReorientPhysicsEnv,
+    ToolGeometrySpec,
     _flat_tool_pose,
     evaluate_handoff_to_ph2,
 )
@@ -47,20 +56,205 @@ from a32_screwdriver_reorient.scene_reorient import (
 
 ACT_DIM: int = 20
 POLICY_OBS_DIM: int = 148
-PRIV_OBS_DIM: int = 48
-CRITIC_OBS_DIM: int = POLICY_OBS_DIM + PRIV_OBS_DIM
+SDK2_TOUCH_SLOT_NUM: int = 6
+SDK2_TOUCH_SLOT_NAMES: tuple[str, ...] = ("thumb", "index", "middle", "ring", "little", "palm")
+SDK2_TOUCH_FUN_DATA: int = 0x04
+SDK2_TOUCH_FUN_ACK: int = 0x05
+SDK2_TOUCH_FUN_CMD: int = 0x30
+SDK2_TOUCH_MODE_FORCE: int = 0x21
+SDK2_TOUCH_MODE_COMBINED: int = 0x22
+
+# 6 TouchSlots x 4 channels: [normal_n / 5.0, shear_n / 3.0, contact_flag, valid_mask]
+TACTILE_PROXY_DIM: int = 4 * SDK2_TOUCH_SLOT_NUM  # 24D
+PRIV_OBS_DIM: int = 56
+CRITIC_OBS_DIM: int = POLICY_OBS_DIM + PRIV_OBS_DIM  # 204D (default no_tactile)
+
+OBS_MODALITY_NO_TACTILE: str = "no_tactile"
+OBS_MODALITY_WITH_TACTILE: str = "with_tactile"
+VALID_OBS_MODALITIES: tuple[str, ...] = (OBS_MODALITY_NO_TACTILE, OBS_MODALITY_WITH_TACTILE)
+
+TACTILE_CALIBRATION_DR_RANGES: dict[str, Any] = {
+    "gain_scale": [0.50, 2.00],
+    "deadzone_n": [0.05, 0.35],
+    "zero_baseline_drift_n": [-0.25, 0.25],
+    "step_drift_std_n": 0.003,
+    "noise_std_n": 0.12,
+    "saturation_n": [6.0, 12.0],
+    "dead_slot_prob": 0.25,
+    "step_dropout_prob": 0.06,
+    "latency_steps_50hz": [0, 2],
+    "nan_policy": "sanitize_to_zero_and_clear_valid_mask",
+}
 
 RESIDUAL_MAX_RAD: float = 0.45
 RESIDUAL_ALPHA: float = 0.65
 RESIDUAL_GAIN: float = 0.1575  # steady-state gain = 0.1575 / (1 - 0.65) = 0.45 rad
 HANDOFF_HOLD_STEPS_REQUIRED: int = 25  # 0.50 s continuous hold @ 50 Hz
-STAGE1_PREAPPROACH_Z_M: float = 0.045
+STAGE1_PREAPPROACH_Z_M: float = 0.055  # clears up to 1.33x OOD handle diameter cleanly on tabletop reset
 OVER_FORCE_ABORT_N: float = 12.0  # matches docs/demos/screwdriver-inhand-reorient.md spec §2.3/§3
 
 # Pure-proprioception Stage 1 capture->lift trigger thresholds (zero contact oracle!)
 STAGE1_MIN_CAPTURE_DWELL_STEPS: int = 15   # 0.30 s minimum dwell at tabletop grasp height
 STAGE1_MAX_CAPTURE_DWELL_STEPS: int = 35   # 0.70 s deterministic schedule fallback
 STAGE1_GRIP_TRACKING_ERR_RAD: float = 0.035  # encoder tracking residual ||q_cmd - q_meas|| indicating physical grasp
+
+
+def validate_obs_modality(obs_modality: str) -> str:
+    if obs_modality not in VALID_OBS_MODALITIES:
+        raise ValueError(f"Invalid obs_modality={obs_modality!r}; expected one of {VALID_OBS_MODALITIES}")
+    return str(obs_modality)
+
+
+def obs_dims_for_modality(obs_modality: str = OBS_MODALITY_NO_TACTILE) -> tuple[int, int, int]:
+    """Return `(policy_obs_dim, priv_obs_dim, critic_obs_dim)` for `no_tactile` (148/56/204) or `with_tactile` (172/56/228)."""
+    mod = validate_obs_modality(obs_modality)
+    policy_dim = POLICY_OBS_DIM + (TACTILE_PROXY_DIM if mod == OBS_MODALITY_WITH_TACTILE else 0)
+    return policy_dim, PRIV_OBS_DIM, policy_dim + PRIV_OBS_DIM
+
+
+def sanitize_and_encode_tactile_24(
+    normal_n: np.ndarray | None,
+    shear_n: np.ndarray | None = None,
+    valid_mask: np.ndarray | None = None,
+    *,
+    deadzone_n: float | np.ndarray = 0.10,
+) -> np.ndarray:
+    """Encode 6-slot SDK 2.0.0 skin tactile readings into `24D` float32 with strict `NaN -> 0.0` + `valid_mask`.
+
+    Shared identically between `env_reorient.py` (training) and `deploy_real_reorient.py` (hardware deployment).
+    Any missing, non-finite (NaN/Inf), or explicitly masked slot outputs `normal=0, shear=0, contact=0, valid=0`.
+    """
+    if normal_n is None:
+        return np.zeros(TACTILE_PROXY_DIM, dtype=np.float32)
+
+    norm = np.asarray(normal_n, dtype=np.float64).reshape(SDK2_TOUCH_SLOT_NUM).copy()
+    if shear_n is None:
+        shr = np.zeros(SDK2_TOUCH_SLOT_NUM, dtype=np.float64)
+    else:
+        shr = np.asarray(shear_n, dtype=np.float64).reshape(SDK2_TOUCH_SLOT_NUM).copy()
+
+    finite_mask = np.isfinite(norm) & np.isfinite(shr)
+    if valid_mask is None:
+        vmask = finite_mask.astype(np.float64)
+    else:
+        vm_in = np.asarray(valid_mask, dtype=np.float64).reshape(SDK2_TOUCH_SLOT_NUM)
+        vmask = (finite_mask & np.isfinite(vm_in) & (vm_in > 0.5)).astype(np.float64)
+
+    norm = np.where(vmask > 0.5, np.maximum(0.0, norm), 0.0)
+    shr = np.where(vmask > 0.5, np.maximum(0.0, shr), 0.0)
+
+    dz = np.broadcast_to(np.asarray(deadzone_n, dtype=np.float64), (SDK2_TOUCH_SLOT_NUM,))
+    norm_dz = np.where(norm >= dz, norm, 0.0)
+    shr_dz = np.where(norm >= dz, shr, 0.0)
+    contact = ((vmask > 0.5) & (norm_dz > 0.0)).astype(np.float64)
+
+    feat = np.concatenate(
+        [
+            np.clip(norm_dz / 5.0, 0.0, 3.0),
+            np.clip(shr_dz / 3.0, 0.0, 3.0),
+            contact,
+            vmask,
+        ]
+    )
+    if feat.shape != (TACTILE_PROXY_DIM,):
+        raise ValueError(f"Expected TACTILE_PROXY_DIM={TACTILE_PROXY_DIM}, got {feat.shape}")
+    return feat.astype(np.float32)
+
+
+class TactileProxyCalibrationDR:
+    """Heavy sim-to-real calibration DR for SDK 2.0.0 6-slot skin tactile proxy (`kFunTouchData 0x04`).
+
+    Models uncalibrated real-hardware skin sensors:
+      - Gain DR `[0.5, 2.0]x` per slot
+      - Deadzone `[0.05, 0.35] N` per slot
+      - Zero-baseline drift (`zeroTouch()` residual `±0.25 N` + slow random walk)
+      - Per-episode dead-slot failure + per-step packet/slot dropout
+      - Per-slot force saturation `[6.0, 12.0] N`
+      - Latency queue `0..2` steps @ 50 Hz
+      - Strict `NaN -> 0.0` sanitization with explicit `valid_mask`
+    """
+
+    def __init__(self) -> None:
+        self.gain = np.ones(SDK2_TOUCH_SLOT_NUM, dtype=np.float64)
+        self.deadzone_n = np.full(SDK2_TOUCH_SLOT_NUM, 0.10, dtype=np.float64)
+        self.zero_bias_n = np.zeros(SDK2_TOUCH_SLOT_NUM, dtype=np.float64)
+        self.saturation_n = np.full(SDK2_TOUCH_SLOT_NUM, 12.0, dtype=np.float64)
+        self.alive_mask = np.ones(SDK2_TOUCH_SLOT_NUM, dtype=bool)
+        self.latency_steps = 0
+        self.dr_level = 0.0
+        self._queue: deque[tuple[np.ndarray, np.ndarray, np.ndarray]] = deque()
+
+    def reset(self, rng: np.random.Generator, dr_level: float) -> dict[str, Any]:
+        dr = float(np.clip(dr_level, 0.0, 1.5))
+        self.dr_level = dr
+        if dr > 0.0:
+            gain_lo = max(0.50, 1.0 - 0.50 * dr)
+            gain_hi = min(2.00, 1.0 + 1.00 * dr)
+            self.gain = rng.uniform(gain_lo, gain_hi, size=SDK2_TOUCH_SLOT_NUM)
+            self.deadzone_n = rng.uniform(0.05, 0.10 + 0.25 * min(dr, 1.0), size=SDK2_TOUCH_SLOT_NUM)
+            self.zero_bias_n = rng.uniform(-0.25 * dr, 0.25 * dr, size=SDK2_TOUCH_SLOT_NUM)
+            self.saturation_n = rng.uniform(max(6.0, 12.0 - 6.0 * dr), 12.0, size=SDK2_TOUCH_SLOT_NUM)
+            self.alive_mask = np.ones(SDK2_TOUCH_SLOT_NUM, dtype=bool)
+            if rng.random() < min(0.35, 0.25 * dr):
+                dead_slot = int(rng.integers(0, SDK2_TOUCH_SLOT_NUM))
+                self.alive_mask[dead_slot] = False
+            p2 = min(0.25, 0.20 * dr)
+            p1 = min(0.45, 0.45 * dr)
+            self.latency_steps = int(rng.choice([0, 1, 2], p=[max(0.0, 1.0 - p1 - p2), p1, p2]))
+        else:
+            self.gain = np.ones(SDK2_TOUCH_SLOT_NUM, dtype=np.float64)
+            self.deadzone_n = np.full(SDK2_TOUCH_SLOT_NUM, 0.10, dtype=np.float64)
+            self.zero_bias_n = np.zeros(SDK2_TOUCH_SLOT_NUM, dtype=np.float64)
+            self.saturation_n = np.full(SDK2_TOUCH_SLOT_NUM, 12.0, dtype=np.float64)
+            self.alive_mask = np.ones(SDK2_TOUCH_SLOT_NUM, dtype=bool)
+            self.latency_steps = 0
+
+        z = np.zeros(SDK2_TOUCH_SLOT_NUM, dtype=np.float64)
+        self._queue = deque(
+            [(z.copy(), z.copy(), self.alive_mask.astype(np.float64)) for _ in range(self.latency_steps + 1)]
+        )
+        return {
+            "tactile_gain_min_max": [round(float(self.gain.min()), 3), round(float(self.gain.max()), 3)],
+            "tactile_deadzone_mean_n": round(float(self.deadzone_n.mean()), 3),
+            "tactile_dead_slots": [int(i) for i in range(SDK2_TOUCH_SLOT_NUM) if not self.alive_mask[i]],
+            "tactile_latency_steps": int(self.latency_steps),
+        }
+
+    def observe(
+        self,
+        raw_normal_n: np.ndarray,
+        raw_shear_n: np.ndarray,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        norm = np.asarray(raw_normal_n, dtype=np.float64).reshape(SDK2_TOUCH_SLOT_NUM).copy()
+        shr = np.asarray(raw_shear_n, dtype=np.float64).reshape(SDK2_TOUCH_SLOT_NUM).copy()
+        dr = self.dr_level
+
+        valid = self.alive_mask.copy()
+        if dr > 0.0:
+            self.zero_bias_n = np.clip(
+                self.zero_bias_n + rng.normal(0.0, 0.003 * dr, size=SDK2_TOUCH_SLOT_NUM),
+                -0.35 * dr,
+                0.35 * dr,
+            )
+            step_drop = rng.random(size=SDK2_TOUCH_SLOT_NUM) < min(0.12, 0.06 * dr)
+            valid = valid & (~step_drop)
+            noise_n = rng.normal(0.0, 0.12 * dr, size=SDK2_TOUCH_SLOT_NUM)
+            noise_s = rng.normal(0.0, 0.08 * dr, size=SDK2_TOUCH_SLOT_NUM)
+            norm = np.clip(norm * self.gain + self.zero_bias_n + noise_n, 0.0, self.saturation_n)
+            shr = np.clip(shr * self.gain + 0.5 * np.abs(self.zero_bias_n) + noise_s, 0.0, self.saturation_n)
+            # Inject rare NaN on dropped slots to verify strict NaN -> 0.0 + valid_mask=0 invariance!
+            norm = np.where(valid, norm, np.nan)
+            shr = np.where(valid, shr, np.nan)
+        else:
+            norm = np.clip(norm, 0.0, self.saturation_n)
+            shr = np.clip(shr, 0.0, self.saturation_n)
+
+        self._queue.append((norm, shr, valid.astype(np.float64)))
+        if len(self._queue) > self.latency_steps + 1:
+            self._queue.popleft()
+        d_norm, d_shr, d_valid = self._queue[0]
+        return sanitize_and_encode_tactile_24(d_norm, d_shr, d_valid, deadzone_n=self.deadzone_n)
 
 
 def normalize_q20(q20: np.ndarray, lo20: np.ndarray, hi20: np.ndarray) -> np.ndarray:
@@ -177,18 +371,9 @@ class ReorientRewardTracker:
         lifted_once: bool,
         is_last_step: bool = False,
         remaining_frac: float = 0.0,
+        grip_center_mm: float = 146.0,
     ) -> tuple[float, bool, bool, str]:
-        """Compute step reward & termination.
-
-        Anti-cheat invariants:
-          1. Lift, axial alignment, and hold-step progress are STRICTLY monotonic high-water-mark deltas
-             (oscillating up/down or tilting back/forth earns 0 net progress).
-          2. Per-step shaping (<= 0.06, gated by `supported` AND `max_f <= 4.0 N`) is strictly smaller than
-             `STEP_COST` (0.08), so hovering near the goal is strictly net-negative every step.
-          3. `over_force_abort` triggers at `max_f > 12.0 N` (matching spec).
-          4. Any drop, over-force, or non-finite failure revokes 100% of `earned_pos_reward` plus `-25.0`.
-          5. Timeout without `handoff_complete` revokes 50% of `earned_pos_reward` plus `-10.0`.
-        """
+        """Compute step reward & termination."""
         forces = np.asarray(finger_forces_n, dtype=np.float64).reshape(5)
         max_f = float(np.max(forces))
         self.total_steps += 1
@@ -219,7 +404,7 @@ class ReorientRewardTracker:
         # 2. Bounded per-step shaping strictly < STEP_COST (max 0.06 < 0.08 -> hovering always loses >= 0.02/step!)
         grip_score = 0.0
         if grip_z_mm is not None and math.isfinite(float(grip_z_mm)):
-            grip_score = math.exp(-(((float(grip_z_mm) - 146.0) / 15.0) ** 2))
+            grip_score = math.exp(-(((float(grip_z_mm) - float(grip_center_mm)) / 15.0) ** 2))
         oppose_score = 1.0 if (thumb_opp and n_belly >= 3) else 0.0
         step_shaping = force_ok * (0.04 * grip_score + 0.02 * oppose_score)
 
@@ -267,7 +452,10 @@ class ReorientRewardTracker:
         if stage == 2 and self.hold_steps >= HANDOFF_HOLD_STEPS_REQUIRED:
             pct_le4 = float(self.steps_le_4n) / max(float(self.total_steps), 1.0)
             force_qual = 0.4 + 0.6 * pct_le4
-            reward += self.COMPLETION_BONUS * force_qual + self.TIME_EFFICIENCY_BONUS * float(np.clip(remaining_frac, 0.0, 1.0)) * force_qual
+            reward += (
+                self.COMPLETION_BONUS * force_qual
+                + self.TIME_EFFICIENCY_BONUS * float(np.clip(remaining_frac, 0.0, 1.0)) * force_qual
+            )
             return float(reward), True, True, "handoff_complete"
 
         # 7. Timeout without completion: partial revocation + penalty so completion always dominates!
@@ -286,14 +474,24 @@ class A32ReorientRLEnv:
         scene_meta_path: Path,
         *,
         stage_mode: str = "full",
+        obs_modality: str = OBS_MODALITY_NO_TACTILE,
         episode_seconds: float = 12.0,
         dr_level: float = 0.0,
+        eval_bucket: str | None = None,
     ):
         if stage_mode not in ("full", "stage2_only"):
             raise ValueError(f"Invalid stage_mode={stage_mode!r}; expected 'full' or 'stage2_only'")
+        self.obs_modality = validate_obs_modality(obs_modality)
+        self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
+        if eval_bucket is not None and eval_bucket not in TOOL_SIZE_EVAL_BUCKETS:
+            raise ValueError(
+                f"Invalid eval_bucket={eval_bucket!r}; expected one of {tuple(TOOL_SIZE_EVAL_BUCKETS.keys())}"
+            )
+
         self.meta_path = Path(scene_meta_path)
         self.meta = json.loads(self.meta_path.read_text())
         self.stage_mode = stage_mode
+        self.eval_bucket = eval_bucket
         self.hand_side = str(self.meta["hand_side"])
         self.include_stage1_wrist = bool(self.meta["include_stage1_wrist"])
         if stage_mode == "full" and not self.include_stage1_wrist:
@@ -311,6 +509,7 @@ class A32ReorientRLEnv:
         self.hi20 = np.minimum(self.sim.hand.limits[:, 1], SDK2_SAFE_UPPER_RAD_20)
         self.rng = np.random.default_rng(0)
         self.reward_tracker = ReorientRewardTracker()
+        self.tactile_dr = TactileProxyCalibrationDR()
 
         self.stage = 1 if stage_mode == "full" else 2
         self.lifted_once = stage_mode == "stage2_only"
@@ -329,6 +528,7 @@ class A32ReorientRLEnv:
         self.obs_meas_queue: deque[tuple[np.ndarray, np.ndarray]] = deque()
         self.q_hist: deque[np.ndarray] = deque(maxlen=3)
         self._last_raw: dict[str, Any] = {}
+        self.active_tool_geom: ToolGeometrySpec = NOMINAL_TOOL_GEOMETRY
         self.dr_info: dict[str, Any] = {}
         self.stats: dict[str, Any] = {}
 
@@ -341,9 +541,10 @@ class A32ReorientRLEnv:
         return q20, qd20
 
     def _priv_obs(self, raw: dict[str, Any], handoff: dict[str, Any]) -> np.ndarray:
+        geom = self.active_tool_geom
         q_wxyz = raw["tool_quat_wxyz"]
         rot_t = Rotation.from_quat([q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]])
-        waist_world = raw["tool_pos_m"] + rot_t.apply(np.array([0.0, 0.0, 0.146]))
+        waist_world = raw["tool_pos_m"] + rot_t.apply(np.array([0.0, 0.0, geom.waist_z_m]))
         pos_rel = (waist_world - raw["palm_pos_m"]) / 0.25
         tool_z_w = rot_t.apply(np.array([0.0, 0.0, 1.0]))
         tip_z = float(raw["blade_tip_z_m"]) / 0.25
@@ -354,7 +555,8 @@ class A32ReorientRLEnv:
 
         f5 = raw["finger_forces_n"] / 5.0
         bp5 = raw["belly_pad_contact_mask"].astype(np.float64)
-        gz = 0.0 if handoff["grip_z_tool_mm"] is None else (float(handoff["grip_z_tool_mm"]) - 146.0) / 40.0
+        waist_mm = geom.waist_z_m * 1000.0
+        gz = 0.0 if handoff["grip_z_tool_mm"] is None else (float(handoff["grip_z_tool_mm"]) - waist_mm) / 40.0
         n_con = np.array(
             [
                 min(int(raw["hand_tool_contacts"]), 10) / 10.0,
@@ -368,18 +570,28 @@ class A32ReorientRLEnv:
         pad_rel_15 = ((raw["pad_world_m"] - waist_world[None, :]) / 0.10).ravel()
 
         dr = self.dr_info
-        dr_5 = np.array(
+        com_rel_pivot_mm = float(dr.get("com_z_mm", geom.nominal_com_z_m * 1000.0)) - geom.front_bulge_pivot_z_m * 1000.0
+        # 13D privileged physical & 4-axis geometry DR vector (STRICTLY Critic-only — NEVER enters Actor!).
+        dr_13 = np.array(
             [
-                (float(dr.get("com_z_mm", 130.9)) - 130.9) / 15.0,
-                float(dr.get("mass_kg", 0.065)) / 0.065 - 1.0,
-                float(dr.get("mu_scale", 1.0)) - 1.0,
+                com_rel_pivot_mm / 20.0,
+                float(dr.get("mass_kg", PH2_NOM_MASS_KG)) / PH2_NOM_MASS_KG - 1.0,
+                float(dr.get("handle_mu_scale", 1.0)) - 1.0,
+                float(dr.get("blade_mu_scale", 1.0)) - 1.0,
+                float(dr.get("hand_mu_scale", 1.0)) - 1.0,
+                float(dr.get("table_mu_scale", 1.0)) - 1.0,
                 float(dr.get("kp_scale", 1.0)) - 1.0,
                 float(dr.get("effort_scale", 1.0)) - 1.0,
+                float(geom.handle_diam_scale) - 1.0,
+                float(geom.handle_len_scale) - 1.0,
+                float(geom.blade_diam_scale) - 1.0,
+                float(geom.blade_len_scale) - 1.0,
+                float(dr.get("inertia_jitter", 1.0)) - 1.0,
             ],
             dtype=np.float64,
         )
 
-        priv = np.concatenate([pose_8, vel_6, con_14, pad_rel_15, dr_5])
+        priv = np.concatenate([pose_8, vel_6, con_14, pad_rel_15, dr_13])
         if priv.shape != (PRIV_OBS_DIM,):
             raise ValueError(f"Expected PRIV_OBS_DIM={PRIV_OBS_DIM}, got {priv.shape}")
         return np.clip(priv, -20.0, 20.0).astype(np.float32)
@@ -415,10 +627,22 @@ class A32ReorientRLEnv:
             lift_progress=self._lift_progress(raw["wrist_q"]),
             ep_time_frac=float(self.steps) / max(float(self.max_steps), 1.0),
         )
+        if self.obs_modality == OBS_MODALITY_WITH_TACTILE:
+            tac24 = self.tactile_dr.observe(
+                raw["touch_slot_normal_n"],
+                raw["touch_slot_shear_n"],
+                self.rng,
+            )
+            actor_obs = np.concatenate([prop, tac24])
+        else:
+            actor_obs = prop
+
+        if actor_obs.shape != (self.policy_obs_dim,):
+            raise ValueError(f"Expected policy_obs_dim={self.policy_obs_dim}, got {actor_obs.shape}")
         priv = self._priv_obs(raw, handoff)
-        full = np.concatenate([prop, priv])
-        if full.shape != (CRITIC_OBS_DIM,):
-            raise ValueError(f"Expected CRITIC_OBS_DIM={CRITIC_OBS_DIM}, got {full.shape}")
+        full = np.concatenate([actor_obs, priv])
+        if full.shape != (self.critic_obs_dim,):
+            raise ValueError(f"Expected critic_obs_dim={self.critic_obs_dim}, got {full.shape}")
         return full
 
     def _evaluate_handoff(self, raw: dict[str, Any]) -> dict[str, Any]:
@@ -435,18 +659,40 @@ class A32ReorientRLEnv:
             source_side=self.hand_side,
             is_mirrored_copy=False,
             require_contact=True,
+            tool_geom=self.active_tool_geom,
         )
 
-    def reset(self, seed: int | None = None, *, dr_level: float | None = None) -> np.ndarray:
+    def _sample_lerp_range(self, lo: float, hi: float, nominal: float, dr: float) -> float:
+        d = float(np.clip(dr, 0.0, 1.0))
+        a = nominal - d * (nominal - lo)
+        b = nominal + d * (hi - nominal)
+        return float(self.rng.uniform(a, b))
+
+    def reset(
+        self,
+        seed: int | None = None,
+        *,
+        dr_level: float | None = None,
+        eval_bucket: str | None = None,
+        tool_geom_override: ToolGeometrySpec | None = None,
+    ) -> np.ndarray:
         if seed is not None:
             self.rng = np.random.default_rng(int(seed))
         if dr_level is not None:
             self.dr_level = float(dr_level)
+        bucket_name = self.eval_bucket if eval_bucket is None else eval_bucket
+        if bucket_name is not None and bucket_name not in TOOL_SIZE_EVAL_BUCKETS:
+            raise ValueError(f"Invalid eval_bucket={bucket_name!r}")
 
         dr = self.dr_level
-        com_z_m = 0.1309
-        mass_kg = 0.065
-        mu_scale = 1.0
+        ranges = TOOL_GEOMETRY_DR_RANGES
+        tool_geom = NOMINAL_TOOL_GEOMETRY
+        mass_kg = PH2_NOM_MASS_KG
+        inertia_jitter = 1.0
+        handle_mu_scale = 1.0
+        blade_mu_scale = 1.0
+        hand_mu_scale = 1.0
+        table_mu_scale = 1.0
         kp_scale = 1.0
         kd_scale = 1.0
         effort_scale = 1.0
@@ -455,35 +701,51 @@ class A32ReorientRLEnv:
         tool_pos_m = None
         tool_quat_wxyz = None
 
+        if tool_geom_override is not None:
+            tool_geom = tool_geom_override
+            com_z_m = tool_geom.nominal_com_z_m
+        elif bucket_name is not None:
+            bspec = TOOL_SIZE_EVAL_BUCKETS[bucket_name]
+            tool_geom = bspec["geom"]
+            mass_kg = float(bspec["mass_kg"])
+            com_z_m = tool_geom.front_bulge_pivot_z_m + float(bspec["com_offset_from_pivot_m"]) * tool_geom.handle_len_scale
+            handle_mu_scale = float(bspec["handle_mu_scale"])
+            blade_mu_scale = float(bspec["blade_mu_scale"])
+        elif dr > 0.0:
+            tool_geom = ToolGeometrySpec(
+                handle_diam_scale=self._sample_lerp_range(*ranges["handle_diam_scale"], 1.0, dr),
+                handle_len_scale=self._sample_lerp_range(*ranges["handle_len_scale"], 1.0, dr),
+                blade_diam_scale=self._sample_lerp_range(*ranges["blade_diam_scale"], 1.0, dr),
+                blade_len_scale=self._sample_lerp_range(*ranges["blade_len_scale"], 1.0, dr),
+            )
+            mass_kg = self._sample_lerp_range(*ranges["mass_kg"], PH2_NOM_MASS_KG, dr)
+            com_lo, com_hi = tool_geom.com_z_dr_range_m
+            com_z_m = self._sample_lerp_range(com_lo, com_hi, tool_geom.nominal_com_z_m, dr)
+            inertia_jitter = self._sample_lerp_range(*ranges["inertia_jitter"], 1.0, dr)
+            handle_mu_scale = self._sample_lerp_range(*ranges["handle_friction_scale"], 1.0, dr)
+            blade_mu_scale = self._sample_lerp_range(*ranges["blade_friction_scale"], 1.0, dr)
+            hand_mu_scale = self._sample_lerp_range(*ranges["hand_friction_scale"], 1.0, dr)
+            table_mu_scale = self._sample_lerp_range(*ranges["table_friction_scale"], 1.0, dr)
+        else:
+            com_z_m = tool_geom.nominal_com_z_m
+
         if dr > 0.0:
-            com_lo = 0.1309 - dr * (0.1309 - COM_Z_DR_RANGE_M[0])
-            com_hi = 0.1309 + dr * (COM_Z_DR_RANGE_M[1] - 0.1309)
-            com_z_m = float(self.rng.uniform(com_lo, com_hi))
-            mass_kg = float(np.clip(0.065 + dr * self.rng.uniform(-0.010, 0.060), 0.055, 0.125))
-            mu_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.35, 0.35), 0.60, 1.40))
-            # +-25% PD & actuator DR per spec section 2.3
+            # +-25% PD & actuator DR + encoder noise/bias + latency DR
             kp_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.25, 0.25), 0.70, 1.30))
             kd_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.25, 0.25), 0.70, 1.30))
             effort_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.25, 0.25), 0.70, 1.30))
             slew_scale = float(np.clip(1.0 + dr * self.rng.uniform(-0.25, 0.25), 0.70, 1.30))
-            self.q_bias20 = self.rng.uniform(-0.004 * dr, 0.004 * dr, size=20)
+            self.q_bias20 = self.rng.uniform(-0.005 * dr, 0.005 * dr, size=20)
             p_d2 = min(0.25, 0.20 * dr)
             p_d1 = min(0.45, 0.45 * dr)
             self.act_delay_steps = int(self.rng.choice([0, 1, 2], p=[max(0.0, 1.0 - p_d1 - p_d2), p_d1, p_d2]))
             self.obs_delay_steps = int(self.rng.random() < min(0.50, 0.45 * dr))
-            if self.stage_mode == "full":
-                yaw_deg = float(self.rng.uniform(-10.0 * dr, 10.0 * dr))
-                dx_m = float(self.rng.uniform(-0.006 * dr, 0.006 * dr))
-                dy_m = float(self.rng.uniform(-0.006 * dr, 0.006 * dr))
-                base_pos, base_rot = _flat_tool_pose(z_offset_m=0.001)
-                rot_dr = Rotation.from_euler("z", math.radians(yaw_deg)) * base_rot
-                waist_w = np.array([dx_m, dy_m, base_pos[2]], dtype=np.float64)
-                tool_pos_m = waist_w - rot_dr.apply(np.array([0.0, 0.0, 0.145], dtype=np.float64))
-                tool_quat_wxyz = quat(rot_dr)
         else:
             self.q_bias20.fill(0.0)
             self.act_delay_steps = 0
             self.obs_delay_steps = 0
+
+        self.active_tool_geom = tool_geom
 
         if self.stage_mode == "full":
             self.stage = 1
@@ -493,9 +755,20 @@ class A32ReorientRLEnv:
             init_q = self.sim.open_q.copy()
             init_w = np.array([STAGE1_PREAPPROACH_Z_M, 0.0], dtype=np.float64)
             self.wrist_target2 = init_w.copy()
+            base_pos, base_rot = _flat_tool_pose(z_offset_m=0.001, tool_geom=tool_geom)
+            if dr > 0.0:
+                yaw_deg = float(self.rng.uniform(-10.0 * dr, 10.0 * dr))
+                dx_m = float(self.rng.uniform(-0.006 * dr, 0.006 * dr))
+                dy_m = float(self.rng.uniform(-0.006 * dr, 0.006 * dr))
+                rot_dr = Rotation.from_euler("z", math.radians(yaw_deg)) * base_rot
+                waist_w = np.array([dx_m, dy_m, base_pos[2]], dtype=np.float64)
+                tool_pos_m = waist_w - rot_dr.apply(np.array([0.0, 0.0, tool_geom.waist_z_m], dtype=np.float64))
+                tool_quat_wxyz = quat(rot_dr)
+            else:
+                tool_pos_m = base_pos
+                tool_quat_wxyz = quat(base_rot)
         else:
-            # Stage 2-only reorientation curriculum: spawn tilted/near-horizontal around handle waist (world-Y plane,
-            # verified collision-free across [-70, +70] deg with open_q) so Stage 2 genuinely learns in-hand pivot!
+            # Stage 2-only reorientation curriculum: spawn tilted/near-horizontal around scaled handle waist!
             self.stage = 2
             self.lifted_once = True
             self.stage1_phase = "stage2"
@@ -504,19 +777,36 @@ class A32ReorientRLEnv:
             init_w = None
             base_tool_pos = np.asarray(self.meta["tool_init_pos_m"], dtype=np.float64)
             waist_world = base_tool_pos + np.array([0.0, 0.0, 0.146], dtype=np.float64)
-            tilt_mag_deg = float(self.rng.uniform(15.0, 15.0 + 55.0 * max(dr, 0.25)))
+            tilt_mag_deg = float(self.rng.uniform(15.0, 15.0 + 50.0 * max(dr, 0.25)))
             tilt_sign = float(self.rng.choice([-1.0, 1.0]))
             stage2_init_tilt_deg = tilt_sign * tilt_mag_deg
             axial_roll_deg = float(self.rng.uniform(-180.0, 180.0))
-            rot_s2 = Rotation.from_euler("y", math.radians(stage2_init_tilt_deg)) * Rotation.from_euler("z", math.radians(axial_roll_deg))
-            tool_pos_m = waist_world - rot_s2.apply(np.array([0.0, 0.0, 0.146], dtype=np.float64))
+            rot_s2 = Rotation.from_euler("y", math.radians(stage2_init_tilt_deg)) * Rotation.from_euler(
+                "z", math.radians(axial_roll_deg)
+            )
+            tool_pos_m = waist_world - rot_s2.apply(np.array([0.0, 0.0, tool_geom.waist_z_m], dtype=np.float64))
             tool_quat_wxyz = quat(rot_s2)
 
+        tactile_dr_summary = self.tactile_dr.reset(self.rng, dr) if self.obs_modality == OBS_MODALITY_WITH_TACTILE else {}
+
         self.dr_info = {
+            "obs_modality": self.obs_modality,
+            "eval_bucket": bucket_name or "random_dr",
             "dr_level": round(dr, 3),
+            "handle_diam_scale": round(tool_geom.handle_diam_scale, 4),
+            "handle_len_scale": round(tool_geom.handle_len_scale, 4),
+            "blade_diam_scale": round(tool_geom.blade_diam_scale, 4),
+            "blade_len_scale": round(tool_geom.blade_len_scale, 4),
+            "tool_total_length_mm": round(tool_geom.total_length_m * 1000.0, 2),
             "com_z_mm": round(com_z_m * 1000.0, 2),
+            "pivot_z_mm": round(tool_geom.front_bulge_pivot_z_m * 1000.0, 2),
             "mass_kg": round(mass_kg, 4),
-            "mu_scale": round(mu_scale, 3),
+            "inertia_jitter": round(inertia_jitter, 3),
+            "handle_mu_scale": round(handle_mu_scale, 3),
+            "blade_mu_scale": round(blade_mu_scale, 3),
+            "hand_mu_scale": round(hand_mu_scale, 3),
+            "table_mu_scale": round(table_mu_scale, 3),
+            "mu_scale": round(handle_mu_scale, 3),  # backwards-compatible alias
             "kp_scale": round(kp_scale, 3),
             "kd_scale": round(kd_scale, 3),
             "effort_scale": round(effort_scale, 3),
@@ -524,6 +814,7 @@ class A32ReorientRLEnv:
             "stage2_init_tilt_deg": round(stage2_init_tilt_deg, 2),
             "act_delay_steps": self.act_delay_steps,
             "obs_delay_steps": self.obs_delay_steps,
+            **tactile_dr_summary,
         }
 
         raw = self.sim.reset(
@@ -531,16 +822,19 @@ class A32ReorientRLEnv:
             wrist_q=init_w,
             tool_pos_m=tool_pos_m,
             tool_quat_wxyz=tool_quat_wxyz,
+            tool_geom=tool_geom,
             com_z_m=com_z_m,
             mass_kg=mass_kg,
+            inertia_jitter=inertia_jitter,
+            handle_mu_scale=handle_mu_scale,
+            blade_mu_scale=blade_mu_scale,
+            hand_mu_scale=hand_mu_scale,
+            table_mu_scale=table_mu_scale,
             kp_scale=kp_scale,
             kd_scale=kd_scale,
             effort_scale=effort_scale,
             slew_scale=slew_scale,
         )
-        if mu_scale != 1.0:
-            for g in self.sim.tool_geoms + self.sim.hand_collision_geoms:
-                self.sim.native.geom_friction[g, 0] = self.sim.nom_geom_friction[g, 0] * mu_scale
 
         self._last_raw = raw
         self.steps = 0
@@ -553,7 +847,9 @@ class A32ReorientRLEnv:
         self.obs_meas_queue = deque([(q20_m, qd20_m) for _ in range(self.obs_delay_steps + 1)])
         self.q_hist = deque([q20_m.copy(), q20_m.copy(), q20_m.copy()], maxlen=3)
 
-        rot0 = Rotation.from_quat([raw["tool_quat_wxyz"][1], raw["tool_quat_wxyz"][2], raw["tool_quat_wxyz"][3], raw["tool_quat_wxyz"][0]])
+        rot0 = Rotation.from_quat(
+            [raw["tool_quat_wxyz"][1], raw["tool_quat_wxyz"][2], raw["tool_quat_wxyz"][3], raw["tool_quat_wxyz"][0]]
+        )
         cos0 = float(np.dot(rot0.apply([0.0, 0.0, -1.0]), [0.0, 0.0, -1.0]))
         self.reward_tracker.reset(init_tool_z_m=float(raw["tool_pos_m"][2]), init_cos_align=cos0)
         self.stats = {
@@ -573,16 +869,7 @@ class A32ReorientRLEnv:
         q_cmd20: np.ndarray,
         q_meas20: np.ndarray,
     ) -> np.ndarray | None:
-        """Pure-proprioception Stage 1 lift schedule (ZERO privileged contact oracles, zero wrist_yaw).
-
-        Uses ONLY deployable encoder signals:
-          - `approach`: descend to tabletop grasp height until `wrist_z <= 0.008 m`.
-          - `capture`: dwell at least `STAGE1_MIN_CAPTURE_DWELL_STEPS` (0.30 s) and trigger lift once either
-            encoder tracking residual `||q_cmd[:16] - q_meas[:16]||_2 >= STAGE1_GRIP_TRACKING_ERR_RAD` (physical grasp
-            load) OR `capture_dwell_steps >= STAGE1_MAX_CAPTURE_DWELL_STEPS` (0.70 s deterministic fallback).
-          - `lift`: smoothly lift to `(STAGE1_LIFT_Z_M, STAGE1_PITCH_DELTA_RAD)` then transition monotonically to Stage 2
-            and permanently freeze the wrist (`return None`).
-        """
+        """Pure-proprioception Stage 1 lift schedule (ZERO privileged contact oracles, zero wrist_yaw)."""
         if not self.include_stage1_wrist or self.stage == 2:
             return None
 
@@ -640,7 +927,9 @@ class A32ReorientRLEnv:
         self.steps += 1
 
         handoff = self._evaluate_handoff(raw)
-        rot_t = Rotation.from_quat([raw["tool_quat_wxyz"][1], raw["tool_quat_wxyz"][2], raw["tool_quat_wxyz"][3], raw["tool_quat_wxyz"][0]])
+        rot_t = Rotation.from_quat(
+            [raw["tool_quat_wxyz"][1], raw["tool_quat_wxyz"][2], raw["tool_quat_wxyz"][3], raw["tool_quat_wxyz"][0]]
+        )
         cos_align = float(np.dot(rot_t.apply([0.0, 0.0, -1.0]), [0.0, 0.0, -1.0]))
 
         is_last = self.steps >= self.max_steps
@@ -661,6 +950,7 @@ class A32ReorientRLEnv:
             lifted_once=self.lifted_once,
             is_last_step=is_last,
             remaining_frac=rem_frac,
+            grip_center_mm=self.active_tool_geom.waist_z_m * 1000.0,
         )
 
         truncated = bool((not terminated) and is_last)
@@ -690,6 +980,7 @@ class A32ReorientRLEnv:
                 "axis_err_deg": float(handoff["axis_err_deg"]),
                 "min_axis_err_deg": round(float(self.stats["min_axis_err_deg"]), 3),
                 "grip_z_tool_mm": handoff["grip_z_tool_mm"],
+                "grip_band_mm": handoff["grip_band_mm"],
                 "belly_pad_digits": int(handoff["belly_pad_digits"]),
                 "blade_tip_z_mm": float(handoff["blade_tip_z_mm"]),
                 "max_f_n": round(float(self.stats["max_f_n"]), 3),
@@ -697,6 +988,7 @@ class A32ReorientRLEnv:
                 "max_hold_steps": int(self.stats["max_hold_steps"]),
                 "handoff_ready": bool(handoff["handoff_ready"]),
                 "hand_side": self.hand_side,
+                "obs_modality": self.obs_modality,
                 "dr_level": round(self.dr_level, 3),
                 "dr_info": dict(self.dr_info),
             }

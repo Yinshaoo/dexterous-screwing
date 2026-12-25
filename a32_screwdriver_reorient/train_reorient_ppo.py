@@ -1,20 +1,27 @@
-"""Asymmetric Actor-Critic PPO training, smoke verification, and atomic dual-hand bundle export for Demo 1.
+"""Asymmetric Actor-Critic PPO training, smoke verification, and 2x2 (`left`/`right` x `no_tactile`/`with_tactile`) export for Demo 1.
 
-Reuses `a32_knob_sim2real.{hand_v12,sdk_v2}` (including `update_dual_hand_bundle` under `fcntl.flock` + `os.replace`
-preserving the opposite side's `source_run` and blocking chiral left->right CW mirror fabrication) with zero
-`robot_sim` dependency.
+Reuses `a32_knob_sim2real.{hand_v12,sdk_v2}` (including `update_dual_hand_bundle` / `validate_dual_hand_bundle` under
+`fcntl.flock` + `os.replace`, preserving opposite-side `source_run` and blocking chiral left->right CW mirror fabrication)
+with zero `robot_sim` dependency.
+
+Worker subprocess hygiene:
+  - Worker stderr is NEVER attached to `subprocess.PIPE` (eliminating 64 KB pipe-buffer deadlocks on multi-hour GPU runs);
+    every worker redirects stderr to a persistent log file under `<out_dir>/worker_logs/` (or temp file for standalone
+    clients) and surfaces the log tail automatically on startup or runtime failure.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
+import fcntl
 import json
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 from typing import Any
 
@@ -37,15 +44,36 @@ from a32_knob_sim2real.sdk_v2 import (
     RIGHT_HAND_SDK2_LINKAGE_NOTE,
     SDK2_SAFE_LOWER_RAD_20,
     SDK2_SAFE_UPPER_RAD_20,
+    VALID_HAND_SIDES,
     update_dual_hand_bundle,
+    validate_dual_hand_bundle,
 )
 from a32_screwdriver_reorient.env_reorient import (
     ACT_DIM,
     CRITIC_OBS_DIM,
+    OBS_MODALITY_NO_TACTILE,
+    OBS_MODALITY_WITH_TACTILE,
     POLICY_OBS_DIM,
     PRIV_OBS_DIM,
+    SDK2_TOUCH_FUN_ACK,
+    SDK2_TOUCH_FUN_CMD,
+    SDK2_TOUCH_FUN_DATA,
+    SDK2_TOUCH_MODE_COMBINED,
+    SDK2_TOUCH_MODE_FORCE,
+    SDK2_TOUCH_SLOT_NAMES,
+    SDK2_TOUCH_SLOT_NUM,
+    TACTILE_CALIBRATION_DR_RANGES,
+    TACTILE_PROXY_DIM,
+    VALID_OBS_MODALITIES,
+    obs_dims_for_modality,
+    validate_obs_modality,
 )
 from a32_screwdriver_reorient.rl_worker_reorient import IPC_MAGIC
+from a32_screwdriver_reorient.scene_reorient import (
+    STAGE1_LIFT_Z_M,
+    STAGE1_PITCH_DELTA_RAD,
+    TOOL_GEOMETRY_DR_RANGES,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +83,7 @@ DEFAULT_SCENE_META = DATA_ROOT / "platform-migration" / "a32-screwdriver-reorien
 
 
 class ReorientAsymmetricMlpExtractor(nn.Module):
-    """Dual-branch MLP extractor where Actor strictly slices `features[:, :POLICY_OBS_DIM]` and Critic sees full `196D`."""
+    """Dual-branch MLP extractor where Actor strictly slices `features[:, :policy_dim]` and Critic sees full obs."""
 
     def __init__(
         self,
@@ -66,8 +94,12 @@ class ReorientAsymmetricMlpExtractor(nn.Module):
         vf_arch: tuple[int, ...] = (256, 256),
     ):
         super().__init__()
-        if feature_dim != CRITIC_OBS_DIM:
-            raise ValueError(f"Expected feature_dim={CRITIC_OBS_DIM}, got {feature_dim}")
+        expected_critic_dim = int(policy_dim) + PRIV_OBS_DIM
+        if int(feature_dim) != expected_critic_dim:
+            raise ValueError(
+                f"Expected feature_dim={expected_critic_dim} (policy_dim={policy_dim} + priv={PRIV_OBS_DIM}), "
+                f"got {feature_dim}"
+            )
         self.policy_dim = int(policy_dim)
         self.critic_dim = int(feature_dim)
 
@@ -91,7 +123,7 @@ class ReorientAsymmetricMlpExtractor(nn.Module):
         return self.forward_actor(features), self.forward_critic(features)
 
     def forward_actor(self, features: torch.Tensor) -> torch.Tensor:
-        # HARD SLICE: impossible for any privileged channel (>= POLICY_OBS_DIM) to enter the Actor.
+        # HARD SLICE: impossible for any privileged channel (>= policy_dim) to enter the Actor.
         return self.policy_net(features[:, : self.policy_dim])
 
     def forward_critic(self, features: torch.Tensor) -> torch.Tensor:
@@ -99,7 +131,7 @@ class ReorientAsymmetricMlpExtractor(nn.Module):
 
 
 class ReorientAsymmetricActorCriticPolicy(ActorCriticPolicy):
-    """SB3 ActorCriticPolicy with strict pure-proprioception Actor (148D) and privileged Critic (196D)."""
+    """SB3 ActorCriticPolicy with strict deployable Actor (`148D` no_tactile or `172D` with_tactile) & privileged Critic."""
 
     def __init__(self, *args: Any, policy_dim: int = POLICY_OBS_DIM, **kwargs: Any):
         self._policy_dim = int(policy_dim)
@@ -116,14 +148,15 @@ class ReorientAsymmetricActorCriticPolicy(ActorCriticPolicy):
         )
 
 
-def verify_zero_privilege_leakage(model) -> float:
-    """Verify randomizing all 48 privileged channels causes EXACTLY 0.0 change in Actor action output."""
+def verify_zero_privilege_leakage(model, *, policy_dim: int | None = None) -> float:
+    """Verify randomizing all `PRIV_OBS_DIM` privileged channels causes EXACTLY 0.0 change in Actor action output."""
+    pdim = int(model.policy.mlp_extractor.policy_dim) if policy_dim is None else int(policy_dim)
     rng = np.random.default_rng(12345)
-    prop = rng.normal(0.0, 1.0, size=(16, POLICY_OBS_DIM)).astype(np.float32)
+    actor_in = rng.normal(0.0, 1.0, size=(16, pdim)).astype(np.float32)
     priv_a = np.zeros((16, PRIV_OBS_DIM), dtype=np.float32)
     priv_b = rng.normal(0.0, 50.0, size=(16, PRIV_OBS_DIM)).astype(np.float32)
-    obs_a = np.concatenate([prop, priv_a], axis=1)
-    obs_b = np.concatenate([prop, priv_b], axis=1)
+    obs_a = np.concatenate([actor_in, priv_a], axis=1)
+    obs_b = np.concatenate([actor_in, priv_b], axis=1)
     with torch.no_grad():
         t_a = torch.as_tensor(obs_a, device=model.device)
         t_b = torch.as_tensor(obs_b, device=model.device)
@@ -136,12 +169,17 @@ def verify_zero_privilege_leakage(model) -> float:
 
 
 class PureNumpyReorientActor:
-    """Zero-PyTorch pure-NumPy 148D -> 20D deployment Actor matching `ReorientAsymmetricActorCriticPolicy`."""
+    """Zero-PyTorch pure-NumPy deployment Actor (`148D` no_tactile or `172D` with_tactile -> `20D`)."""
 
     def __init__(self, weights_npz: Path | str):
         with np.load(weights_npz, allow_pickle=False) as z:
             self.policy_obs_dim = int(z["policy_obs_dim"])
             self.act_dim = int(z["act_dim"])
+            self.obs_modality = (
+                str(z["obs_modality"].item())
+                if "obs_modality" in z.files
+                else (OBS_MODALITY_WITH_TACTILE if self.policy_obs_dim > POLICY_OBS_DIM else OBS_MODALITY_NO_TACTILE)
+            )
             self.obs_mean = z["obs_mean"].astype(np.float32)
             self.obs_inv_std = (1.0 / np.sqrt(z["obs_var"].astype(np.float32) + float(z["obs_eps"]))).astype(np.float32)
             self.clip_obs = float(z["clip_obs"])
@@ -157,22 +195,36 @@ class PureNumpyReorientActor:
         var = float(np.mean((x - mu) ** 2))
         return ((x - mu) / np.sqrt(var + eps)) * w + b
 
-    def __call__(self, proprio_obs: np.ndarray) -> np.ndarray:
-        x = np.asarray(proprio_obs, dtype=np.float32).reshape(self.policy_obs_dim)
+    def __call__(self, actor_obs: np.ndarray) -> np.ndarray:
+        x = np.asarray(actor_obs, dtype=np.float32).reshape(self.policy_obs_dim)
         x = np.clip((x - self.obs_mean) * self.obs_inv_std, -self.clip_obs, self.clip_obs)
         h0 = np.tanh(self._layernorm(self.w0 @ x + self.b0, self.ln0_w, self.ln0_b, self.ln0_eps))
         h1 = np.tanh(self._layernorm(self.w1 @ h0 + self.b1, self.ln1_w, self.ln1_b, self.ln1_eps))
         return np.clip(self.w_out @ h1 + self.b_out, -1.0, 1.0)
 
 
-def export_reorient_deploy_actor(model, vecnorm: VecNormalize, out_dir: Path) -> dict[str, Any]:
-    """Export standalone pure-NumPy 148D -> 20D Actor bundle with 0.0 privilege leakage and PyTorch parity check."""
+def export_reorient_deploy_actor(
+    model,
+    vecnorm: VecNormalize,
+    out_dir: Path,
+    *,
+    obs_modality: str = OBS_MODALITY_NO_TACTILE,
+) -> dict[str, Any]:
+    """Export standalone pure-NumPy Actor bundle with 0.0 privilege leakage and PyTorch parity check."""
+    mod = validate_obs_modality(obs_modality)
+    pdim, priv_dim, _ = obs_dims_for_modality(mod)
     out_dir.mkdir(parents=True, exist_ok=True)
-    leak = verify_zero_privilege_leakage(model)
+    leak = verify_zero_privilege_leakage(model, policy_dim=pdim)
 
     policy: ReorientAsymmetricActorCriticPolicy = model.policy
-    obs_mean = np.asarray(vecnorm.obs_rms.mean[:POLICY_OBS_DIM], dtype=np.float32)
-    obs_var = np.asarray(vecnorm.obs_rms.var[:POLICY_OBS_DIM], dtype=np.float32)
+    if int(policy.mlp_extractor.policy_dim) != pdim:
+        raise ValueError(
+            f"Policy dim mismatch: model has policy_dim={policy.mlp_extractor.policy_dim}, "
+            f"obs_modality={mod!r} expects {pdim}"
+        )
+
+    obs_mean = np.asarray(vecnorm.obs_rms.mean[:pdim], dtype=np.float32)
+    obs_var = np.asarray(vecnorm.obs_rms.var[:pdim], dtype=np.float32)
     eps = float(vecnorm.epsilon)
     clip_obs = float(vecnorm.clip_obs)
 
@@ -183,7 +235,8 @@ def export_reorient_deploy_actor(model, vecnorm: VecNormalize, out_dir: Path) ->
     assert isinstance(act_lin, nn.Linear)
 
     weights = {
-        "policy_obs_dim": np.array(POLICY_OBS_DIM, dtype=np.int32),
+        "obs_modality": np.array(mod),
+        "policy_obs_dim": np.array(pdim, dtype=np.int32),
         "act_dim": np.array(ACT_DIM, dtype=np.int32),
         "obs_mean": obs_mean,
         "obs_var": obs_var,
@@ -207,13 +260,13 @@ def export_reorient_deploy_actor(model, vecnorm: VecNormalize, out_dir: Path) ->
 
     np_actor = PureNumpyReorientActor(npz_path)
     rng = np.random.default_rng(77)
-    test_prop = rng.normal(0.0, 1.0, size=(16, POLICY_OBS_DIM)).astype(np.float32)
-    test_full = np.concatenate([test_prop, np.zeros((16, PRIV_OBS_DIM), dtype=np.float32)], axis=1)
+    test_actor_in = rng.normal(0.0, 1.0, size=(16, pdim)).astype(np.float32)
+    test_full = np.concatenate([test_actor_in, np.zeros((16, priv_dim), dtype=np.float32)], axis=1)
     norm_full = vecnorm.normalize_obs(test_full)
     with torch.no_grad():
         t_in = torch.as_tensor(norm_full, device=model.device)
         pt_out = np.clip(model.policy._predict(t_in, deterministic=True).cpu().numpy(), -1.0, 1.0)
-    np_out = np.stack([np_actor(test_prop[i]) for i in range(16)], axis=0)
+    np_out = np.stack([np_actor(test_actor_in[i]) for i in range(16)], axis=0)
     max_parity_err = float(np.max(np.abs(pt_out - np_out)))
     if max_parity_err > 1e-4:
         raise RuntimeError(f"Pure-NumPy Actor parity mismatch: {max_parity_err}")
@@ -221,7 +274,9 @@ def export_reorient_deploy_actor(model, vecnorm: VecNormalize, out_dir: Path) ->
     info = {
         "npz_path": str(npz_path),
         "npz_bytes": int(npz_path.stat().st_size),
-        "policy_obs_dim": POLICY_OBS_DIM,
+        "obs_modality": mod,
+        "policy_obs_dim": pdim,
+        "tactile_obs_dim": TACTILE_PROXY_DIM if mod == OBS_MODALITY_WITH_TACTILE else 0,
         "act_dim": ACT_DIM,
         "zero_priv_leakage_diff": leak,
         "numpy_vs_pytorch_max_err": max_parity_err,
@@ -230,14 +285,23 @@ def export_reorient_deploy_actor(model, vecnorm: VecNormalize, out_dir: Path) ->
     return info
 
 
-def write_reorient_deploy_config(scene_meta: dict[str, Any], out_dir: Path, *, stage_mode: str = "full") -> Path:
-    """Write `SDK 2.0.0` deployment config with dual-hand chirality metadata and right-hand linkage note."""
+def write_reorient_deploy_config(
+    scene_meta: dict[str, Any],
+    out_dir: Path,
+    *,
+    stage_mode: str = "full",
+    obs_modality: str = OBS_MODALITY_NO_TACTILE,
+) -> Path:
+    """Write `SDK 2.0.0` deployment config with 2x2 modality contract, wrist contract, and right-hand linkage guard."""
+    mod = validate_obs_modality(obs_modality)
+    pdim, _, _ = obs_dims_for_modality(mod)
     hand = load_hand_from_scene_meta(scene_meta)
     urdf_lo = hand.limits[:, 0].astype(np.float64)
     urdf_hi = hand.limits[:, 1].astype(np.float64)
     sdk_lo = np.maximum(urdf_lo, SDK2_SAFE_LOWER_RAD_20)
     sdk_hi = np.minimum(urdf_hi, SDK2_SAFE_UPPER_RAD_20)
     hand_side = str(scene_meta.get("hand_side", "left"))
+    ws = scene_meta.get("physics", {}).get("stage1_wrist", {})
     cfg: dict[str, Any] = {
         "task": "demo1_ph2_screwdriver_inhand_reorient",
         "hand_model": str(scene_meta.get("hand_model", A3_HAND_MODEL_V12)),
@@ -246,8 +310,11 @@ def write_reorient_deploy_config(scene_meta: dict[str, Any], out_dir: Path, *, s
         "sdk_interface_release": A3_SDK_INTERFACE_RELEASE,
         "screw_direction": str(scene_meta.get("handoff_target_screw_direction", "cw_tighten")),
         "stage_mode": stage_mode,
+        "obs_modality": mod,
         "control_hz": 50.0,
-        "policy_obs_dim": POLICY_OBS_DIM,
+        "policy_obs_dim": pdim,
+        "proprio_obs_dim": POLICY_OBS_DIM,
+        "tactile_obs_dim": TACTILE_PROXY_DIM if mod == OBS_MODALITY_WITH_TACTILE else 0,
         "act_dim": ACT_DIM,
         "open_clear_q_rad": scene_meta["open_clear_q_rad"],
         "stage1_q_rad": scene_meta["stage1_q_rad"],
@@ -256,6 +323,31 @@ def write_reorient_deploy_config(scene_meta: dict[str, Any], out_dir: Path, *, s
         "urdf_upper_20": urdf_hi.tolist(),
         "sdk2_lower_20": sdk_lo.tolist(),
         "sdk2_upper_20": sdk_hi.tolist(),
+        "stage1_wrist_contract": {
+            "include_stage1_wrist": bool(stage_mode == "full"),
+            "joints": ["wrist_z", "wrist_pitch"],
+            "wrist_yaw_rad_allowed": 0.0,
+            "bounds_lo": ws.get("bounds_lo", [-0.020, -0.200]),
+            "bounds_hi": ws.get("bounds_hi", [0.300, 0.800]),
+            "lift_z_target_m": float(ws.get("lift_z_target_m", STAGE1_LIFT_Z_M)),
+            "pitch_target_rad": float(ws.get("pitch_target_rad", STAGE1_PITCH_DELTA_RAD)),
+            "rates": ws.get("rates", [0.22, 1.20]),
+            "stage2_wrist_frozen": True,
+        },
+        "tool_geometry_dr_ranges": {k: list(v) for k, v in TOOL_GEOMETRY_DR_RANGES.items()},
+        "tactile_contract": {
+            "obs_modality": mod,
+            "requires_skin_tactile_channel": bool(mod == OBS_MODALITY_WITH_TACTILE),
+            "sdk2_touch_slot_num": SDK2_TOUCH_SLOT_NUM,
+            "sdk2_touch_slot_names": list(SDK2_TOUCH_SLOT_NAMES),
+            "sdk2_fun_touch_data": hex(SDK2_TOUCH_FUN_DATA),
+            "sdk2_fun_touch_ack": hex(SDK2_TOUCH_FUN_ACK),
+            "sdk2_fun_touch_cmd": hex(SDK2_TOUCH_FUN_CMD),
+            "sdk2_mode_force": hex(SDK2_TOUCH_MODE_FORCE),
+            "sdk2_mode_combined": hex(SDK2_TOUCH_MODE_COMBINED),
+            "calibration_dr_ranges": dict(TACTILE_CALIBRATION_DR_RANGES),
+            "non_skin_note": "setTouchIqFeed (FUN 0x12 / CAN 0x212) is motor touch-key IQ feedforward, NOT skin tactile.",
+        },
         "handoff_thresholds": scene_meta["handoff_thresholds"],
     }
     if hand_side == "right":
@@ -263,6 +355,164 @@ def write_reorient_deploy_config(scene_meta: dict[str, Any], out_dir: Path, *, s
     p = out_dir / "deploy_config.json"
     p.write_text(json.dumps(cfg, indent=2) + "\n")
     return p
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def update_2x2_modality_manifest(
+    output_root: Path | str,
+    *,
+    obs_modality: str,
+    side: str,
+    bundle_dir: Path | str,
+    hand_model: str = A3_HAND_MODEL_V12,
+    screw_direction: str = "cw_tighten",
+    source_run: str | None = None,
+) -> dict[str, Any]:
+    """Concurrency-safe 2x2 (`{no_tactile,with_tactile}` x `{left,right}`) bundle packager.
+
+    Each modality subdir (`<root>/no_tactile/` and `<root>/with_tactile/`) maintains a full `sdk_v2.py`
+    `dual_hand_manifest.json` enforcing non-mirrored left/right chirality, indexed by `<root>/modality_2x2_manifest.json`.
+    """
+    mod = validate_obs_modality(obs_modality)
+    if side not in VALID_HAND_SIDES:
+        raise ValueError(f"Invalid side={side!r}; expected one of {VALID_HAND_SIDES}")
+    bdir = Path(bundle_dir)
+    cfg = json.loads((bdir / "deploy_config.json").read_text())
+    cfg_mod = str(cfg.get("obs_modality", OBS_MODALITY_NO_TACTILE))
+    if cfg_mod != mod:
+        raise ValueError(
+            f"Modality mismatch: bundle {bdir} declares obs_modality={cfg_mod!r}, cannot package into {mod!r}"
+        )
+    if cfg.get("hand_model") != A3_HAND_MODEL_V12:
+        raise ValueError(f"Strict A3.2_v1.2 policy required; got hand_model={cfg.get('hand_model')!r}")
+    if cfg.get("sdk_version") != A3_SDK_VERSION:
+        raise ValueError(f"Strict SDK {A3_SDK_VERSION} required; got sdk_version={cfg.get('sdk_version')!r}")
+
+    out = Path(output_root)
+    out.mkdir(parents=True, exist_ok=True)
+    lock_path = out / ".modality_2x2_manifest.lock"
+    with lock_path.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            dual_dir = out / mod
+            update_dual_hand_bundle(
+                dual_dir,
+                side=side,
+                bundle_dir=bdir,
+                hand_model=hand_model,
+                screw_direction=screw_direction,
+                source_run=source_run,
+            )
+            modalities_entry: dict[str, Any] = {}
+            for m_name in VALID_OBS_MODALITIES:
+                m_dir = out / m_name
+                if (m_dir / "dual_hand_manifest.json").is_file():
+                    dm = validate_dual_hand_bundle(
+                        m_dir,
+                        require_both_ready=False,
+                        expected_screw_direction=screw_direction,
+                    )
+                    sides_summary = {
+                        s: {
+                            "status": dm["sides"][s]["status"],
+                            "subdir": f"{m_name}/{dm['sides'][s]['subdir']}",
+                            "source_run": dm["sides"][s].get("source_run"),
+                        }
+                        for s in VALID_HAND_SIDES
+                    }
+                else:
+                    sides_summary = {
+                        s: {"status": "pending_retrain", "subdir": f"{m_name}/{s}", "source_run": None}
+                        for s in VALID_HAND_SIDES
+                    }
+                pdim, _, _ = obs_dims_for_modality(m_name)
+                modalities_entry[m_name] = {
+                    "subdir": m_name,
+                    "policy_obs_dim": pdim,
+                    "dual_hand_manifest": f"{m_name}/dual_hand_manifest.json",
+                    "sides": sides_summary,
+                }
+
+            manifest_2x2 = {
+                "schema_version": 1,
+                "retention_matrix": "2x2_left_right_x_no_tactile_with_tactile",
+                "hand_model": hand_model,
+                "sdk_version": A3_SDK_VERSION,
+                "sdk_interface_release": A3_SDK_INTERFACE_RELEASE,
+                "screw_direction": screw_direction,
+                "right_hand_linkage_note": RIGHT_HAND_SDK2_LINKAGE_NOTE,
+                "modalities": modalities_entry,
+            }
+            _atomic_write_json(out / "modality_2x2_manifest.json", manifest_2x2)
+            return manifest_2x2
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def validate_2x2_modality_manifest(
+    bundle_root: Path | str,
+    *,
+    require_all_four_ready: bool = False,
+    expected_screw_direction: str = "cw_tighten",
+) -> dict[str, Any]:
+    """Validate a 2x2 (`no_tactile`/`with_tactile` x `left`/`right`) bundle root & all ready dual-hand sub-bundles."""
+    root = Path(bundle_root)
+    mpath = root / "modality_2x2_manifest.json"
+    if not mpath.is_file():
+        raise FileNotFoundError(f"Missing modality_2x2_manifest.json in {root}")
+    manifest = json.loads(mpath.read_text())
+    if manifest.get("hand_model") != A3_HAND_MODEL_V12:
+        raise ValueError(f"Expected hand_model={A3_HAND_MODEL_V12!r}, got {manifest.get('hand_model')!r}")
+    if manifest.get("sdk_version") != A3_SDK_VERSION:
+        raise ValueError(f"Expected sdk_version={A3_SDK_VERSION!r}, got {manifest.get('sdk_version')!r}")
+
+    modalities = manifest.get("modalities", {})
+    for mod in VALID_OBS_MODALITIES:
+        if mod not in modalities:
+            raise ValueError(f"modality_2x2_manifest.json missing modality {mod!r}")
+        m_entry = modalities[mod]
+        m_dir = root / m_entry["subdir"]
+        if (m_dir / "dual_hand_manifest.json").is_file():
+            dm = validate_dual_hand_bundle(
+                m_dir,
+                require_both_ready=require_all_four_ready,
+                expected_screw_direction=expected_screw_direction,
+            )
+            pdim_exp, _, _ = obs_dims_for_modality(mod)
+            for s in VALID_HAND_SIDES:
+                if dm["sides"][s]["status"] == "ready":
+                    sdir = m_dir / dm["sides"][s]["subdir"]
+                    cfg = json.loads((sdir / "deploy_config.json").read_text())
+                    if cfg.get("obs_modality") != mod:
+                        raise ValueError(
+                            f"Cross-modality mismatch in {sdir}: expected {mod!r}, got {cfg.get('obs_modality')!r}"
+                        )
+                    if int(cfg.get("policy_obs_dim", -1)) != pdim_exp:
+                        raise ValueError(
+                            f"policy_obs_dim mismatch in {sdir}: expected {pdim_exp}, got {cfg.get('policy_obs_dim')!r}"
+                        )
+                    if (sdir / "export_manifest.json").is_file():
+                        em = json.loads((sdir / "export_manifest.json").read_text())
+                        if float(em.get("zero_priv_leakage_diff", 1.0)) != 0.0:
+                            raise ValueError(f"Non-zero privilege leakage in {sdir}: {em.get('zero_priv_leakage_diff')}")
+        elif require_all_four_ready:
+            raise ValueError(f"Modality {mod!r} has not been trained yet (require_all_four_ready=True)")
+    return manifest
 
 
 def create_code_snapshot(out_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
@@ -309,19 +559,41 @@ def _read_exact(stream, n: int) -> bytes:
 
 
 class BinaryReorientClient:
-    """Zero-overhead binary-IPC client for `a32_screwdriver_reorient.rl_worker_reorient`."""
+    """Zero-overhead binary-IPC client for `a32_screwdriver_reorient.rl_worker_reorient`.
+
+    Worker stderr is redirected to a persistent log file (NEVER `subprocess.PIPE`, eliminating the 64 KB pipe-buffer
+    deadlock risk on long GPU training runs) and tailed automatically into exceptions on worker crashes.
+    """
 
     def __init__(
         self,
         scene_meta: Path,
         *,
         stage_mode: str = "full",
+        obs_modality: str = OBS_MODALITY_NO_TACTILE,
+        eval_bucket: str | None = None,
         episode_seconds: float = 12.0,
         dr_level: float = 0.0,
         pythonpath_root: Path | None = None,
+        stderr_log_path: Path | str | None = None,
         wait_ready: bool = True,
     ):
+        self.obs_modality = validate_obs_modality(obs_modality)
+        self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
         self.pythonpath_root = (pythonpath_root or REPO_ROOT).resolve()
+
+        if stderr_log_path is not None:
+            self.stderr_log_path = Path(stderr_log_path)
+            self.stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._owns_temp_stderr_log = False
+        else:
+            fd, tmp_log = tempfile.mkstemp(prefix="a32_reorient_worker_", suffix=".stderr.log")
+            os.close(fd)
+            self.stderr_log_path = Path(tmp_log)
+            self._owns_temp_stderr_log = True
+
+        self._stderr_fh = self.stderr_log_path.open("ab")
+
         cmd = [
             str(WORKER_PY),
             "-u",
@@ -329,57 +601,87 @@ class BinaryReorientClient:
             "a32_screwdriver_reorient.rl_worker_reorient",
             "--scene-meta", str(scene_meta),
             "--stage-mode", str(stage_mode),
+            "--obs-modality", str(self.obs_modality),
             "--episode-seconds", str(episode_seconds),
             "--dr-level", str(dr_level),
         ]
+        if eval_bucket is not None:
+            cmd.extend(["--eval-bucket", str(eval_bucket)])
+
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr_fh,
             bufsize=0,
             env=_worker_env(self.pythonpath_root),
         )
         self._ready = False
         if wait_ready:
-            self.wait_ready()
+            try:
+                self.wait_ready()
+            except BaseException:
+                self.close()
+                raise
 
-    def _stderr_snippet(self) -> str:
-        if self.proc.stderr is None or self.proc.stderr.closed:
-            return ""
+    def _stderr_snippet(self, max_bytes: int = 4000) -> str:
         try:
-            if self.proc.poll() is not None:
-                return self.proc.stderr.read().decode("utf-8", errors="replace")[-2000:]
+            if self._stderr_fh is not None and not self._stderr_fh.closed:
+                self._stderr_fh.flush()
+            if self.stderr_log_path.is_file():
+                data = self.stderr_log_path.read_bytes()
+                return data[-max_bytes:].decode("utf-8", errors="replace")
         except Exception:
             pass
         return ""
 
+    def _read_exact_or_crash(self, n: int, context: str) -> bytes:
+        assert self.proc.stdout is not None
+        try:
+            return _read_exact(self.proc.stdout, n)
+        except Exception as exc:
+            try:
+                self.proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            tail = self._stderr_snippet()
+            raise RuntimeError(
+                f"Reorient worker failed during {context}: {exc} "
+                f"(exit={self.proc.poll()}, log={self.stderr_log_path})\n"
+                f"--- worker stderr tail ---\n{tail}"
+            ) from exc
+
     def wait_ready(self) -> None:
         if self._ready:
             return
-        assert self.proc.stdout is not None
-        try:
-            magic, obs_dim, act_dim = struct.unpack("<BII", _read_exact(self.proc.stdout, 9))
-        except Exception as exc:
-            self.proc.wait(timeout=2.0)
-            raise RuntimeError(f"Reorient worker failed during startup: {exc}\n--- worker stderr ---\n{self._stderr_snippet()}") from exc
-        if magic != IPC_MAGIC or obs_dim != CRITIC_OBS_DIM or act_dim != ACT_DIM:
-            raise RuntimeError(f"Worker handshake mismatch: magic={magic:#x}, obs={obs_dim}, act={act_dim}")
+        magic, obs_dim, act_dim = struct.unpack("<BII", self._read_exact_or_crash(9, "startup handshake"))
+        if magic != IPC_MAGIC or obs_dim != self.critic_obs_dim or act_dim != ACT_DIM:
+            raise RuntimeError(
+                f"Worker handshake mismatch: magic={magic:#x}, obs={obs_dim} (expected {self.critic_obs_dim}), act={act_dim}"
+            )
         self._ready = True
 
     def set_dr_level(self, dr_level: float) -> None:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
+        assert self.proc.stdin is not None
         self.proc.stdin.write(b"D" + struct.pack("<f", float(dr_level)))
         self.proc.stdin.flush()
-        if _read_exact(self.proc.stdout, 1) != b"\x01":
+        if self._read_exact_or_crash(1, "set_dr_level") != b"\x01":
             raise RuntimeError("Unexpected DR ack")
 
+    def set_eval_bucket(self, eval_bucket: str | None) -> None:
+        assert self.proc.stdin is not None
+        b = b"" if eval_bucket is None else str(eval_bucket).encode("utf-8")
+        self.proc.stdin.write(b"B" + struct.pack("<I", len(b)) + b)
+        self.proc.stdin.flush()
+        if self._read_exact_or_crash(1, "set_eval_bucket") != b"\x01":
+            raise RuntimeError("Unexpected eval_bucket ack")
+
     def query_contract(self) -> dict[str, Any]:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
+        assert self.proc.stdin is not None
         self.proc.stdin.write(b"Q")
         self.proc.stdin.flush()
-        (n,) = struct.unpack("<I", _read_exact(self.proc.stdout, 4))
-        return json.loads(_read_exact(self.proc.stdout, n).decode("utf-8"))
+        (n,) = struct.unpack("<I", self._read_exact_or_crash(4, "query_contract header"))
+        return json.loads(self._read_exact_or_crash(n, "query_contract payload").decode("utf-8"))
 
     def send_reset(self, seed: int | None = None) -> None:
         assert self.proc.stdin is not None
@@ -388,8 +690,8 @@ class BinaryReorientClient:
         self.proc.stdin.flush()
 
     def recv_reset(self) -> np.ndarray:
-        assert self.proc.stdout is not None
-        return np.frombuffer(_read_exact(self.proc.stdout, CRITIC_OBS_DIM * 4), dtype=np.float32).copy()
+        raw = self._read_exact_or_crash(self.critic_obs_dim * 4, "recv_reset")
+        return np.frombuffer(raw, dtype=np.float32).copy()
 
     def send_step(self, action: np.ndarray, *, full_info: bool = False) -> None:
         assert self.proc.stdin is not None
@@ -398,10 +700,14 @@ class BinaryReorientClient:
         self.proc.stdin.flush()
 
     def recv_step(self) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
-        assert self.proc.stdout is not None
-        obs = np.frombuffer(_read_exact(self.proc.stdout, CRITIC_OBS_DIM * 4), dtype=np.float32).copy()
-        rew, term, trunc, info_len = struct.unpack("<fBBI", _read_exact(self.proc.stdout, 10))
-        info = json.loads(_read_exact(self.proc.stdout, info_len).decode("utf-8")) if info_len > 0 else {}
+        obs_bytes = self._read_exact_or_crash(self.critic_obs_dim * 4, "recv_step obs")
+        obs = np.frombuffer(obs_bytes, dtype=np.float32).copy()
+        rew, term, trunc, info_len = struct.unpack("<fBBI", self._read_exact_or_crash(10, "recv_step meta"))
+        info = (
+            json.loads(self._read_exact_or_crash(info_len, "recv_step info").decode("utf-8"))
+            if info_len > 0
+            else {}
+        )
         return obs, float(rew), bool(term), bool(trunc), info
 
     def close(self) -> None:
@@ -416,12 +722,17 @@ class BinaryReorientClient:
                     self.proc.kill()
                     self.proc.wait()
         finally:
-            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            for stream in (self.proc.stdin, self.proc.stdout, self._stderr_fh):
                 if stream is not None and not stream.closed:
                     try:
                         stream.close()
                     except Exception:
                         pass
+            if self._owns_temp_stderr_log:
+                try:
+                    self.stderr_log_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
 
 class NewtonReorientVecEnv(VecEnv):
@@ -434,26 +745,35 @@ class NewtonReorientVecEnv(VecEnv):
         *,
         seed: int = 42,
         stage_mode: str = "full",
+        obs_modality: str = OBS_MODALITY_NO_TACTILE,
         episode_seconds: float = 12.0,
         dr_level: float = 0.0,
         pythonpath_root: Path | None = None,
+        log_dir: Path | str | None = None,
     ):
-        obs_space = gym.spaces.Box(-20.0, 20.0, shape=(CRITIC_OBS_DIM,), dtype=np.float32)
+        self.obs_modality = validate_obs_modality(obs_modality)
+        self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
+        obs_space = gym.spaces.Box(-20.0, 20.0, shape=(self.critic_obs_dim,), dtype=np.float32)
         act_space = gym.spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
         super().__init__(num_envs, obs_space, act_space)
         self.dr_level = float(dr_level)
         self._seed = int(seed)
         self.pythonpath_root = (pythonpath_root or REPO_ROOT).resolve()
+        self.log_dir = Path(log_dir) if log_dir is not None else None
+        if self.log_dir is not None:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
         self.workers = [
             BinaryReorientClient(
                 scene_meta,
                 stage_mode=stage_mode,
+                obs_modality=self.obs_modality,
                 episode_seconds=episode_seconds,
                 dr_level=dr_level,
                 pythonpath_root=self.pythonpath_root,
+                stderr_log_path=(self.log_dir / f"worker_{i:02d}.stderr.log") if self.log_dir is not None else None,
                 wait_ready=False,
             )
-            for _ in range(num_envs)
+            for i in range(num_envs)
         ]
         for w in self.workers:
             w.wait_ready()
@@ -521,7 +841,7 @@ class NewtonReorientVecEnv(VecEnv):
 
 
 class ReorientCurriculumCallback(BaseCallback):
-    """Ramps CoM/pose/friction DR 0.25 -> 1.00, logs training progress, and checkpoints latest/best."""
+    """Ramps tool-geometry/CoM/pose/friction/tactile DR 0.25 -> 1.00, logs progress, and checkpoints latest/best."""
 
     def __init__(
         self,
@@ -531,6 +851,7 @@ class ReorientCurriculumCallback(BaseCallback):
         out_dir: Path,
         scene_meta: dict[str, Any],
         stage_mode: str,
+        obs_modality: str,
         total_timesteps: int,
         save_every_updates: int = 8,
     ):
@@ -540,6 +861,7 @@ class ReorientCurriculumCallback(BaseCallback):
         self.out_dir = out_dir
         self.scene_meta = scene_meta
         self.stage_mode = stage_mode
+        self.obs_modality = validate_obs_modality(obs_modality)
         self.total_timesteps = int(total_timesteps)
         self.save_every_updates = int(save_every_updates)
         self.updates = 0
@@ -578,7 +900,7 @@ class ReorientCurriculumCallback(BaseCallback):
         elapsed = (time.time() - self.start_wall) / 60.0
         score = 100.0 * sr + 25.0 * s2 + 20.0 * p4 - 0.25 * min_ax
         print(
-            f"[upd={self.updates:03d} steps={self.num_timesteps:7d} {elapsed:5.1f}m DR={self.raw_vec.dr_level:.2f}] "
+            f"[upd={self.updates:03d} steps={self.num_timesteps:7d} {elapsed:5.1f}m mod={self.obs_modality} DR={self.raw_vec.dr_level:.2f}] "
             f"pass={sr*100:5.1f}% stage2={s2*100:5.1f}% <=4N={p4*100:5.1f}% min_axis={min_ax:5.1f}deg score={score:.1f}",
             flush=True,
         )
@@ -589,8 +911,10 @@ class ReorientCurriculumCallback(BaseCallback):
             self.model.save(str(self.out_dir / "best_model.zip"))
             self.vecnorm.save(str(self.out_dir / "best_vecnorm.pkl"))
             deploy_dir = self.out_dir / "deploy_bundle"
-            export_reorient_deploy_actor(self.model, self.vecnorm, deploy_dir)
-            write_reorient_deploy_config(self.scene_meta, deploy_dir, stage_mode=self.stage_mode)
+            export_reorient_deploy_actor(self.model, self.vecnorm, deploy_dir, obs_modality=self.obs_modality)
+            write_reorient_deploy_config(
+                self.scene_meta, deploy_dir, stage_mode=self.stage_mode, obs_modality=self.obs_modality
+            )
 
 
 def _resolve_device(req: str) -> str:
@@ -606,22 +930,28 @@ def _flat_policy_params(model) -> np.ndarray:
 
 
 def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
-    """Asymmetric Actor-Critic PPO smoke: leakage==0.0 + non-zero grad update + 0.0 reload diff + finite resume + NumPy parity."""
+    """Asymmetric Actor-Critic PPO smoke: leakage==0.0 + non-zero grad + 0.0 reload diff + finite resume + NumPy parity."""
     device = _resolve_device(args.device)
+    obs_modality = validate_obs_modality(getattr(args, "obs_modality", OBS_MODALITY_NO_TACTILE))
+    policy_dim, _, critic_dim = obs_dims_for_modality(obs_modality)
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     meta = json.loads(args.scene_meta.read_text())
     set_random_seed(args.seed)
     snap_dir = create_code_snapshot(out_dir)
+    worker_log_dir = out_dir / "worker_logs"
 
     raw_vec = NewtonReorientVecEnv(
         args.n_envs,
         args.scene_meta,
         seed=args.seed,
         stage_mode=args.stage_mode,
+        obs_modality=obs_modality,
         episode_seconds=args.episode_seconds,
         dr_level=0.5,
         pythonpath_root=snap_dir,
+        log_dir=worker_log_dir,
     )
     vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
     try:
@@ -636,24 +966,27 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             gae_lambda=0.95,
             clip_range=0.2,
             ent_coef=0.004,
-            policy_kwargs={"pi_arch": (256, 256), "vf_arch": (256, 256)},
+            policy_kwargs={"policy_dim": policy_dim, "pi_arch": (256, 256), "vf_arch": (256, 256)},
             device=device,
             seed=args.seed,
             verbose=0,
         )
-        leak0 = verify_zero_privilege_leakage(model)
+        leak0 = verify_zero_privilege_leakage(model, policy_dim=policy_dim)
         theta_before = _flat_policy_params(model)
         model.learn(total_timesteps=args.n_envs * args.n_steps * 2, progress_bar=False)
         theta_after = _flat_policy_params(model)
         param_delta_l2 = float(np.linalg.norm(theta_after - theta_before))
         if not np.isfinite(theta_after).all() or param_delta_l2 <= 0.0:
-            raise RuntimeError(f"Smoke PPO update invalid: finite={bool(np.isfinite(theta_after).all())}, delta_l2={param_delta_l2}")
-        leak1 = verify_zero_privilege_leakage(model)
+            raise RuntimeError(
+                f"Smoke PPO update invalid: finite={bool(np.isfinite(theta_after).all())}, delta_l2={param_delta_l2}"
+            )
+        leak1 = verify_zero_privilege_leakage(model, policy_dim=policy_dim)
 
-        # Evaluate deterministic actions before save for exact 0.0 reload parity check!
-        probe_obs = np.random.default_rng(321).normal(0.0, 1.0, size=(8, CRITIC_OBS_DIM)).astype(np.float32)
+        probe_obs = np.random.default_rng(321).normal(0.0, 1.0, size=(8, critic_dim)).astype(np.float32)
         with torch.no_grad():
-            act_before_save = model.policy._predict(torch.as_tensor(probe_obs, device=model.device), deterministic=True).cpu().numpy()
+            act_before_save = model.policy._predict(
+                torch.as_tensor(probe_obs, device=model.device), deterministic=True
+            ).cpu().numpy()
 
         ckpt = out_dir / "smoke_model.zip"
         vn_p = out_dir / "smoke_vecnorm.pkl"
@@ -665,15 +998,19 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             args.scene_meta,
             seed=args.seed + 1,
             stage_mode=args.stage_mode,
+            obs_modality=obs_modality,
             episode_seconds=args.episode_seconds,
             dr_level=1.0,
             pythonpath_root=snap_dir,
+            log_dir=out_dir / "worker_logs_resume",
         )
         vecnorm2 = VecNormalize.load(str(vn_p), raw_vec2)
         try:
             model2 = PPO.load(str(ckpt), env=vecnorm2, device=device)
             with torch.no_grad():
-                act_after_reload = model2.policy._predict(torch.as_tensor(probe_obs, device=model2.device), deterministic=True).cpu().numpy()
+                act_after_reload = model2.policy._predict(
+                    torch.as_tensor(probe_obs, device=model2.device), deterministic=True
+                ).cpu().numpy()
             reload_action_max_diff = float(np.max(np.abs(act_after_reload - act_before_save)))
             if reload_action_max_diff != 0.0:
                 raise RuntimeError(f"Save/reload action mismatch: {reload_action_max_diff}")
@@ -683,11 +1020,13 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             theta_post_resume = _flat_policy_params(model2)
             resume_delta_l2 = float(np.linalg.norm(theta_post_resume - theta_pre_resume))
             if not np.isfinite(theta_post_resume).all() or resume_delta_l2 <= 0.0:
-                raise RuntimeError(f"Smoke resume update invalid: finite={bool(np.isfinite(theta_post_resume).all())}, delta_l2={resume_delta_l2}")
-            leak2 = verify_zero_privilege_leakage(model2)
+                raise RuntimeError(
+                    f"Smoke resume update invalid: finite={bool(np.isfinite(theta_post_resume).all())}, delta_l2={resume_delta_l2}"
+                )
+            leak2 = verify_zero_privilege_leakage(model2, policy_dim=policy_dim)
             deploy_dir = out_dir / "smoke_deploy"
-            export_info = export_reorient_deploy_actor(model2, vecnorm2, deploy_dir)
-            write_reorient_deploy_config(meta, deploy_dir, stage_mode=args.stage_mode)
+            export_info = export_reorient_deploy_actor(model2, vecnorm2, deploy_dir, obs_modality=obs_modality)
+            write_reorient_deploy_config(meta, deploy_dir, stage_mode=args.stage_mode, obs_modality=obs_modality)
         finally:
             vecnorm2.close()
 
@@ -697,7 +1036,11 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             "cuda_device": torch.cuda.get_device_name(0) if device == "cuda" else "cpu",
             "hand_side": str(meta["hand_side"]),
             "stage_mode": args.stage_mode,
+            "obs_modality": obs_modality,
+            "policy_obs_dim": policy_dim,
+            "critic_obs_dim": critic_dim,
             "worker_pythonpath": str(raw_vec.pythonpath_root),
+            "worker_log_dir": str(worker_log_dir),
             "code_snapshot": str(snap_dir),
             "param_delta_l2": param_delta_l2,
             "reload_action_max_diff": reload_action_max_diff,
@@ -709,7 +1052,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         }
         (out_dir / "smoke_report.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2), flush=True)
-        print("DEMO 1 REORIENT ASYMMETRIC PPO SMOKE PASSED!", flush=True)
+        print(f"DEMO 1 REORIENT ASYMMETRIC PPO SMOKE PASSED ({meta['hand_side']} / {obs_modality})!", flush=True)
         return summary
     finally:
         vecnorm.close()
@@ -717,20 +1060,26 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
 
 def run_train(args: argparse.Namespace) -> None:
     device = _resolve_device(args.device)
+    obs_modality = validate_obs_modality(getattr(args, "obs_modality", OBS_MODALITY_NO_TACTILE))
+    policy_dim, _, critic_dim = obs_dims_for_modality(obs_modality)
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     meta = json.loads(args.scene_meta.read_text())
     set_random_seed(args.seed)
     snap_dir = create_code_snapshot(out_dir)
+    worker_log_dir = out_dir / "worker_logs"
 
     raw_vec = NewtonReorientVecEnv(
         args.n_envs,
         args.scene_meta,
         seed=args.seed,
         stage_mode=args.stage_mode,
+        obs_modality=obs_modality,
         episode_seconds=args.episode_seconds,
         dr_level=0.25,
         pythonpath_root=snap_dir,
+        log_dir=worker_log_dir,
     )
     if args.init_vecnorm is not None:
         vecnorm = VecNormalize.load(str(args.init_vecnorm), raw_vec)
@@ -745,6 +1094,11 @@ def run_train(args: argparse.Namespace) -> None:
 
         if args.init_model is not None:
             model = PPO.load(str(args.init_model), env=vecnorm, device=device)
+            if int(model.policy.mlp_extractor.policy_dim) != policy_dim:
+                raise ValueError(
+                    f"--init-model has policy_dim={model.policy.mlp_extractor.policy_dim}, "
+                    f"but --obs-modality {obs_modality!r} requires {policy_dim}"
+                )
             model.learning_rate = lr_schedule
             model.lr_schedule = lr_schedule
         else:
@@ -762,13 +1116,18 @@ def run_train(args: argparse.Namespace) -> None:
                 vf_coef=0.5,
                 max_grad_norm=0.5,
                 target_kl=0.03,
-                policy_kwargs={"pi_arch": (256, 256), "vf_arch": (256, 256), "log_std_init": -1.2},
+                policy_kwargs={
+                    "policy_dim": policy_dim,
+                    "pi_arch": (256, 256),
+                    "vf_arch": (256, 256),
+                    "log_std_init": -1.2,
+                },
                 device=device,
                 seed=args.seed,
                 verbose=0,
             )
 
-        verify_zero_privilege_leakage(model)
+        verify_zero_privilege_leakage(model, policy_dim=policy_dim)
         model.set_logger(configure(str(out_dir / "tb"), ["csv"]))
         run_meta = {
             "scene_meta": str(args.scene_meta),
@@ -776,6 +1135,7 @@ def run_train(args: argparse.Namespace) -> None:
             "hand_model": str(meta["hand_model"]),
             "hand_side": str(meta["hand_side"]),
             "stage_mode": args.stage_mode,
+            "obs_modality": obs_modality,
             "episode_seconds": args.episode_seconds,
             "n_envs": args.n_envs,
             "n_steps": args.n_steps,
@@ -785,8 +1145,9 @@ def run_train(args: argparse.Namespace) -> None:
             "device": device,
             "cuda_device": torch.cuda.get_device_name(0) if device == "cuda" else "cpu",
             "code_snapshot": str(snap_dir),
-            "policy_obs_dim": POLICY_OBS_DIM,
-            "critic_obs_dim": CRITIC_OBS_DIM,
+            "worker_log_dir": str(worker_log_dir),
+            "policy_obs_dim": policy_dim,
+            "critic_obs_dim": critic_dim,
             "act_dim": ACT_DIM,
         }
         (out_dir / "run_meta.json").write_text(json.dumps(run_meta, indent=2) + "\n")
@@ -798,6 +1159,7 @@ def run_train(args: argparse.Namespace) -> None:
             out_dir=out_dir,
             scene_meta=meta,
             stage_mode=args.stage_mode,
+            obs_modality=obs_modality,
             total_timesteps=args.total_timesteps,
             save_every_updates=args.save_every_updates,
         )
@@ -811,11 +1173,25 @@ def run_train(args: argparse.Namespace) -> None:
         model.save(str(out_dir / "final_model.zip"))
         vecnorm.save(str(out_dir / "final_vecnorm.pkl"))
         if not (out_dir / "deploy_bundle" / "actor_policy_weights.npz").is_file():
-            export_reorient_deploy_actor(model, vecnorm, out_dir / "deploy_bundle")
-            write_reorient_deploy_config(meta, out_dir / "deploy_bundle", stage_mode=args.stage_mode)
+            export_reorient_deploy_actor(model, vecnorm, out_dir / "deploy_bundle", obs_modality=obs_modality)
+            write_reorient_deploy_config(
+                meta, out_dir / "deploy_bundle", stage_mode=args.stage_mode, obs_modality=obs_modality
+            )
 
-        if args.dual_bundle_root is not None:
-            side = str(meta["hand_side"])
+        side = str(meta["hand_side"])
+        if args.modality_2x2_root is not None:
+            mroot = Path(args.modality_2x2_root)
+            update_2x2_modality_manifest(
+                mroot,
+                obs_modality=obs_modality,
+                side=side,
+                bundle_dir=out_dir / "deploy_bundle",
+                hand_model=str(meta.get("hand_model", A3_HAND_MODEL_V12)),
+                screw_direction=str(meta.get("handoff_target_screw_direction", "cw_tighten")),
+                source_run=str(out_dir),
+            )
+            print(f"Atomically updated 2x2 modality bundle at {mroot / 'modality_2x2_manifest.json'}", flush=True)
+        elif args.dual_bundle_root is not None:
             droot = Path(args.dual_bundle_root)
             update_dual_hand_bundle(
                 droot,
@@ -837,6 +1213,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--scene-meta", type=Path, default=DEFAULT_SCENE_META)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--stage-mode", choices=["full", "stage2_only"], default="full")
+    p.add_argument("--obs-modality", choices=list(VALID_OBS_MODALITIES), default=OBS_MODALITY_NO_TACTILE)
     p.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--n-envs", type=int, default=16)
@@ -848,6 +1225,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--init-vecnorm", type=Path, default=None)
     p.add_argument("--resume", action="store_true", help="Keep timestep counter when continuing from --init-model.")
     p.add_argument("--dual-bundle-root", type=Path, default=None)
+    p.add_argument("--modality-2x2-root", type=Path, default=None)
     args = p.parse_args(argv)
     if args.mode == "smoke":
         run_smoke(args)

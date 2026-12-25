@@ -18,7 +18,8 @@ import numpy as np
 
 from a32_screwdriver_reorient.env_reorient import (
     ACT_DIM,
-    CRITIC_OBS_DIM,
+    OBS_MODALITY_NO_TACTILE,
+    VALID_OBS_MODALITIES,
     A32ReorientRLEnv,
 )
 
@@ -44,6 +45,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Binary-IPC Newton RL worker for Demo 1 PH2 reorientation.")
     p.add_argument("--scene-meta", type=Path, required=True)
     p.add_argument("--stage-mode", choices=["full", "stage2_only"], default="full")
+    p.add_argument("--obs-modality", choices=list(VALID_OBS_MODALITIES), default=OBS_MODALITY_NO_TACTILE)
+    p.add_argument("--eval-bucket", type=str, default=None)
     p.add_argument("--episode-seconds", type=float, default=12.0)
     p.add_argument("--dr-level", type=float, default=0.0)
     args = p.parse_args()
@@ -51,11 +54,13 @@ def main() -> None:
     core = A32ReorientRLEnv(
         args.scene_meta,
         stage_mode=args.stage_mode,
+        obs_modality=args.obs_modality,
         episode_seconds=args.episode_seconds,
         dr_level=args.dr_level,
+        eval_bucket=args.eval_bucket,
     )
     stdin = sys.stdin.buffer
-    stdout.write(struct.pack("<BII", IPC_MAGIC, CRITIC_OBS_DIM, ACT_DIM))
+    stdout.write(struct.pack("<BII", IPC_MAGIC, core.critic_obs_dim, ACT_DIM))
     stdout.flush()
 
     while True:
@@ -73,6 +78,12 @@ def main() -> None:
             core.dr_level = float(dr_lv)
             stdout.write(b"\x01")
             stdout.flush()
+        elif cmd == b"B":
+            (blen,) = struct.unpack("<I", _read_exact(stdin, 4))
+            bname = _read_exact(stdin, blen).decode("utf-8") if blen > 0 else ""
+            core.eval_bucket = bname if bname else None
+            stdout.write(b"\x01")
+            stdout.flush()
         elif cmd in (b"S", b"E"):
             act = np.frombuffer(_read_exact(stdin, ACT_DIM * 4), dtype=np.float32)
             obs, rew, term, trunc, info = core.step(act, full_info=(cmd == b"E"))
@@ -87,6 +98,11 @@ def main() -> None:
                 {
                     "contract": core.sim.contract_summary(),
                     "stage_mode": core.stage_mode,
+                    "obs_modality": core.obs_modality,
+                    "policy_obs_dim": core.policy_obs_dim,
+                    "priv_obs_dim": core.priv_obs_dim,
+                    "critic_obs_dim": core.critic_obs_dim,
+                    "eval_bucket": core.eval_bucket,
                     "dr_level": core.dr_level,
                 }
             ).encode("utf-8")

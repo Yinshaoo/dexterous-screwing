@@ -35,11 +35,25 @@ from a32_screwdriver_reorient.audit_feasibility import (
     audit_ph2_assets,
     audit_public_hygiene,
 )
+from a32_screwdriver_reorient.env_reorient import (
+    OBS_MODALITY_NO_TACTILE,
+    OBS_MODALITY_WITH_TACTILE,
+    POLICY_OBS_DIM,
+    PRIV_OBS_DIM,
+    SDK2_TOUCH_SLOT_NUM,
+    TACTILE_PROXY_DIM,
+    TactileProxyCalibrationDR,
+    obs_dims_for_modality,
+    sanitize_and_encode_tactile_24,
+)
 from a32_screwdriver_reorient.scene_reorient import (
     COM_Z_DR_RANGE_M,
     KNUCKLE_CARRIER_EXCLUDES,
     STAGE1_LIFT_Z_M,
     STAGE1_PITCH_DELTA_RAD,
+    TOOL_GEOMETRY_DR_RANGES,
+    TOOL_SIZE_EVAL_BUCKETS,
+    ToolGeometrySpec,
     build_reorient_scene,
     evaluate_handoff_to_ph2,
     load_verified_ph2_manifest,
@@ -209,6 +223,102 @@ class TestScrewdriverReorient(unittest.TestCase):
             np.dot(omega_i, m.body_inertia[bid] * omega_i)
         )
         self.assertAlmostEqual(ke_cvel, float(d.energy[1]), places=12)
+
+    def test_multi_size_tool_geometry_dr_bounds_inertia_and_handoff(self) -> None:
+        # Verify continuous 4-axis geometry scaling, scaled bistable pivot, inertia triangle inequality, and OOD buckets.
+        self.assertEqual(TOOL_GEOMETRY_DR_RANGES["handle_diam_scale"], (0.75, 1.30))
+        self.assertEqual(TOOL_GEOMETRY_DR_RANGES["mass_kg"], (0.040, 0.140))
+        for bname in ("ood_small", "small", "nominal", "large", "ood_large", "slim_long", "stubby_thick"):
+            self.assertIn(bname, TOOL_SIZE_EVAL_BUCKETS)
+            spec = TOOL_SIZE_EVAL_BUCKETS[bname]
+            geom: ToolGeometrySpec = spec["geom"]
+            mass = float(spec["mass_kg"])
+            diag = geom.scaled_diaginertia(mass, inertia_jitter=1.0)
+            self.assertTrue(np.all(diag > 0.0))
+            self.assertGreaterEqual(diag[0] + diag[1], diag[2])
+            self.assertGreaterEqual(diag[0] + diag[2], diag[1])
+            lo_c, hi_c = geom.com_z_dr_range_m
+            self.assertLess(lo_c, geom.front_bulge_pivot_z_m)
+            self.assertGreater(hi_c, geom.front_bulge_pivot_z_m)
+
+            # Scaled handoff grip band must accept a grasp centered at that variant's scaled waist!
+            q_ok = np.minimum(
+                np.array(
+                    [1.70, 0.95, 0.45, 0.35, 0.45, 0.0, 0.55, 0.35, 0.45, 0.0, 0.55, 0.35, 0.45, 0.0, 0.55, 0.35, 0.45, 0.1, 0.55, 0.35],
+                    dtype=np.float64,
+                ),
+                SDK2_SAFE_UPPER_RAD_20 - 1e-3,
+            )
+            res = evaluate_handoff_to_ph2(
+                tool_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+                blade_tip_z_m=0.050,
+                tool_lin_vel_mps=np.zeros(3),
+                tool_ang_vel_rps=np.zeros(3),
+                finger_forces_n=np.array([2.2, 2.0, 2.1, 1.8, 0.0]),
+                belly_pad_contact_mask=np.array([True, True, True, True, False]),
+                contact_z_tool_m=np.array([geom.waist_z_m, geom.waist_z_m - 0.004, geom.waist_z_m + 0.004]),
+                q20_cmd_rad=q_ok,
+                hand_side="left",
+                tool_geom=geom,
+            )
+            self.assertTrue(res["handoff_ready"], f"Bucket {bname} failed scaled handoff: {res}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = build_reorient_scene(Path(tmp), hand_side="left", include_stage1_wrist=True, data_root=DEFAULT_DATA_ROOT)
+            self.assertIn("tool_geometry_dr_ranges", meta)
+            self.assertIn("tool_size_eval_buckets", meta)
+            self.assertEqual(meta["tactile_readiness"]["urdf_builtin_tactile_sensors"], 0)
+            self.assertEqual(meta["tactile_readiness"]["sdk2_touch_slot_num"], 6)
+            self.assertEqual(meta["tactile_readiness"]["supported_obs_modalities"], ["no_tactile", "with_tactile"])
+
+    def test_tactile_proxy_calibration_dr_and_nan_sanitization(self) -> None:
+        self.assertEqual(obs_dims_for_modality(OBS_MODALITY_NO_TACTILE), (POLICY_OBS_DIM, PRIV_OBS_DIM, POLICY_OBS_DIM + PRIV_OBS_DIM))
+        self.assertEqual(
+            obs_dims_for_modality(OBS_MODALITY_WITH_TACTILE),
+            (POLICY_OBS_DIM + TACTILE_PROXY_DIM, PRIV_OBS_DIM, POLICY_OBS_DIM + TACTILE_PROXY_DIM + PRIV_OBS_DIM),
+        )
+
+        # NaN / Inf / masked slots must map strictly to 0.0 with valid_mask == 0.0
+        raw_n = np.array([2.5, np.nan, np.inf, -1.0, 0.05, 3.0], dtype=np.float64)
+        raw_s = np.array([0.8, 1.0, 0.5, 0.2, 0.1, np.nan], dtype=np.float64)
+        enc = sanitize_and_encode_tactile_24(raw_n, raw_s, deadzone_n=0.10)
+        self.assertEqual(enc.shape, (TACTILE_PROXY_DIM,))
+        self.assertTrue(np.isfinite(enc).all())
+        # Slot 0: valid & above deadzone
+        self.assertAlmostEqual(float(enc[0]), 0.5, places=5)
+        self.assertEqual(float(enc[12]), 1.0)
+        self.assertEqual(float(enc[18]), 1.0)
+        # Slots 1, 2, 5: NaN/Inf -> 0 force, 0 contact, 0 valid_mask
+        for bad_slot in (1, 2, 5):
+            self.assertEqual(float(enc[bad_slot]), 0.0)
+            self.assertEqual(float(enc[6 + bad_slot]), 0.0)
+            self.assertEqual(float(enc[12 + bad_slot]), 0.0)
+            self.assertEqual(float(enc[18 + bad_slot]), 0.0)
+        # Slot 4: below deadzone -> 0 force & 0 contact, but valid_mask == 1.0
+        self.assertEqual(float(enc[4]), 0.0)
+        self.assertEqual(float(enc[12 + 4]), 0.0)
+        self.assertEqual(float(enc[18 + 4]), 1.0)
+
+        # Heavy calibration DR sweep (gain 0.5..2.0x, deadzone, drift, dead-slot, dropout, saturation, latency)
+        dr_proc = TactileProxyCalibrationDR()
+        rng = np.random.default_rng(2026)
+        gains_seen = []
+        dead_slots_seen = 0
+        for _ in range(30):
+            info = dr_proc.reset(rng, dr_level=1.0)
+            gains_seen.extend(info["tactile_gain_min_max"])
+            dead_slots_seen += len(info["tactile_dead_slots"])
+            for _ in range(5):
+                f_out = dr_proc.observe(
+                    np.full(SDK2_TOUCH_SLOT_NUM, 2.0),
+                    np.full(SDK2_TOUCH_SLOT_NUM, 0.6),
+                    rng,
+                )
+                self.assertEqual(f_out.shape, (TACTILE_PROXY_DIM,))
+                self.assertTrue(np.isfinite(f_out).all())
+        self.assertLess(min(gains_seen), 0.70)
+        self.assertGreater(max(gains_seen), 1.60)
+        self.assertGreater(dead_slots_seen, 0)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,7 @@ from a32_screwdriver_reorient.scene_reorient import (
     KNUCKLE_CARRIER_EXCLUDES,
     STAGE1_LIFT_Z_M,
     STAGE1_PITCH_DELTA_RAD,
+    TOOL_SIZE_EVAL_BUCKETS,
     ReorientPhysicsEnv,
     _flat_tool_pose,
     _min_dist,
@@ -235,11 +236,11 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
         pos_dr = waist_w - rot_dr.apply(np.array([0.0, 0.0, 0.145], dtype=np.float64))
         obs = env_s12.reset(
             hand_q=env_s12.open_q,
-            wrist_q=np.array([0.045, 0.0]),
+            wrist_q=np.array([0.055, 0.0]),
             tool_pos_m=pos_dr,
             tool_quat_wxyz=quat(rot_dr),
             com_z_m=cm / 1000.0,
-            mass_kg=float(rng.uniform(0.055, 0.125)),
+            mass_kg=float(rng.uniform(0.040, 0.140)),
         )
         com_err_mm = abs(float(obs["tool_com_z_actual_m"] * 1000.0) - cm)
         dr_rows.append({
@@ -257,7 +258,93 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
         "cases": dr_rows,
     }
 
-    # 4. Stage 1 bounded wrist lift (dz = +250 mm, pitch = +36 deg, zero wrist_yaw) + Stage 1->2 height continuity + pad Z >= 200 mm
+    # 3b. Multi-size screwdriver geometry & physics DR sweep (OOD small / small / nominal / large / OOD large / aspect ratios)
+    bucket_rows: dict[str, Any] = {}
+    base_s2_tool_pos = np.asarray(meta_s2["tool_init_pos_m"], dtype=np.float64)
+    s2_waist_world = base_s2_tool_pos + np.array([0.0, 0.0, 0.146], dtype=np.float64)
+    for bname, bspec in TOOL_SIZE_EVAL_BUCKETS.items():
+        geom = bspec["geom"]
+        mass_kg = float(bspec["mass_kg"])
+        com_z_m = geom.front_bulge_pivot_z_m + float(bspec["com_offset_from_pivot_m"]) * geom.handle_len_scale
+        h_mu = float(bspec["handle_mu_scale"])
+        b_mu = float(bspec["blade_mu_scale"])
+
+        # Stage 1 flat tabletop clearance + 1.0 s passive gravity settling
+        b_pos, b_rot = _flat_tool_pose(z_offset_m=0.002, tool_geom=geom)
+        obs_b1 = env_s12.reset(
+            hand_q=env_s12.open_q,
+            wrist_q=np.array([0.055, 0.0]),
+            tool_pos_m=b_pos,
+            tool_quat_wxyz=quat(b_rot),
+            tool_geom=geom,
+            com_z_m=com_z_m,
+            mass_kg=mass_kg,
+            handle_mu_scale=h_mu,
+            blade_mu_scale=b_mu,
+            zero_hand_torque=True,
+        )
+        s1_zero_pen = bool(int(obs_b1["hand_tool_contacts"]) == 0 and int(obs_b1["hand_table_contacts"]) == 0)
+        # Settle tool on table with hand parked clear
+        env_s12.reset(
+            hand_q=env_s12.open_q,
+            wrist_q=np.array([0.26, 0.0]),
+            tool_pos_m=b_pos,
+            tool_quat_wxyz=quat(b_rot),
+            tool_geom=geom,
+            com_z_m=com_z_m,
+            mass_kg=mass_kg,
+            handle_mu_scale=h_mu,
+            blade_mu_scale=b_mu,
+            zero_hand_torque=True,
+        )
+        max_ke_b = 0.0
+        fin_b = True
+        obs_settle = obs_b1
+        for _ in range(50):  # 1.0 s settling
+            obs_settle = env_s12.step(env_s12.open_q, wrist_target_2d=np.array([0.26, 0.0]), stage=1)
+            max_ke_b = max(max_ke_b, float(obs_settle["tool_kinetic_energy_j"]))
+            fin_b = fin_b and bool(obs_settle["all_finite"])
+        s1_stable = bool(fin_b and int(obs_settle["tool_table_contacts"]) > 0 and max_ke_b < 0.08)
+
+        # Stage 2 fixed-wrist tilted clearance (-65, 0, +65 deg) + vertical blade-tip clearance >= 40 mm
+        s2_max_ht = 0
+        s2_min_tip_z_mm = 999.0
+        for tilt_deg in (-65.0, 0.0, 65.0):
+            rot_t = Rotation.from_euler("y", math.radians(tilt_deg))
+            t_pos = s2_waist_world - rot_t.apply(np.array([0.0, 0.0, geom.waist_z_m], dtype=np.float64))
+            obs_b2 = env_s2.reset(
+                hand_q=env_s2.open_q,
+                tool_pos_m=t_pos,
+                tool_quat_wxyz=quat(rot_t),
+                tool_geom=geom,
+                com_z_m=com_z_m,
+                mass_kg=mass_kg,
+                handle_mu_scale=h_mu,
+                blade_mu_scale=b_mu,
+            )
+            s2_max_ht = max(s2_max_ht, int(obs_b2["hand_tool_contacts"]))
+            s2_min_tip_z_mm = min(s2_min_tip_z_mm, float(obs_b2["blade_tip_z_m"] * 1000.0))
+
+        passed_b = bool(s1_zero_pen and s1_stable and s2_max_ht == 0 and s2_min_tip_z_mm >= 40.0)
+        bucket_rows[bname] = {
+            "category": bspec["category"],
+            "geom": geom.to_dict(),
+            "mass_kg": mass_kg,
+            "com_z_mm": round(com_z_m * 1000.0, 2),
+            "stage1_zero_penetration": s1_zero_pen,
+            "stage1_settled_tilt_deg": round(float(obs_settle["horiz_tilt_deg"]), 2),
+            "stage1_table_stable": s1_stable,
+            "stage2_max_init_hand_tool_contacts": s2_max_ht,
+            "stage2_min_blade_tip_z_mm": round(s2_min_tip_z_mm, 2),
+            "pass": passed_b,
+        }
+    report["multi_size_dr_eval_buckets"] = {
+        "n_buckets": len(bucket_rows),
+        "all_passed": bool(all(v["pass"] for v in bucket_rows.values())),
+        "buckets": bucket_rows,
+    }
+
+    # 4. Stage 1 bounded wrist lift (dz = +265 mm, pitch = +36 deg, zero wrist_yaw) + Stage 1->2 height continuity + pad Z >= 200 mm
     env_s12.reset(hand_q=env_s12.stage2_q, wrist_q=np.array([0.0, 0.0]), tool_pos_m=np.array([2.0, 2.0, 0.5]))
     for _ in range(90):  # 1.8 s smooth lift at 0.22 m/s
         obs_l = env_s12.step(env_s12.stage2_q, wrist_target_2d=np.array([STAGE1_LIFT_Z_M, STAGE1_PITCH_DELTA_RAD]), stage=1)
@@ -399,6 +486,7 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
         all(v["pass"] for v in neg_controls.values())
         and report["knuckle_self_collision_sweep"]["pass"]
         and report["com_dr_reset_sweep"]["all_zero_interpenetration"]
+        and report["multi_size_dr_eval_buckets"]["all_passed"]
         and report["stage1_lift_and_stage2_freeze"]["pass"]
         and report["open_loop_exact_replay"]["pass"]
         and report["stage2_handoff_and_sdk2"]["pass"]

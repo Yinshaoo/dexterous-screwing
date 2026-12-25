@@ -2,6 +2,7 @@
 
 __all__ = [
     "audit_feasibility",
+    "deploy_real_reorient",
     "env_reorient",
     "rl_worker_reorient",
     "scene_reorient",

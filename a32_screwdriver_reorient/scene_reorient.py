@@ -20,6 +20,7 @@ Strict physical anti-cheat contracts enforced at build and runtime:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -79,10 +80,217 @@ KNUCKLE_CARRIER_EXCLUDES: tuple[tuple[str, str], ...] = (
     ("palm_link", "little_proximal_phalanx_link"),
 )
 
-# CoM DR range spanning the verified 126.09 mm bistable front-bulge resting pivot.
-COM_Z_DR_RANGE_M: tuple[float, float] = (0.115, 0.145)
-STAGE1_LIFT_Z_M: float = 0.250
+# Nominal PH2 geometric anchors (verified from `ph2_a32_stock/manifest.json` CAD decomposition).
+PH2_NOM_COLLAR_Z_M: float = 0.0980
+PH2_NOM_HANDLE_LEN_M: float = 0.1070
+PH2_NOM_BLADE_LEN_M: float = 0.0999
+PH2_NOM_WAIST_Z_M: float = 0.1460
+PH2_NOM_BUTT_Z_M: float = 0.2050
+PH2_NOM_BLADE_TIP_Z_M: float = 0.0014
+PH2_NOM_FRONT_BULGE_PIVOT_Z_M: float = 0.12609
+PH2_NOM_COM_Z_M: float = 0.1309
+PH2_NOM_FLAT_REST_RY_M: float = 0.017263
+PH2_NOM_MASS_KG: float = 0.065
+PH2_NOM_DIAGINERTIA_KG_M2: tuple[float, float, float] = (1.55e-4, 1.55e-4, 8.0e-6)
+
+# CoM DR range spanning the verified 126.09 mm bistable front-bulge resting pivot (widened & scaled per tool variant).
+COM_Z_DR_RANGE_M: tuple[float, float] = (0.110, 0.150)
+COM_OFFSET_FROM_PIVOT_DR_RANGE_M: tuple[float, float] = (-0.016, 0.024)
+
+# Bounded Stage 1 lift (+265 mm within 300 mm bound) ensures >= 46 mm blade-tip clearance even on OOD 1.38x long blades.
+STAGE1_LIFT_Z_M: float = 0.265
 STAGE1_PITCH_DELTA_RAD: float = math.radians(36.0)  # 66 deg tabletop approach -> 30 deg operating tilt
+
+# Comprehensive screwdriver geometry & physical DR bounds (verified collision-free on left & right A3.2_v1.2 hands).
+TOOL_GEOMETRY_DR_RANGES: dict[str, tuple[float, float]] = {
+    "handle_diam_scale": (0.75, 1.30),
+    "handle_len_scale": (0.80, 1.25),
+    "blade_diam_scale": (0.75, 1.35),
+    "blade_len_scale": (0.75, 1.35),
+    "mass_kg": (0.040, 0.140),
+    "com_offset_from_pivot_m": COM_OFFSET_FROM_PIVOT_DR_RANGE_M,
+    "inertia_jitter": (0.85, 1.15),
+    "handle_friction_scale": (0.55, 1.45),
+    "blade_friction_scale": (0.55, 1.90),
+    "hand_friction_scale": (0.65, 1.35),
+    "table_friction_scale": (0.55, 1.65),
+}
+
+
+@dataclass(frozen=True)
+class ToolGeometrySpec:
+    """Continuous 4-axis screwdriver geometry parameterization anchored at blade tip z=0 and seamless collar join."""
+
+    handle_diam_scale: float = 1.0
+    handle_len_scale: float = 1.0
+    blade_diam_scale: float = 1.0
+    blade_len_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        for fname in ("handle_diam_scale", "handle_len_scale", "blade_diam_scale", "blade_len_scale"):
+            val = float(getattr(self, fname))
+            if not math.isfinite(val) or val <= 0.1 or val > 3.0:
+                raise ValueError(f"Invalid {fname}={val!r}; must be finite in (0.1, 3.0]")
+
+    @property
+    def is_nominal(self) -> bool:
+        return (
+            abs(self.handle_diam_scale - 1.0) < 1e-12
+            and abs(self.handle_len_scale - 1.0) < 1e-12
+            and abs(self.blade_diam_scale - 1.0) < 1e-12
+            and abs(self.blade_len_scale - 1.0) < 1e-12
+        )
+
+    @property
+    def collar_z_m(self) -> float:
+        return PH2_NOM_COLLAR_Z_M * self.blade_len_scale
+
+    @property
+    def blade_tip_z_local_m(self) -> float:
+        return PH2_NOM_BLADE_TIP_Z_M * self.blade_len_scale
+
+    @property
+    def waist_z_m(self) -> float:
+        return self.collar_z_m + (PH2_NOM_WAIST_Z_M - PH2_NOM_COLLAR_Z_M) * self.handle_len_scale
+
+    @property
+    def butt_z_m(self) -> float:
+        return self.collar_z_m + PH2_NOM_HANDLE_LEN_M * self.handle_len_scale
+
+    @property
+    def total_length_m(self) -> float:
+        return self.butt_z_m
+
+    @property
+    def front_bulge_pivot_z_m(self) -> float:
+        return self.collar_z_m + (PH2_NOM_FRONT_BULGE_PIVOT_Z_M - PH2_NOM_COLLAR_Z_M) * self.handle_len_scale
+
+    @property
+    def nominal_com_z_m(self) -> float:
+        return self.collar_z_m + (PH2_NOM_COM_Z_M - PH2_NOM_COLLAR_Z_M) * self.handle_len_scale
+
+    @property
+    def com_z_dr_range_m(self) -> tuple[float, float]:
+        piv = self.front_bulge_pivot_z_m
+        lo = piv + COM_OFFSET_FROM_PIVOT_DR_RANGE_M[0] * self.handle_len_scale
+        hi = piv + COM_OFFSET_FROM_PIVOT_DR_RANGE_M[1] * self.handle_len_scale
+        return (lo, hi)
+
+    @property
+    def flat_rest_ry_m(self) -> float:
+        return PH2_NOM_FLAT_REST_RY_M * self.handle_diam_scale
+
+    @property
+    def grip_band_mm(self) -> tuple[float, float]:
+        z_lo = (self.collar_z_m + (0.132 - PH2_NOM_COLLAR_Z_M) * self.handle_len_scale) * 1000.0
+        z_hi = (self.collar_z_m + (0.160 - PH2_NOM_COLLAR_Z_M) * self.handle_len_scale) * 1000.0
+        return (z_lo, z_hi)
+
+    def scaled_diaginertia(self, mass_kg: float, *, inertia_jitter: float = 1.0) -> np.ndarray:
+        """Compute physically consistent diagonal inertia tensor coupled to mass and 4-axis geometry scales."""
+        m_ratio = float(mass_kg) / PH2_NOM_MASS_KG
+        len_ratio = self.total_length_m / PH2_NOM_BUTT_Z_M
+        rad_ratio = self.handle_diam_scale
+        jit = float(inertia_jitter)
+        ixx0, iyy0, izz0 = PH2_NOM_DIAGINERTIA_KG_M2
+        trans_scale = m_ratio * (0.85 * (len_ratio ** 2) + 0.15 * (rad_ratio ** 2)) * jit
+        axial_scale = m_ratio * (rad_ratio ** 2) * jit
+        diag = np.array([ixx0 * trans_scale, iyy0 * trans_scale, izz0 * axial_scale], dtype=np.float64)
+        # Preserve rigid-body triangle inequality (I_xx + I_yy >= I_zz) strictly.
+        if diag[2] > diag[0] + diag[1] - 1e-9:
+            diag[2] = 0.95 * (diag[0] + diag[1])
+        return np.maximum(diag, 1e-7)
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "handle_diam_scale": round(float(self.handle_diam_scale), 4),
+            "handle_len_scale": round(float(self.handle_len_scale), 4),
+            "blade_diam_scale": round(float(self.blade_diam_scale), 4),
+            "blade_len_scale": round(float(self.blade_len_scale), 4),
+            "total_length_mm": round(self.total_length_m * 1000.0, 2),
+            "waist_z_mm": round(self.waist_z_m * 1000.0, 2),
+            "front_bulge_pivot_z_mm": round(self.front_bulge_pivot_z_m * 1000.0, 2),
+            "flat_rest_ry_mm": round(self.flat_rest_ry_m * 1000.0, 2),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ToolGeometrySpec":
+        return cls(
+            handle_diam_scale=float(d.get("handle_diam_scale", 1.0)),
+            handle_len_scale=float(d.get("handle_len_scale", 1.0)),
+            blade_diam_scale=float(d.get("blade_diam_scale", 1.0)),
+            blade_len_scale=float(d.get("blade_len_scale", 1.0)),
+        )
+
+
+NOMINAL_TOOL_GEOMETRY = ToolGeometrySpec()
+
+# Canonical OOD & in-distribution evaluation buckets (small / nominal / large + unseen extreme aspect ratios).
+TOOL_SIZE_EVAL_BUCKETS: dict[str, dict[str, Any]] = {
+    "ood_small": {
+        "category": "ood",
+        "geom": ToolGeometrySpec(0.72, 0.78, 0.72, 0.72),
+        "mass_kg": 0.038,
+        "com_offset_from_pivot_m": 0.004,
+        "handle_mu_scale": 0.85,
+        "blade_mu_scale": 0.90,
+        "description": "Unseen OOD compact/precision screwdriver below training lower DR edge",
+    },
+    "small": {
+        "category": "in_dist_edge",
+        "geom": ToolGeometrySpec(0.78, 0.82, 0.80, 0.80),
+        "mass_kg": 0.045,
+        "com_offset_from_pivot_m": 0.004,
+        "handle_mu_scale": 0.85,
+        "blade_mu_scale": 0.95,
+        "description": "Small PH1/precision-class screwdriver inside lower DR envelope",
+    },
+    "nominal": {
+        "category": "nominal",
+        "geom": NOMINAL_TOOL_GEOMETRY,
+        "mass_kg": PH2_NOM_MASS_KG,
+        "com_offset_from_pivot_m": PH2_NOM_COM_Z_M - PH2_NOM_FRONT_BULGE_PIVOT_Z_M,
+        "handle_mu_scale": 1.0,
+        "blade_mu_scale": 1.0,
+        "description": "Nominal PH2x100mm CAD reference screwdriver",
+    },
+    "large": {
+        "category": "in_dist_edge",
+        "geom": ToolGeometrySpec(1.25, 1.20, 1.30, 1.30),
+        "mass_kg": 0.125,
+        "com_offset_from_pivot_m": 0.006,
+        "handle_mu_scale": 1.05,
+        "blade_mu_scale": 1.10,
+        "description": "Large heavy-duty PH3-class screwdriver inside upper DR envelope",
+    },
+    "ood_large": {
+        "category": "ood",
+        "geom": ToolGeometrySpec(1.32, 1.28, 1.38, 1.38),
+        "mass_kg": 0.142,
+        "com_offset_from_pivot_m": -0.006,
+        "handle_mu_scale": 0.80,
+        "blade_mu_scale": 0.85,
+        "description": "Unseen OOD oversized blade-heavy screwdriver above training upper DR edge",
+    },
+    "slim_long": {
+        "category": "ood_aspect",
+        "geom": ToolGeometrySpec(0.76, 1.22, 0.78, 1.32),
+        "mass_kg": 0.075,
+        "com_offset_from_pivot_m": -0.010,
+        "handle_mu_scale": 0.75,
+        "blade_mu_scale": 0.80,
+        "description": "Slim-handle long-shaft blade-heavy driver (unseen aspect ratio)",
+    },
+    "stubby_thick": {
+        "category": "ood_aspect",
+        "geom": ToolGeometrySpec(1.28, 0.82, 1.30, 0.78),
+        "mass_kg": 0.095,
+        "com_offset_from_pivot_m": 0.014,
+        "handle_mu_scale": 1.15,
+        "blade_mu_scale": 1.00,
+        "description": "Thick-grip stubby handle-heavy driver (unseen aspect ratio)",
+    },
+}
 
 # Handoff gate thresholds matching `a32_ph2_screwdriver` operating grasp & `<= 4.0 N` hardware safety.
 HANDOFF_THRESHOLDS: dict[str, float] = {
@@ -100,9 +308,10 @@ HANDOFF_THRESHOLDS: dict[str, float] = {
 DEFAULT_PHYSICS: dict[str, Any] = {
     "physics_dt": 0.0005,              # 2 kHz physics
     "control_substeps": 40,            # 50 Hz control step (0.02 s)
-    "tool_mass_kg": 0.065,             # nominal simulation assumption (DR spans 0.055..0.125 kg)
+    "tool_mass_kg": 0.065,             # nominal simulation assumption (DR spans 0.040..0.140 kg)
     "tool_com_local_m": [0.0, 0.0, 0.1309],
     "tool_com_z_dr_range_m": list(COM_Z_DR_RANGE_M),
+    "tool_geometry_dr_ranges": {k: list(v) for k, v in TOOL_GEOMETRY_DR_RANGES.items()},
     "tool_diaginertia_kg_m2": [1.55e-4, 1.55e-4, 8.0e-6],
     "handle_friction": [1.0, 0.006, 0.0002],
     "blade_friction": [0.35, 0.001, 0.0001],
@@ -115,7 +324,7 @@ DEFAULT_PHYSICS: dict[str, Any] = {
     "stage1_wrist": {
         "joints": list(STAGE1_WRIST_JOINTS),
         "bounds_lo": [-0.020, -0.200],  # wrist_z (m), wrist_pitch (rad); strictly NO wrist_yaw!
-        "bounds_hi": [0.280, 0.800],
+        "bounds_hi": [0.300, 0.800],
         "rates": [0.22, 1.20],
         "kp": [2500.0, 45.0],
         "kd": [100.0, 2.5],
@@ -127,10 +336,11 @@ DEFAULT_PHYSICS: dict[str, Any] = {
     },
     "hand_wrist_gravcomp": 1.0,
     "parameter_status": (
-        "All PD gains (kp=3.0, kd=0.14), effort caps (0.32 Nm), slew limits (4.5 rad/s), friction coefficients, "
-        "tool nominal mass (0.065 kg matching a32_ph2_screwdriver; DR spans 0.055..0.125 kg), CoM DR ([115, 145] mm), "
-        "and hand/wrist gravcomp=1.0 (while screwdriver experiences full -9.81 m/s^2 gravity) are explicit simulation "
-        "assumptions, not factory-calibrated hardware specs."
+        "All PD gains (kp=3.0, kd=0.14), effort caps (0.32 Nm), slew limits (4.5 rad/s), friction coefficients "
+        "(handle & blade randomized independently), tool geometry DR (handle diam 0.75..1.30x, handle len 0.80..1.25x, "
+        "blade diam/len 0.75..1.35x), mass DR (0.040..0.140 kg), scaled CoM DR around bistable pivot, and hand/wrist "
+        "gravcomp=1.0 (while screwdriver experiences full -9.81 m/s^2 gravity) are explicit simulation assumptions, "
+        "not factory-calibrated hardware specs."
     ),
 }
 
@@ -179,10 +389,16 @@ def load_verified_ph2_manifest(data_root: Path = DEFAULT_DATA_ROOT) -> tuple[Pat
     }
 
 
-def _flat_tool_pose(z_offset_m: float = 0.0) -> tuple[np.ndarray, Rotation]:
-    """PH2 screwdriver lying flat on Y-side (`ry = 17.26 mm`) along +X (blade toward -X, waist centered at x=0)."""
+def _flat_tool_pose(
+    z_offset_m: float = 0.0,
+    tool_geom: ToolGeometrySpec | None = None,
+) -> tuple[np.ndarray, Rotation]:
+    """PH2 screwdriver lying flat on Y-side along +X with handle waist centered at x=0."""
+    geom = NOMINAL_TOOL_GEOMETRY if tool_geom is None else tool_geom
     tool_rot = Rotation.from_matrix([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-    tool_pos = np.array([-0.145, 0.0, 0.01726 + float(z_offset_m)], dtype=np.float64)
+    x_origin = -0.145 if geom.is_nominal else -geom.waist_z_m
+    z_origin = (0.01726 if geom.is_nominal else geom.flat_rest_ry_m) + float(z_offset_m)
+    tool_pos = np.array([x_origin, 0.0, z_origin], dtype=np.float64)
     return tool_pos, tool_rot
 
 
@@ -664,6 +880,34 @@ def build_reorient_scene(
         "stage2_q_rad": poses["stage2_q_rad"].tolist(),
         "stage2_hand_pos_m": np.asarray(poses["stage2_hand_pos_m"], dtype=np.float64).tolist(),
         "stage2_hand_quat_wxyz": quat(poses["stage2_hand_rot"]).tolist(),
+        "tool_geometry_dr_ranges": {k: list(v) for k, v in TOOL_GEOMETRY_DR_RANGES.items()},
+        "tool_size_eval_buckets": {
+            name: {
+                "category": spec["category"],
+                "geom": spec["geom"].to_dict(),
+                "mass_kg": spec["mass_kg"],
+                "com_offset_from_pivot_m": spec["com_offset_from_pivot_m"],
+                "handle_mu_scale": spec["handle_mu_scale"],
+                "blade_mu_scale": spec["blade_mu_scale"],
+                "description": spec["description"],
+            }
+            for name, spec in TOOL_SIZE_EVAL_BUCKETS.items()
+        },
+        "tactile_readiness": {
+            "urdf_builtin_tactile_sensors": 0,
+            "supported_obs_modalities": ["no_tactile", "with_tactile"],
+            "sdk2_touch_slot_num": 6,
+            "sdk2_touch_slot_names": ["thumb", "index", "middle", "ring", "little", "palm"],
+            "sdk2_skin_tactile_protocol": {
+                "fun_touch_data": "0x04",
+                "fun_touch_ack": "0x05",
+                "fun_touch_cmd": "0x30",
+                "mode_force": "0x21",
+                "mode_combined": "0x22",
+                "host_api": ["touch()", "telemetrySnapshot()", "sendTouch()", "zeroTouch()"],
+                "non_skin_note": "setTouchIqFeed (FUN 0x12 / CAN 0x212) is motor touch-key IQ feedforward, NOT skin tactile.",
+            },
+        },
         "belly_pad_zones": pad_belly_zones(hand),
         "handoff_thresholds": dict(HANDOFF_THRESHOLDS),
         "physics": cfg,
@@ -692,6 +936,7 @@ def evaluate_handoff_to_ph2(
     source_screw_direction: str = "cw_tighten",
     target_screw_direction: str = "cw_tighten",
     require_contact: bool = True,
+    tool_geom: ToolGeometrySpec | None = None,
 ) -> dict[str, Any]:
     """Evaluate quantitative handoff readiness into `a32_ph2_screwdriver` operating grasp.
 
@@ -736,11 +981,15 @@ def evaluate_handoff_to_ph2(
         sdk2_valid = False
 
     thr = HANDOFF_THRESHOLDS
+    geom = NOMINAL_TOOL_GEOMETRY if tool_geom is None else tool_geom
+    grip_z_min_mm, grip_z_max_mm = (
+        (thr["grip_z_tool_min_mm"], thr["grip_z_tool_max_mm"]) if geom.is_nominal else geom.grip_band_mm
+    )
     checks = {
         "axis_aligned": bool(axis_err_deg <= thr["max_axis_err_deg"]),
         "grip_band_valid": bool(
             (not require_contact and math.isnan(grip_z_tool_mm))
-            or (thr["grip_z_tool_min_mm"] <= grip_z_tool_mm <= thr["grip_z_tool_max_mm"])
+            or (grip_z_min_mm <= grip_z_tool_mm <= grip_z_max_mm)
         ),
         "belly_pad_opposing": bool((not require_contact) or (n_belly_digits >= int(thr["min_belly_pad_digits"]) and thumb_opposed)),
         "force_le_4n": bool(max_force_n <= thr["max_hold_finger_force_n"]),
@@ -753,6 +1002,7 @@ def evaluate_handoff_to_ph2(
         "handoff_target_screw_direction": "cw_tighten",
         "axis_err_deg": round(axis_err_deg, 3),
         "grip_z_tool_mm": None if math.isnan(grip_z_tool_mm) else round(grip_z_tool_mm, 2),
+        "grip_band_mm": [round(grip_z_min_mm, 2), round(grip_z_max_mm, 2)],
         "belly_pad_digits": n_belly_digits,
         "thumb_opposed": thumb_opposed,
         "max_finger_force_n": round(max_force_n, 4),
@@ -935,6 +1185,12 @@ class ReorientPhysicsEnv:
         ]
         if len(self.tool_geoms) != 12:
             raise ValueError(f"Expected 12 PH2 screwdriver collision hulls (7 handle + 5 blade), found {len(self.tool_geoms)}")
+        self.handle_tool_geoms = [g for g in self.tool_geoms if "handle_" in str(m.geom(g).name)]
+        self.blade_tool_geoms = [g for g in self.tool_geoms if "blade_" in str(m.geom(g).name)]
+        if len(self.handle_tool_geoms) != 7 or len(self.blade_tool_geoms) != 5:
+            raise ValueError(
+                f"Expected 7 handle + 5 blade tool geoms, got {len(self.handle_tool_geoms)} + {len(self.blade_tool_geoms)}"
+            )
         self.table_geoms = [
             g for g in range(m.ngeom) if int(m.geom_bodyid[g]) == 0 and _is_collidable(g)
         ]
@@ -973,6 +1229,80 @@ class ReorientPhysicsEnv:
         self.nom_act_gainprm = m.actuator_gainprm.copy()
         self.nom_act_biasprm = m.actuator_biasprm.copy()
         self.nom_hand_rate = self.hand_rate.copy()
+        # Exact mesh/geom geometry snapshots for continuous reset-time screwdriver geometry DR.
+        self.nom_geom_pos = m.geom_pos.copy()
+        self.nom_mesh_vert = m.mesh_vert.copy()
+        self.nom_mesh_normal = m.mesh_normal.copy()
+        self.nom_mesh_polynormal = m.mesh_polynormal.copy()
+        self.nom_bvh_aabb = m.bvh_aabb.copy()
+        self.nom_geom_aabb = m.geom_aabb.copy()
+        self.nom_geom_rbound = m.geom_rbound.copy()
+        self._tool_geom_rot_mats: dict[int, np.ndarray] = {}
+        for g in self.tool_geoms:
+            gq = m.geom_quat[g]
+            self._tool_geom_rot_mats[g] = Rotation.from_quat([gq[1], gq[2], gq[3], gq[0]]).as_matrix()
+        self.active_tool_geom: ToolGeometrySpec = NOMINAL_TOOL_GEOMETRY
+
+    def _apply_tool_geometry_scale(self, geom_spec: ToolGeometrySpec) -> None:
+        """Apply exact orientation-preserving affine rescale to all 12 screwdriver convex hulls (zero stale cache)."""
+        m = self.native
+        m.geom_pos[:] = self.nom_geom_pos
+        m.mesh_vert[:] = self.nom_mesh_vert
+        m.mesh_normal[:] = self.nom_mesh_normal
+        m.mesh_polynormal[:] = self.nom_mesh_polynormal
+        m.bvh_aabb[:] = self.nom_bvh_aabb
+        m.geom_aabb[:] = self.nom_geom_aabb
+        m.geom_rbound[:] = self.nom_geom_rbound
+        self.active_tool_geom = geom_spec
+        if geom_spec.is_nominal:
+            return
+
+        s_hd = float(geom_spec.handle_diam_scale)
+        s_hl = float(geom_spec.handle_len_scale)
+        s_bd = float(geom_spec.blade_diam_scale)
+        s_bl = float(geom_spec.blade_len_scale)
+        handle_set = set(self.handle_tool_geoms)
+
+        for g in self.tool_geoms:
+            mid = int(m.geom_dataid[g])
+            is_handle = g in handle_set
+            sx = s_hd if is_handle else s_bd
+            sy = sx
+            sz = s_hl if is_handle else s_bl
+            dz_off = (PH2_NOM_COLLAR_Z_M * s_bl - PH2_NOM_COLLAR_Z_M * s_hl) if is_handle else 0.0
+
+            R = self._tool_geom_rot_mats[g]
+            A = R.T @ np.diag([sx, sy, sz]) @ R
+            A_invT = R.T @ np.diag([1.0 / sx, 1.0 / sy, 1.0 / sz]) @ R
+
+            m.geom_pos[g] = self.nom_geom_pos[g] * np.array([sx, sy, sz]) + np.array([0.0, 0.0, dz_off])
+
+            v0, nv = int(m.mesh_vertadr[mid]), int(m.mesh_vertnum[mid])
+            v_new = self.nom_mesh_vert[v0 : v0 + nv] @ A.T
+            m.mesh_vert[v0 : v0 + nv] = v_new
+
+            n0, nn = int(m.mesh_normaladr[mid]), int(m.mesh_normalnum[mid])
+            if nn > 0:
+                n_new = self.nom_mesh_normal[n0 : n0 + nn] @ A_invT.T
+                m.mesh_normal[n0 : n0 + nn] = n_new / np.maximum(np.linalg.norm(n_new, axis=1, keepdims=True), 1e-12)
+
+            p0, npoly = int(m.mesh_polyadr[mid]), int(m.mesh_polynum[mid])
+            if npoly > 0:
+                pn_new = self.nom_mesh_polynormal[p0 : p0 + npoly] @ A_invT.T
+                m.mesh_polynormal[p0 : p0 + npoly] = pn_new / np.maximum(
+                    np.linalg.norm(pn_new, axis=1, keepdims=True), 1e-12
+                )
+
+            b0, nb = int(m.mesh_bvhadr[mid]), int(m.mesh_bvhnum[mid])
+            if nb > 0:
+                m.bvh_aabb[b0 : b0 + nb, :3] = self.nom_bvh_aabb[b0 : b0 + nb, :3] @ A.T
+                m.bvh_aabb[b0 : b0 + nb, 3:] = self.nom_bvh_aabb[b0 : b0 + nb, 3:] @ np.abs(A).T
+
+            vmin = v_new.min(axis=0)
+            vmax = v_new.max(axis=0)
+            m.geom_aabb[g, :3] = 0.5 * (vmin + vmax)
+            m.geom_aabb[g, 3:] = 0.5 * (vmax - vmin)
+            m.geom_rbound[g] = float(np.linalg.norm(v_new, axis=1).max())
 
     def contract_summary(self) -> dict[str, Any]:
         m = self.native
@@ -986,6 +1316,8 @@ class ReorientPhysicsEnv:
             "wrist_pitch_axis_z": self.wrist_pitch_axis_z,
             "hand_collision_hulls": len(self.hand_collision_geoms),
             "tool_collision_hulls": len(self.tool_geoms),
+            "handle_collision_hulls": len(self.handle_tool_geoms),
+            "blade_collision_hulls": len(self.blade_tool_geoms),
             "knuckle_carrier_excludes": [list(p) for p in KNUCKLE_CARRIER_EXCLUDES],
             "active_welds": int(sum(int(m.eq_active0[i]) != 0 for i in range(m.neq))),
             "max_abs_geom_gap": float(np.max(np.abs(m.geom_gap))),
@@ -998,8 +1330,14 @@ class ReorientPhysicsEnv:
         wrist_q: np.ndarray | None = None,
         tool_pos_m: np.ndarray | None = None,
         tool_quat_wxyz: np.ndarray | None = None,
+        tool_geom: ToolGeometrySpec | None = None,
         com_z_m: float | None = None,
         mass_kg: float | None = None,
+        inertia_jitter: float = 1.0,
+        handle_mu_scale: float = 1.0,
+        blade_mu_scale: float = 1.0,
+        hand_mu_scale: float = 1.0,
+        table_mu_scale: float = 1.0,
         kp_scale: float = 1.0,
         kd_scale: float = 1.0,
         effort_scale: float = 1.0,
@@ -1016,6 +1354,9 @@ class ReorientPhysicsEnv:
         m.actuator_biasprm[:] = self.nom_act_biasprm
         self.hand_rate[:] = self.nom_hand_rate * float(slew_scale)
 
+        geom_spec = NOMINAL_TOOL_GEOMETRY if tool_geom is None else tool_geom
+        self._apply_tool_geometry_scale(geom_spec)
+
         if kp_scale != 1.0 or kd_scale != 1.0 or effort_scale != 1.0:
             for ai in self.hand_act_ids:
                 m.actuator_gainprm[ai, 0] = self.nom_act_gainprm[ai, 0] * float(kp_scale)
@@ -1023,12 +1364,25 @@ class ReorientPhysicsEnv:
                 m.actuator_biasprm[ai, 2] = self.nom_act_biasprm[ai, 2] * float(kd_scale)
                 m.actuator_forcerange[ai] = self.nom_act_forcerange[ai] * float(effort_scale)
 
-        if com_z_m is not None:
-            m.body_ipos[self.tool_body, 2] = float(com_z_m)
-        if mass_kg is not None:
-            scale = float(mass_kg) / float(self.nom_body_mass[self.tool_body])
-            m.body_mass[self.tool_body] = float(mass_kg)
-            m.body_inertia[self.tool_body] = self.nom_body_inertia[self.tool_body] * scale
+        if handle_mu_scale != 1.0:
+            for g in self.handle_tool_geoms:
+                m.geom_friction[g, 0] = self.nom_geom_friction[g, 0] * float(handle_mu_scale)
+        if blade_mu_scale != 1.0:
+            for g in self.blade_tool_geoms:
+                m.geom_friction[g, 0] = self.nom_geom_friction[g, 0] * float(blade_mu_scale)
+        if hand_mu_scale != 1.0:
+            for g in self.hand_collision_geoms:
+                m.geom_friction[g, 0] = self.nom_geom_friction[g, 0] * float(hand_mu_scale)
+        if table_mu_scale != 1.0:
+            for g in self.table_geoms:
+                m.geom_friction[g, 0] = self.nom_geom_friction[g, 0] * float(table_mu_scale)
+
+        resolved_com_z = geom_spec.nominal_com_z_m if com_z_m is None else float(com_z_m)
+        m.body_ipos[self.tool_body, 2] = resolved_com_z
+        resolved_mass = float(self.nom_body_mass[self.tool_body]) if mass_kg is None else float(mass_kg)
+        m.body_mass[self.tool_body] = resolved_mass
+        if (not geom_spec.is_nominal) or mass_kg is not None or abs(float(inertia_jitter) - 1.0) > 1e-12:
+            m.body_inertia[self.tool_body] = geom_spec.scaled_diaginertia(resolved_mass, inertia_jitter=inertia_jitter)
         if zero_hand_torque:
             for ai in self.hand_act_ids:
                 m.actuator_forcerange[ai] = [0.0, 0.0]
@@ -1122,14 +1476,19 @@ class ReorientPhysicsEnv:
         tool_z_world = rot_t.apply(np.array([0.0, 0.0, 1.0]))
         # Pitch angle of tool axis relative to horizontal plane (+deg = nose/blade down, -deg = blade up)
         horiz_tilt_deg = math.degrees(math.asin(float(np.clip(tool_z_world[2], -1.0, 1.0))))
-        blade_tip_world = tool_pos + rot_t.apply(np.array([0.0, 0.0, 0.0014]))
-        handle_butt_world = tool_pos + rot_t.apply(np.array([0.0, 0.0, 0.205]))
+        geom = self.active_tool_geom
+        blade_tip_world = tool_pos + rot_t.apply(np.array([0.0, 0.0, geom.blade_tip_z_local_m]))
+        handle_waist_world = tool_pos + rot_t.apply(np.array([0.0, 0.0, geom.waist_z_m]))
+        handle_butt_world = tool_pos + rot_t.apply(np.array([0.0, 0.0, geom.butt_z_m]))
 
-        # Contact accounting (separate belly-pad-only contact Z heights from all hand-tool contacts!)
+        # Contact accounting (separate belly-pad-only contact Z heights + 6-slot SDK 2.0.0 TouchSlot proxy!)
         hand_tool_contacts = 0
         hand_table_contacts = 0
         tool_table_contacts = 0
         finger_forces = np.zeros(5, dtype=np.float64)
+        # 6-slot skin tactile proxy aligned to SDK 2.0.0 kTouchSlotNum=6: [thumb, index, middle, ring, little, palm]
+        touch_slot_normal_n = np.zeros(6, dtype=np.float64)
+        touch_slot_shear_n = np.zeros(6, dtype=np.float64)
         belly_mask = np.zeros(5, dtype=bool)
         belly_pad_z_tool_list: list[float] = []
         all_contact_z_tool_list: list[float] = []
@@ -1141,6 +1500,8 @@ class ReorientPhysicsEnv:
             if (b1 in self.hand_bodies and b2 == self.tool_body) or (b2 in self.hand_bodies and b1 == self.tool_body):
                 hand_tool_contacts += 1
                 mujoco.mj_contactForce(m, d, ci, cf)
+                f_norm = float(abs(cf[0]))
+                f_shear = float(math.hypot(float(cf[1]), float(cf[2])))
                 f_mag = float(np.linalg.norm(cf[:3]))
                 hb = b1 if b1 in self.hand_bodies else b2
                 fi = self.body_finger_idx[hb]
@@ -1156,8 +1517,27 @@ class ReorientPhysicsEnv:
                         if p_local[0] <= zone["x_max_m"] and zone["y_min_m"] <= p_local[1] <= zone["y_max_m"]:
                             belly_mask[fi] = True
                             belly_pad_z_tool_list.append(float(p_tool_local[2]))
+                            touch_slot_normal_n[fi] += f_norm
+                            touch_slot_shear_n[fi] += f_shear
+                elif hb == self.base_body:
+                    # Slot 5 (index 5 / slot 6): palm skin contact proxy
+                    touch_slot_normal_n[5] += f_norm
+                    touch_slot_shear_n[5] += f_shear
             elif (b1 in self.hand_bodies and b2 == 0) or (b2 in self.hand_bodies and b1 == 0):
                 hand_table_contacts += 1
+                mujoco.mj_contactForce(m, d, ci, cf)
+                hb = b1 if b1 in self.hand_bodies else b2
+                fi = self.body_finger_idx[hb]
+                if fi >= 0 and hb == int(self.finger_body_ids[fi]):
+                    R_hb = d.xmat[hb].reshape(3, 3)
+                    p_local = R_hb.T @ (con.pos - d.xpos[hb])
+                    zone = self.belly_zones[self.hand.fingers[fi]]
+                    if p_local[0] <= zone["x_max_m"] and zone["y_min_m"] <= p_local[1] <= zone["y_max_m"]:
+                        touch_slot_normal_n[fi] += float(abs(cf[0]))
+                        touch_slot_shear_n[fi] += float(math.hypot(float(cf[1]), float(cf[2])))
+                elif hb == self.base_body:
+                    touch_slot_normal_n[5] += float(abs(cf[0]))
+                    touch_slot_shear_n[5] += float(math.hypot(float(cf[1]), float(cf[2])))
             elif (b1 == self.tool_body and b2 == 0) or (b2 == self.tool_body and b1 == 0):
                 tool_table_contacts += 1
 
@@ -1192,13 +1572,18 @@ class ReorientPhysicsEnv:
             "tool_lin_vel_mps": v_com_w.copy(),
             "tool_ang_vel_rps": omega_w.copy(),
             "tool_com_z_actual_m": float(m.body_ipos[self.tool_body, 2]),
+            "tool_mass_actual_kg": float(m.body_mass[self.tool_body]),
+            "tool_geom": geom.to_dict(),
             "horiz_tilt_deg": float(horiz_tilt_deg),
             "blade_tip_z_m": float(blade_tip_world[2]),
+            "handle_waist_world_m": handle_waist_world.copy(),
             "handle_butt_z_m": float(handle_butt_world[2]),
             "hand_tool_contacts": hand_tool_contacts,
             "hand_table_contacts": hand_table_contacts,
             "tool_table_contacts": tool_table_contacts,
             "finger_forces_n": finger_forces,
+            "touch_slot_normal_n": touch_slot_normal_n,
+            "touch_slot_shear_n": touch_slot_shear_n,
             "belly_pad_contact_mask": belly_mask,
             "belly_pad_contact_z_tool_m": np.asarray(belly_pad_z_tool_list, dtype=np.float64),
             "contact_z_tool_m": np.asarray(all_contact_z_tool_list, dtype=np.float64),

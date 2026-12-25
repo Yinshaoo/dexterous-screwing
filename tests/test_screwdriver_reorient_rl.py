@@ -18,6 +18,7 @@ Covers:
 from __future__ import annotations
 
 import argparse
+import json
 import math
 from pathlib import Path
 import tempfile
@@ -39,10 +40,20 @@ from a32_knob_sim2real.sdk_v2 import (
     update_dual_hand_bundle,
     validate_dual_hand_bundle,
 )
+from a32_screwdriver_reorient.deploy_real_reorient import (
+    HardwareContractError,
+    ModalityMismatchError,
+    SDK2TouchSlotHook,
+    SafetyAbortError,
+    Sim2RealReorientController,
+    run_deploy,
+)
 from a32_screwdriver_reorient.env_reorient import (
     ACT_DIM,
     CRITIC_OBS_DIM,
     HANDOFF_HOLD_STEPS_REQUIRED,
+    OBS_MODALITY_NO_TACTILE,
+    OBS_MODALITY_WITH_TACTILE,
     OVER_FORCE_ABORT_N,
     POLICY_OBS_DIM,
     STAGE1_MAX_CAPTURE_DWELL_STEPS,
@@ -52,6 +63,7 @@ from a32_screwdriver_reorient.env_reorient import (
     build_pure_proprio_obs,
     compute_blended_q_ref,
     compute_sdk2_action_target_20,
+    obs_dims_for_modality,
 )
 from a32_screwdriver_reorient.scene_reorient import (
     STAGE1_LIFT_Z_M,
@@ -63,6 +75,8 @@ from a32_screwdriver_reorient.train_reorient_ppo import (
     ReorientAsymmetricActorCriticPolicy,
     export_reorient_deploy_actor,
     run_smoke,
+    update_2x2_modality_manifest,
+    validate_2x2_modality_manifest,
     verify_zero_privilege_leakage,
     write_reorient_deploy_config,
 )
@@ -414,6 +428,229 @@ class TestScrewdriverReorientRL(unittest.TestCase):
             write_reorient_deploy_config(meta_r, b_fake_right, stage_mode="full")
             with self.assertRaises(ChiralityViolationError):
                 update_dual_hand_bundle(dual_root, side="right", bundle_dir=b_fake_right, source_run="mirror_fake")
+
+    def test_p2_worker_stderr_log_file_no_pipe_and_crash_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            s_left = tmp_dir / "scene_left"
+            build_reorient_scene(s_left, hand_side="left", include_stage1_wrist=True, data_root=DEFAULT_DATA_ROOT)
+            log_file = tmp_dir / "worker_logs" / "worker_00.stderr.log"
+
+            cli = BinaryReorientClient(
+                s_left / "scene_meta.json",
+                stage_mode="full",
+                obs_modality=OBS_MODALITY_NO_TACTILE,
+                stderr_log_path=log_file,
+            )
+            try:
+                # Must NOT use subprocess.PIPE (proc.stderr is None when redirected to an OS file handle!)
+                self.assertIsNone(cli.proc.stderr)
+                self.assertTrue(log_file.is_file())
+            finally:
+                cli.close()
+            # Persistent log file remains on disk after close for post-mortem inspection
+            self.assertTrue(log_file.is_file())
+
+            # Crash test: missing scene_meta triggers non-zero exit & surfaces stderr tail cleanly in RuntimeError!
+            crash_log = tmp_dir / "worker_logs" / "crash.stderr.log"
+            with self.assertRaises(RuntimeError) as ctx:
+                BinaryReorientClient(
+                    tmp_dir / "does_not_exist_scene_meta.json",
+                    stderr_log_path=crash_log,
+                )
+            self.assertIn("worker stderr tail", str(ctx.exception))
+            self.assertTrue(crash_log.is_file())
+            self.assertGreater(crash_log.stat().st_size, 0)
+
+    def test_pure_proprioception_tool_size_zero_leakage_and_critic_visibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s_left = Path(tmp) / "scene_left"
+            build_reorient_scene(s_left, hand_side="left", include_stage1_wrist=True, data_root=DEFAULT_DATA_ROOT)
+
+            cli = BinaryReorientClient(
+                s_left / "scene_meta.json",
+                stage_mode="full",
+                obs_modality=OBS_MODALITY_NO_TACTILE,
+                dr_level=0.0,
+            )
+            try:
+                cli.set_eval_bucket("ood_small")
+                cli.send_reset(seed=777)
+                obs_small = cli.recv_reset()
+
+                cli.set_eval_bucket("ood_large")
+                cli.send_reset(seed=777)
+                obs_large = cli.recv_reset()
+
+                # At collision-free reset, Actor pure-proprioception obs[:148] MUST be strictly blind to tool size!
+                np.testing.assert_allclose(obs_small[:POLICY_OBS_DIM], obs_large[:POLICY_OBS_DIM], atol=0.0)
+                # Critic privileged obs[148:] MUST observe the distinct tool geometry / mass / CoM!
+                priv_diff = float(np.max(np.abs(obs_small[POLICY_OBS_DIM:] - obs_large[POLICY_OBS_DIM:])))
+                self.assertGreater(priv_diff, 0.5)
+            finally:
+                cli.close()
+
+    def test_2x2_smoke_manifest_deploy_dry_run_and_safety_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            s_left = tmp_dir / "scene_left"
+            s_right = tmp_dir / "scene_right"
+            build_reorient_scene(s_left, hand_side="left", include_stage1_wrist=True, data_root=DEFAULT_DATA_ROOT)
+            build_reorient_scene(s_right, hand_side="right", include_stage1_wrist=True, data_root=DEFAULT_DATA_ROOT)
+
+            root_2x2 = tmp_dir / "bundle_2x2"
+            smoke_bundles: dict[tuple[str, str], Path] = {}
+
+            # 1. Run end-to-end CPU smoke across ALL 4 cells of the 2x2 matrix (left/right x no_tactile/with_tactile)!
+            for side, sdir in (("left", s_left), ("right", s_right)):
+                for mod in (OBS_MODALITY_NO_TACTILE, OBS_MODALITY_WITH_TACTILE):
+                    out_dir = tmp_dir / f"smoke_{side}_{mod}"
+                    seed = 101 + (10 if side == "right" else 0) + (1 if mod == OBS_MODALITY_WITH_TACTILE else 0)
+                    args = argparse.Namespace(
+                        mode="smoke",
+                        scene_meta=sdir / "scene_meta.json",
+                        out_dir=out_dir,
+                        stage_mode="full",
+                        obs_modality=mod,
+                        device="cpu",
+                        seed=seed,
+                        n_envs=1,
+                        n_steps=8,
+                        episode_seconds=3.0,
+                    )
+                    summary = run_smoke(args)
+                    pdim_exp, _, cdim_exp = obs_dims_for_modality(mod)
+                    self.assertTrue(summary["pass"])
+                    self.assertEqual(summary["obs_modality"], mod)
+                    self.assertEqual(summary["policy_obs_dim"], pdim_exp)
+                    self.assertEqual(summary["critic_obs_dim"], cdim_exp)
+                    self.assertEqual(summary["zero_priv_leakage_before_after_reload"], [0.0, 0.0, 0.0])
+                    self.assertTrue((out_dir / "worker_logs" / "worker_00.stderr.log").is_file())
+                    deploy_dir = out_dir / "smoke_deploy"
+                    smoke_bundles[(side, mod)] = deploy_dir
+                    update_2x2_modality_manifest(
+                        root_2x2,
+                        obs_modality=mod,
+                        side=side,
+                        bundle_dir=deploy_dir,
+                        source_run=str(out_dir),
+                    )
+
+            # 2. Validate unified 2x2 manifest with all 4 cells ready!
+            m2x2 = validate_2x2_modality_manifest(root_2x2, require_all_four_ready=True)
+            self.assertEqual(m2x2["retention_matrix"], "2x2_left_right_x_no_tactile_with_tactile")
+
+            # 3. Run deploy_real_reorient.py --dry-run on ALL 4 cells through the 2x2 manifest!
+            for side in ("left", "right"):
+                for mod, tmode in (
+                    (OBS_MODALITY_NO_TACTILE, "off"),
+                    (OBS_MODALITY_NO_TACTILE, "monitor"),
+                    (OBS_MODALITY_WITH_TACTILE, "monitor"),
+                ):
+                    rep = run_deploy(
+                        argparse.Namespace(
+                            hand_side=side,
+                            bundle_dir=root_2x2,
+                            obs_modality=mod,
+                            tactile_mode=tmode,
+                            dry_run=True,
+                            seconds=2.5,
+                            slew_rate=4.5,
+                            startup_ramp_s=0.2,
+                            release_ramp_s=0.3,
+                            ack_right_hand_linkage=False,
+                        )
+                    )
+                    self.assertTrue(rep["pass"])
+                    self.assertEqual(rep["sdk2_rotary_rejections"], 0)
+                    self.assertTrue(rep["safe_release_sdk2_valid"])
+                    self.assertEqual(rep["hand_side"], side)
+                    self.assertEqual(rep["obs_modality"], mod)
+                    self.assertEqual(rep["right_hand_linkage_guard_active"], side == "right")
+                    self.assertLess(rep["mean_infer_us"], 5000.0)
+
+            # 4. Strict bundle modality guards!
+            # (a) Requesting with_tactile on a no_tactile single-side bundle -> ModalityMismatchError
+            with self.assertRaises(ModalityMismatchError):
+                Sim2RealReorientController(
+                    smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)],
+                    hand_side="left",
+                    obs_modality=OBS_MODALITY_WITH_TACTILE,
+                    tactile_mode="monitor",
+                    dry_run=True,
+                )
+            # (b) Loading a with_tactile bundle with tactile_mode="off" -> ModalityMismatchError
+            with self.assertRaises(ModalityMismatchError):
+                Sim2RealReorientController(
+                    smoke_bundles[("left", OBS_MODALITY_WITH_TACTILE)],
+                    hand_side="left",
+                    obs_modality=OBS_MODALITY_WITH_TACTILE,
+                    tactile_mode="off",
+                    dry_run=True,
+                )
+            # (c) Legacy 1204 hand_model rejected (zero legacy fallback!)
+            bad_legacy = tmp_dir / "bad_legacy"
+            bad_legacy.mkdir()
+            for fn in ("actor_policy_weights.npz", "deploy_config.json"):
+                (bad_legacy / fn).write_bytes((smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)] / fn).read_bytes())
+            cfg_bad = json.loads((bad_legacy / "deploy_config.json").read_text())
+            cfg_bad["hand_model"] = "tsensei_v3_2_20d_1204"
+            (bad_legacy / "deploy_config.json").write_text(json.dumps(cfg_bad))
+            with self.assertRaises(HardwareContractError):
+                Sim2RealReorientController(bad_legacy, hand_side="left", dry_run=True)
+
+            # (d) Live right-hand hardware guard blocks without ack_right_hand_linkage=True!
+            with self.assertRaises(HardwareContractError):
+                Sim2RealReorientController(
+                    smoke_bundles[("right", OBS_MODALITY_NO_TACTILE)],
+                    hand_side="right",
+                    dry_run=False,
+                    ack_right_hand_linkage=False,
+                )
+
+            # 5. Runtime safety gates: wrist_yaw abort, E-stop, over-torque, tracking-error, over-force tactile!
+            ctrl = Sim2RealReorientController(
+                smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)],
+                hand_side="left",
+                tactile_mode="off",
+                startup_ramp_s=0.0,
+                tracking_fault_hold_s=0.06,
+                dry_run=True,
+            )
+            q0 = ctrl.open_q.copy()
+            # (a) Non-zero wrist_yaw -> immediate SafetyAbortError
+            with self.assertRaises(SafetyAbortError):
+                ctrl.step(q0, wrist_meas_2d=np.array([0.055, 0.0]), wrist_yaw_rad=0.05)
+            # (b) Over-torque -> immediate SafetyAbortError
+            ctrl.reset(q0)
+            with self.assertRaises(SafetyAbortError):
+                ctrl.step(q0, joint_torque_nm=np.full(20, 0.60))
+            # (c) E-stop latch -> SafetyAbortError
+            ctrl.reset(q0)
+            ctrl.trigger_estop("test_estop")
+            with self.assertRaises(SafetyAbortError):
+                ctrl.step(q0)
+            # (d) Sustained tracking error -> SafetyAbortError
+            ctrl.reset(q0)
+            with self.assertRaises(SafetyAbortError):
+                for _ in range(5):
+                    ctrl.step(q0 + 0.50)
+            # (e) Over-force tactile reading via SDK2TouchSlotHook -> SafetyAbortError
+            hook = SDK2TouchSlotHook(
+                mode="monitor",
+                reader_fn=lambda: {"normal_n": np.array([13.0, 0.0, 0.0, 0.0, 0.0, 0.0]), "shear_n": np.zeros(6)},
+            )
+            ctrl_t = Sim2RealReorientController(
+                smoke_bundles[("left", OBS_MODALITY_WITH_TACTILE)],
+                hand_side="left",
+                obs_modality=OBS_MODALITY_WITH_TACTILE,
+                tactile_mode="monitor",
+                tactile_hook=hook,
+                startup_ramp_s=0.0,
+                dry_run=True,
+            )
+            with self.assertRaises(SafetyAbortError):
+                ctrl_t.step(ctrl_t.open_q)
 
 
 if __name__ == "__main__":
