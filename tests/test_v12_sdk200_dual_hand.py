@@ -12,7 +12,7 @@ import unittest
 
 import numpy as np
 
-from a32_knob_sim2real.deploy_real_hand import Sim2RealKnobController, resolve_side_bundle_dir
+from a32_knob_sim2real.deploy_real_hand import Sim2RealKnobController, resolve_side_bundle_dir, run_sdk2_dry_run
 from a32_knob_sim2real.hand_v12 import (
     DEFAULT_DATA_ROOT,
     load_hand_asset,
@@ -20,6 +20,7 @@ from a32_knob_sim2real.hand_v12 import (
     pad_frames,
 )
 from a32_knob_sim2real.render_sim2real_video import camera_presets_for_side, resolve_hand_base_link
+from a32_knob_sim2real.train_sim2real_ppo import compute_eval_score
 from a32_knob_sim2real.sdk_v2 import (
     A3_HAND_MODEL_LEGACY,
     A3_HAND_MODEL_V12,
@@ -274,6 +275,58 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
             self.assertLess(z_r[fn]["y_min_m"], z_r[fn]["y_max_m"])
             self.assertAlmostEqual(z_l[fn]["y_min_m"], -z_r[fn]["y_max_m"], places=6)
             self.assertAlmostEqual(z_l[fn]["y_max_m"], -z_r[fn]["y_min_m"], places=6)
+
+    def test_eval_score_tiered_ranking_and_bounded_board_penalty(self) -> None:
+        # Premature upd=008 (DR1 8/12 failing, board=0) MUST NOT beat upd=440 (12/12 passing, board=12N graze)
+        nom_pass = {
+            "pass_rate": 1.0, "mean_turns": 9.01, "mean_rpm": 70.0,
+            "mean_pct_le_4N": 0.916, "mean_sub_pct_le_4N": 0.65, "mean_p90_f_n": 3.31,
+            "max_board_n": 0.0, "mean_min_tau_share": 0.24, "mean_pad_frac": 0.99,
+        }
+        dr_early_weak = {
+            "pass_rate": 8.0 / 12.0, "mean_turns": 8.40, "mean_rpm": 30.3,
+            "mean_pct_le_4N": 0.864, "mean_sub_pct_le_4N": 0.618, "mean_p90_f_n": 4.13,
+            "max_board_n": 0.0, "mean_min_tau_share": 0.215, "mean_pad_frac": 0.95,
+        }
+        dr_late_graze = {
+            "pass_rate": 1.0, "mean_turns": 9.01, "mean_rpm": 64.8,
+            "mean_pct_le_4N": 0.80, "mean_sub_pct_le_4N": 0.50, "mean_p90_f_n": 4.80,
+            "max_board_n": 27.51, "mean_min_tau_share": 0.24, "mean_pad_frac": 0.95,
+        }
+        dr_late_clean_board = {**dr_late_graze, "max_board_n": 0.0}
+        nom_qual = {**nom_pass, "mean_pct_le_4N": 0.95, "mean_p90_f_n": 2.8}
+        dr_qual = {
+            "pass_rate": 1.0, "mean_turns": 9.01, "mean_rpm": 58.0,
+            "mean_pct_le_4N": 0.91, "mean_sub_pct_le_4N": 0.78, "mean_p90_f_n": 3.60,
+            "max_board_n": 0.0, "mean_min_tau_share": 0.25, "mean_pad_frac": 0.97,
+        }
+
+        q_weak, s_weak = compute_eval_score(nom_pass, dr_early_weak)
+        q_graze, s_graze = compute_eval_score(nom_pass, dr_late_graze)
+        q_clean, s_clean = compute_eval_score(nom_pass, dr_late_clean_board)
+        q_qual, s_qual = compute_eval_score(nom_qual, dr_qual)
+
+        self.assertFalse(q_weak)
+        self.assertFalse(q_graze)
+        self.assertFalse(q_clean)
+        self.assertTrue(q_qual)
+        self.assertGreater(s_graze, s_weak)
+        self.assertGreater(s_clean, s_graze)
+        self.assertGreater(s_qual, s_clean)
+
+    def test_v12_dual_bundle_sdk2_dry_run_left_and_right(self) -> None:
+        dual = DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12" / "dual_deploy_bundle"
+        if not (dual / "dual_hand_manifest.json").is_file():
+            self.skipTest("A3.2_v1.2 dual_deploy_bundle not present on local disk")
+        for side in ("left", "right"):
+            res = run_sdk2_dry_run(dual, hand_side=side, seconds=2.0, require_v12=True)
+            self.assertEqual(res["hand_model"], A3_HAND_MODEL_V12)
+            self.assertEqual(res["hand_side"], side)
+            self.assertEqual(res["sdk_version"], "2.0.0")
+            self.assertEqual(res["rotary_violations"], 0)
+            self.assertTrue(res["stall_detector_verified"])
+            if side == "right":
+                self.assertIsNotNone(res["right_hand_linkage_note"])
 
     def test_legacy_v040_bundle_sdk2_backwards_compatibility(self) -> None:
         bundle = DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real" / "ppo-polish-31239" / "final_deploy_bundle"

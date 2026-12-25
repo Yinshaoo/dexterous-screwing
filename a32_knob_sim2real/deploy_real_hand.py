@@ -3,28 +3,41 @@
 Requires ONLY Python 3 + NumPy (NO Newton, NO MuJoCo, NO PyTorch, NO SB3!).
 Runs 197D pure-proprioception MLP inference in < 0.3 ms per 50 Hz step on any Linux/Jetson/x86 host.
 
-Supports BOTH `A3.2_v1.2` (left and right hands, wrist-flange origin, 24 convex hulls) and legacy
-`tsensei_v3_2_20d_1204` deploy bundles, with native **A3 C++ Control SDK 2.0.0** (`setJointAnglesDeg`)
-degree conversion and strict rotary limit clamping (`ThumbRoll <= 119.75 deg`, `ThumbFlex <= 99.69 deg`,
-4-finger yaw `+/-20.0 deg`).
+Targets **A3.2_v1.2** (left and right hands, wrist-flange origin, 24 convex hulls) strictly with
+**A3 C++ Control SDK 2.0.0** (`AGIMani/a3.2_cpp_sdk_v2`, `v2.0.0-docs-r3`, `A3HandApi::setJointAnglesDeg`,
+zero legacy SDK 1.x fallback):
+  - Degree framing in exact 20D `a3::Joint` (`A32_JOINT_ORDER`) order.
+  - Strict rotary limit clamping (`ThumbRoll <= 119.75 deg / 2.09 rad`, `ThumbFlex <= 99.69 deg / 1.74 rad`,
+    4-finger yaw `+/-20.0 deg`) with float32 round-trip verification so `setJointAnglesDeg` never drops a frame.
+  - **Right-hand hardware linkage check**: per A3.2 developer docs, SDK 2.0.0's built-in linear linkage table uses
+    left-hand mechanism parameters; verify right-hand slot/linkage calibration against device delivery config
+    before energizing physical right-hand hardware.
+  - **Optional SDK 2.0.0 `TouchSlot` tactile roadmap**: the current 197D pure-proprioception policy requires ZERO
+    tactile sensors; future tactile-feedback policies can optionally subscribe to SDK 2.0.0
+    `TelemetrySnapshot::touch[0..kTouchSlotNum-1]` (`kTouchSlotNum = 6`, Force mode `0x21` / Combined normal+shear
+    mode `0x22`) without changing the 20D `setJointAnglesDeg` actuator command path.
 
 Hardware Interface:
   - Inputs at 50 Hz (`dt = 0.02 s`):
-      * `q20_meas_rad`: 20D measured joint angles in exact `a3::Joint` (`A32_JOINT_ORDER`) order
-      * `qd20_meas_rad_s`: 20D measured joint velocities (or pass `None` for filtered finite differences)
-      * Or call `step_sdk2_deg(q20_meas_deg, qd20_meas_deg_s)` directly in SDK 2.0.0 degree units!
+      * `step_sdk2_deg(q20_meas_deg, qd20_meas_deg_s)` in native SDK 2.0.0 degrees (`a3::Joint` 0..19)
+      * `step(q20_meas_rad, qd20_meas_rad_s)` in radians (still strictly SDK 2.0.0 rotary-limit clamped)
   - Output at 50 Hz:
-      * `q20_cmd_rad` (or `q20_cmd_deg` via `step_sdk2_deg`): 20D safe position target command
-        (slew-rate clamped, URDF + SDK 2.0.0 rotary-limit clamped, smooth cosine blend-in)
-      * `telemetry`: dict with hand side, SDK 2.0.0 status, gait phase, cadence Hz, tracking deflection,
-        and pure-proprioceptive `stall_detected`.
+      * `q20_cmd_deg` (`float32[20]`) / `q20_cmd_rad`: safe position target (slew-rate clamped, URDF + SDK 2.0.0
+        rotary-limit clamped, smooth cosine startup ramp, safe release via `safe_release_target_sdk2_deg()`)
+      * `telemetry`: dict with hand side, SDK 2.0.0 version, gait phase, cadence Hz, tracking deflection,
+        and pure-proprioceptive bottom-out `stall_detected`.
+
+Direct CLI dry-run:
+    python3 -m a32_knob_sim2real.deploy_real_hand --bundle <dual_or_side_bundle> --hand-side left --dry-run
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -40,6 +53,7 @@ from a32_knob_sim2real.gait_math import (
 )
 from a32_knob_sim2real.sdk_v2 import (
     A3_HAND_MODEL_LEGACY,
+    A3_HAND_MODEL_V12,
     A3_SDK_VERSION,
     A32_URDF_JOINT_ORDER,
     RIGHT_HAND_SDK2_LINKAGE_NOTE,
@@ -47,8 +61,14 @@ from a32_knob_sim2real.sdk_v2 import (
     clamp_rad_for_sdk2,
     rad_to_sdk2_deg,
     sdk2_deg_to_rad,
+    sdk2_rotary_violations,
     validate_dual_hand_bundle,
 )
+
+# Optional SDK 2.0.0 tactile telemetry roadmap constants (`AGIMani/a3.2_cpp_sdk_v2` `Types.h`).
+SDK2_TOUCH_SLOT_NUM = 6
+SDK2_TOUCH_CMD_FORCE = 0x21
+SDK2_TOUCH_CMD_COMBINED = 0x22
 
 
 A32_JOINT_ORDER = A32_URDF_JOINT_ORDER
@@ -132,6 +152,10 @@ class Sim2RealKnobController:
         self.hand_side = str(self.cfg.get("hand_side", "left"))
         self.hand_model = str(self.cfg.get("hand_model", A3_HAND_MODEL_LEGACY))
         self.sdk_version = str(self.cfg.get("sdk_version", A3_SDK_VERSION))
+        if not self.sdk_version.startswith("2.0."):
+            raise ValueError(
+                f"Unsupported sdk_version={self.sdk_version!r}; real-robot deployment strictly requires SDK {A3_SDK_VERSION} (zero SDK 1.x fallback)."
+            )
         self.screw_direction = str(self.cfg.get("screw_direction", "cw_tighten"))
         self.enforce_sdk2_limits = bool(enforce_sdk2_limits)
         if self.hand_side == "right":
@@ -311,3 +335,125 @@ class Sim2RealKnobController:
     def safe_release_target_sdk2_deg(self) -> np.ndarray:
         """Return wide safe pre-approach open posture in SDK 2.0.0 degrees (`float32[20]`)."""
         return rad_to_sdk2_deg(self.safe_release_target(), strict=True)
+
+
+def run_sdk2_dry_run(
+    bundle_dir: Path | str,
+    *,
+    hand_side: str | None = None,
+    seconds: float = 10.0,
+    startup_ramp_s: float = 1.0,
+    slew_rate_rad_s: float = 4.5,
+    require_v12: bool = False,
+) -> dict[str, Any]:
+    """Run an offline 50 Hz SDK 2.0.0 dry-run verifying degree framing, rotary limits, slew, stall & safe release."""
+    ctrl = Sim2RealKnobController(
+        bundle_dir,
+        hand_side=hand_side,
+        dt=CONTROL_DT,
+        slew_rate_rad_s=slew_rate_rad_s,
+        startup_ramp_s=startup_ramp_s,
+        enforce_sdk2_limits=True,
+    )
+    if require_v12 and ctrl.hand_model != A3_HAND_MODEL_V12:
+        raise ValueError(f"Expected hand_model={A3_HAND_MODEL_V12!r}, got {ctrl.hand_model!r}")
+
+    q_deg = np.zeros(20, dtype=np.float64)
+    qd_deg = np.zeros(20, dtype=np.float64)
+    ctrl.reset_sdk2_deg(q_deg)
+
+    n_steps = int(round(seconds / CONTROL_DT))
+    infer_us = []
+    max_slew_rad_s = 0.0
+    prev_cmd_rad = np.deg2rad(q_deg)
+    rotary_violations = 0
+    last_tel: dict[str, Any] = {}
+
+    for _ in range(n_steps):
+        t0 = time.perf_counter()
+        cmd_deg, tel = ctrl.step_sdk2_deg(q_deg, qd_deg, apply_slew_clamp=True)
+        infer_us.append((time.perf_counter() - t0) * 1e6)
+        last_tel = tel
+
+        cmd_rad = np.deg2rad(cmd_deg.astype(np.float64))
+        if sdk2_rotary_violations(cmd_rad):
+            rotary_violations += 1
+        max_slew_rad_s = max(max_slew_rad_s, float(np.max(np.abs(cmd_rad - prev_cmd_rad)) / CONTROL_DT))
+        prev_cmd_rad = cmd_rad
+
+        q_next = 0.70 * q_deg + 0.30 * cmd_deg.astype(np.float64)
+        qd_deg = (q_next - q_deg) / CONTROL_DT
+        q_deg = q_next
+
+    # Verify bottom-out stall detection triggers cleanly when encoders are held frozen at knob contact
+    ctrl_stall = Sim2RealKnobController(
+        bundle_dir,
+        hand_side=hand_side,
+        dt=CONTROL_DT,
+        slew_rate_rad_s=slew_rate_rad_s,
+        startup_ramp_s=0.0,
+        enforce_sdk2_limits=True,
+    )
+    q_frozen_deg = np.zeros(20, dtype=np.float64)
+    ctrl_stall.reset_sdk2_deg(q_frozen_deg)
+    stall_triggered = False
+    for _ in range(180):
+        _, st_tel = ctrl_stall.step_sdk2_deg(q_frozen_deg, np.zeros(20, dtype=np.float64), apply_slew_clamp=True)
+        if st_tel["stall_detected"]:
+            stall_triggered = True
+            break
+
+    q_rel_deg = ctrl.safe_release_target_sdk2_deg()
+    assert q_rel_deg.shape == (20,) and q_rel_deg.dtype == np.float32
+    assert not sdk2_rotary_violations(np.deg2rad(q_rel_deg.astype(np.float64)))
+    assert rotary_violations == 0
+
+    return {
+        "bundle_dir": str(ctrl.bundle_dir),
+        "hand_model": ctrl.hand_model,
+        "hand_side": ctrl.hand_side,
+        "screw_direction": ctrl.screw_direction,
+        "sdk_version": A3_SDK_VERSION,
+        "steps": n_steps,
+        "mean_infer_us": round(float(np.mean(infer_us)), 1),
+        "p99_infer_us": round(float(np.percentile(infer_us, 99)), 1),
+        "max_slew_rad_s": round(max_slew_rad_s, 3),
+        "rotary_violations": rotary_violations,
+        "final_mode": last_tel.get("mode"),
+        "final_freq_hz": last_tel.get("freq_hz"),
+        "safe_release_deg_range": [round(float(q_rel_deg.min()), 2), round(float(q_rel_deg.max()), 2)],
+        "stall_detector_verified": stall_triggered,
+        "right_hand_linkage_note": ctrl.hardware_linkage_note or None,
+        "tactile_roadmap": {
+            "required_for_current_policy": False,
+            "sdk2_touch_slot_num": SDK2_TOUCH_SLOT_NUM,
+            "sdk2_modes": {"force": hex(SDK2_TOUCH_CMD_FORCE), "combined": hex(SDK2_TOUCH_CMD_COMBINED)},
+        },
+    }
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="A3.2_v1.2 + SDK 2.0.0 pure-NumPy single-knob deployment CLI")
+    p.add_argument("--bundle", type=Path, required=True, help="Single-side bundle dir OR dual-hand bundle root")
+    p.add_argument("--hand-side", choices=("left", "right"), default=None, help="Select left or right side")
+    p.add_argument("--dry-run", action="store_true", help="Run offline SDK 2.0.0 framing, limit, stall & release verification")
+    p.add_argument("--seconds", type=float, default=6.0)
+    p.add_argument("--startup-ramp-s", type=float, default=1.0)
+    p.add_argument("--slew-rate", type=float, default=4.5)
+    p.add_argument("--require-v12", action="store_true", help="Fail if bundle hand_model is not A3.2_v1.2")
+    args = p.parse_args()
+    if not args.dry_run:
+        raise SystemExit("Hardware transport bridge must be wired in host app; pass --dry-run for offline verification.")
+    summary = run_sdk2_dry_run(
+        args.bundle,
+        hand_side=args.hand_side,
+        seconds=args.seconds,
+        startup_ramp_s=args.startup_ramp_s,
+        slew_rate_rad_s=args.slew_rate,
+        require_v12=args.require_v12,
+    )
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -399,6 +399,41 @@ def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal
     return p
 
 
+def compute_eval_score(ev_nom: dict[str, Any], ev_dr1: dict[str, Any]) -> tuple[bool, float]:
+    """Compute `(qualified, score)` for checkpoint selection without letting single-episode board spikes
+    rank an early failing (`<91%` DR1) checkpoint above a strong `12/12` DR1-passing checkpoint."""
+    passing_tier = ev_nom["pass_rate"] >= 0.99 and ev_dr1["pass_rate"] >= 0.91
+    qualified = (
+        passing_tier
+        and ev_nom["mean_pct_le_4N"] >= 0.92
+        and ev_dr1["mean_pct_le_4N"] >= 0.88
+        and ev_nom["mean_p90_f_n"] <= 3.9
+        and ev_dr1["mean_p90_f_n"] <= 4.1
+        and ev_nom["max_board_n"] < 0.2
+        and ev_dr1["max_board_n"] < 0.5
+        and ev_nom["mean_min_tau_share"] >= 0.16
+        and ev_nom["mean_pad_frac"] >= 0.85
+    )
+    board_pen_dr1 = min(180.0, 20.0 * max(0.0, float(ev_dr1["max_board_n"]) - 0.05))
+    board_pen_nom = min(120.0, 40.0 * max(0.0, float(ev_nom["max_board_n"]) - 0.05))
+    score = (
+        (1000.0 if qualified else 0.0)
+        + (500.0 if passing_tier else 0.0)
+        + 260.0 * ev_dr1["pass_rate"]
+        + 120.0 * ev_nom["pass_rate"]
+        + 18.0 * ev_dr1["mean_turns"]
+        + 0.8 * min(ev_dr1["mean_rpm"], 55.0)
+        + 240.0 * ev_dr1["mean_pct_le_4N"]
+        + 140.0 * ev_nom["mean_pct_le_4N"]
+        + 80.0 * ev_dr1["mean_sub_pct_le_4N"]
+        - 60.0 * max(0.0, ev_dr1["mean_p90_f_n"] - 3.7)
+        - 60.0 * max(0.0, ev_nom["mean_p90_f_n"] - 3.5)
+        - board_pen_dr1
+        - board_pen_nom
+    )
+    return qualified, float(score)
+
+
 class Sim2RealCurriculumCallback(BaseCallback):
     """Ramps DR 0.30 -> 1.00, runs dual-suite held-out eval (Nominal + DR=1.0), and saves best hardware-safe policy."""
 
@@ -494,32 +529,8 @@ class Sim2RealCurriculumCallback(BaseCallback):
             max_steps=self.max_steps,
         )
 
-        # Hardware-safe qualification gate! (Uses true 3-finger torque share `min_tau_share >= 0.16` for staggered relay!)
-        qualified = (
-            ev_nom["pass_rate"] >= 0.99
-            and ev_dr1["pass_rate"] >= 0.91
-            and ev_nom["mean_pct_le_4N"] >= 0.92
-            and ev_dr1["mean_pct_le_4N"] >= 0.88
-            and ev_nom["mean_p90_f_n"] <= 3.9
-            and ev_dr1["mean_p90_f_n"] <= 4.1
-            and ev_nom["max_board_n"] < 0.2
-            and ev_dr1["max_board_n"] < 0.5
-            and ev_nom["mean_min_tau_share"] >= 0.16
-            and ev_nom["mean_pad_frac"] >= 0.85
-        )
-        score = (
-            (1000.0 if qualified else 0.0)
-            + 260.0 * ev_dr1["pass_rate"]
-            + 120.0 * ev_nom["pass_rate"]
-            + 18.0 * ev_dr1["mean_turns"]
-            + 0.8 * min(ev_dr1["mean_rpm"], 55.0)
-            + 240.0 * ev_dr1["mean_pct_le_4N"]
-            + 140.0 * ev_nom["mean_pct_le_4N"]
-            + 80.0 * ev_dr1["mean_sub_pct_le_4N"]
-            - 60.0 * max(0.0, ev_dr1["mean_p90_f_n"] - 3.7)
-            - 60.0 * max(0.0, ev_nom["mean_p90_f_n"] - 3.5)
-            - 35.0 * max(0.0, ev_dr1["max_board_n"] - 0.05)
-        )
+        # Hardware-safe qualification gate + tiered bounded-board-penalty scoring
+        qualified, score = compute_eval_score(ev_nom, ev_dr1)
 
         elapsed = (time.time() - self.start_wall) / 60.0
         rec = {
