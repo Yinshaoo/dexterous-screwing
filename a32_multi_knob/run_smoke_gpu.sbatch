@@ -20,9 +20,9 @@ export OPENBLAS_NUM_THREADS=1
 echo "=== Host: $(hostname) | Job: ${SLURM_JOB_ID} | GPU: ${CUDA_VISIBLE_DEVICES} ==="
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
-${DATA_ROOT}/envs/rl/bin/python -u -m a32_multi_knob.train_coop_ppo \
+"${DATA_ROOT}/envs/rl/bin/python" -u -m a32_multi_knob.train_coop_ppo \
   --mode smoke \
-  --scene-meta ${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json \
+  --scene-meta "${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json" \
   --out-dir "${DATA_ROOT}/platform-migration/a32-multi-knob/smoke-${SLURM_JOB_ID}" \
   --action-rate 8.5 \
   --device cuda

@@ -18,11 +18,11 @@ from scipy.optimize import least_squares
 
 from a32_knob_sim2real.env_sim2real import A32KnobSim2RealEnv
 from a32_knob_sim2real.gait_math import BASE_FREQ_HZ, BLEND_STEPS, eval_gait_knots
-from a32_knob_sim2real.hand_v12 import load_hand_from_scene_meta, pad_frames
+from a32_knob_sim2real.hand_v12 import DEFAULT_DATA_ROOT, load_hand_from_scene_meta, pad_frames
 from a32_knob_sim2real.sdk_v2 import SDK2_SAFE_LOWER_RAD_20, SDK2_SAFE_UPPER_RAD_20
 
 
-DEFAULT_SCENE_META = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-knob-sim2real/scene/scene_meta.json")
+DEFAULT_SCENE_META = DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12" / "scene_left" / "scene_meta.json"
 
 
 def _finger_ellipse(u: float, *, r_drive_in: float, r_lift_out: float, tang_amp: float, duty: float = 0.66) -> tuple[float, float, float]:

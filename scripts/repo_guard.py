@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Lightweight public-safe repository hygiene and integrity guard for dexterous-screwing.
 
-Checks tracked files (via `git ls-files`) and the working tree for:
-  1. Forbidden tracked files (AGENTS.md, CLAUDE.md, MUJOCO_LOG.TXT, weights, videos, logs, secrets).
+Checks tracked and untracked non-ignored files for:
+  1. Forbidden files (AGENTS.md, CLAUDE.md, MUJOCO_LOG.TXT, weights, meshes, archives, videos, logs, secrets).
   2. Stray runtime clutter in the working tree (e.g., MUJOCO_LOG.TXT).
-  3. Secrets, tokens, private keys, and IP addresses in tracked text files.
-  4. Hardcoded stale legacy repository code-root paths.
-  5. Public-doc hygiene (no personal home paths, file:// URIs, or broken relative Markdown links).
+  3. Secrets, tokens, private keys, and IP addresses in tracked text files (with strict word-boundary
+     version filtering so IPs after words like `server`, `ipv4`, `dev`, `env`, `vpn` are NEVER bypassed).
+  4. Any lingering legacy repository slug references across all tracked text files.
+  5. Public Markdown hygiene across ALL tracked `*.md` files (no personal /home/ or /Users/ paths,
+     no private cluster hostnames, no file:// URIs, and all relative links stay inside REPO_ROOT and exist).
   6. Large tracked binary bloat (preserving compact README preview media under docs/media/).
   7. Python syntax validity (AST parse) across all tracked .py files.
 
@@ -44,9 +46,20 @@ FORBIDDEN_GLOBS = (
     "*.ckpt",
     "*.safetensors",
     "*.npz",
+    "*.npy",
     "*.pkl",
+    "*.h5",
+    "*.hdf5",
+    "*.bin",
+    "*.stl",
+    "*.STL",
+    "*.obj",
+    "*.OBJ",
     "*.zip",
+    "*.tar",
     "*.tar.gz",
+    "*.tgz",
+    "*.so",
     "*.mp4",
     "*.avi",
     "*.mov",
@@ -72,7 +85,14 @@ TEXT_SUFFIXES = {
 }
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("GitHub token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    (
+        "GitHub token",
+        re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    ),
+    ("GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
+    ("HuggingFace token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("OpenAI/API key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
     ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
@@ -86,24 +106,19 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Split string so this guard script does not match itself.
+# Split strings so this guard script does not trigger on itself.
 LEGACY_REPO_SLUG = "lyn-" + "bolt-nut"
-LEGACY_PATHS = (
-    "/home/yinsh/code/" + LEGACY_REPO_SLUG,
-    "/data/shared/yinsh/" + LEGACY_REPO_SLUG,
-)
 
-STRICT_PUBLIC_DOCS = {
-    "README.md",
-    "docs/repo-map.md",
-    "docs/development-workflow.md",
-    "scripts/repo_guard.py",
-}
-
-STRICT_PUBLIC_FORBIDDEN = (
+PUBLIC_MD_FORBIDDEN: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("personal /home/ path", re.compile(r"/home/[a-zA-Z0-9_.-]+/")),
     ("personal /Users/ path", re.compile(r"/Users/[a-zA-Z0-9_.-]+/")),
     ("private cluster hostname", re.compile(r"\bTensei" + r"Node1\b")),
+)
+
+# Word-boundary version prefix filter (never matches substrings like `server`, `ipv4`, `dev`, `env`, `vpn`).
+_VERSION_PREFIX_RE = re.compile(
+    r"(?:^|[^a-z0-9_])(?:v|ver|version|release|tag|driver|cuda)[^a-z0-9]*$",
+    re.IGNORECASE,
 )
 
 MAX_TRACKED_MEDIA_BYTES = 10 * 1024 * 1024  # 10 MB for docs/media/ preview GIFs/PNGs
@@ -112,7 +127,39 @@ MAX_TRACKED_OTHER_BYTES = 1 * 1024 * 1024   # 1 MB for all other tracked files
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 
 
-def _git_tracked_files() -> list[Path]:
+def is_ipv4_version_false_positive(line: str, match: re.Match[str]) -> bool:
+    """Ignore software version strings like `v1.2.3.4` or `driver 550.144.03.1` using word boundaries."""
+    start, end = match.span()
+    prefix = line[max(0, start - 20) : start]
+    suffix = line[end : min(len(line), end + 4)]
+    if suffix.startswith(".") or prefix.endswith("."):
+        return True
+    return bool(_VERSION_PREFIX_RE.search(prefix))
+
+
+def scan_text_content(rel: str, text: str, *, is_markdown: bool = False) -> list[str]:
+    """Scan a text file's contents for secrets/IPs, legacy slugs, and public Markdown privacy rules."""
+    errors: list[str] = []
+    if LEGACY_REPO_SLUG in text:
+        errors.append(f"[stale-legacy-slug] {rel} contains legacy repository slug")
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for label, rx in SECRET_PATTERNS:
+            for m in rx.finditer(line):
+                if "IPv4" in label and is_ipv4_version_false_positive(line, m):
+                    continue
+                errors.append(f"[secret-or-ip] {rel}:{lineno}: matched {label} ({m.group(0)})")
+
+        if is_markdown:
+            if "file://" in line:
+                errors.append(f"[file-uri-in-doc] {rel}:{lineno}: contains local file:// URI")
+            for label, rx in PUBLIC_MD_FORBIDDEN:
+                if rx.search(line):
+                    errors.append(f"[public-doc-hygiene] {rel}:{lineno}: contains {label}")
+    return errors
+
+
+def _git_candidate_files() -> list[Path]:
     out = subprocess.check_output(
         ["git", "-C", str(REPO_ROOT), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         text=False,
@@ -121,29 +168,15 @@ def _git_tracked_files() -> list[Path]:
     return [REPO_ROOT / p for p in items]
 
 
-def _is_ipv4_version_false_positive(line: str, match: re.Match[str]) -> bool:
-    """Ignore software version strings like v1.2.3.4 or 1.0.0.x adjacent to version keywords."""
-    start, end = match.span()
-    prefix = line[max(0, start - 12) : start].lower()
-    suffix = line[end : min(len(line), end + 4)].lower()
-    if any(tok in prefix for tok in ("v", "ver", "version", "release", "tag", "driver", "cuda")):
-        return True
-    if suffix.startswith(".") or prefix.endswith("."):
-        return True
-    return False
-
-
 def main() -> int:
     errors: list[str] = []
-    tracked = _git_tracked_files()
+    tracked = _git_candidate_files()
 
-    # 1. Check tracked files: forbidden names/globs, size caps, secrets, stale paths, syntax.
     for path in tracked:
         rel = path.relative_to(REPO_ROOT).as_posix()
         name = path.name
 
         if not path.exists():
-            # Deleted in working tree (not yet committed)
             continue
 
         if name in FORBIDDEN_EXACT_NAMES or "__pycache__" in path.parts:
@@ -160,27 +193,11 @@ def main() -> int:
 
         if path.suffix in TEXT_SUFFIXES or name == ".gitignore":
             text = path.read_text(encoding="utf-8", errors="replace")
-
-            for legacy in LEGACY_PATHS:
-                if legacy in text:
-                    errors.append(f"[stale-legacy-path] {rel} contains legacy path '{legacy}'")
-
-            for lineno, line in enumerate(text.splitlines(), 1):
-                for label, rx in SECRET_PATTERNS:
-                    for m in rx.finditer(line):
-                        if "IPv4" in label and _is_ipv4_version_false_positive(line, m):
-                            continue
-                        errors.append(f"[secret-or-ip] {rel}:{lineno}: matched {label} ({m.group(0)})")
-
-                if rel in STRICT_PUBLIC_DOCS and rel != "scripts/repo_guard.py":
-                    for label, rx in STRICT_PUBLIC_FORBIDDEN:
-                        if rx.search(line):
-                            errors.append(f"[public-doc-hygiene] {rel}:{lineno}: contains {label}")
+            if rel != "scripts/repo_guard.py":
+                errors.extend(scan_text_content(rel, text, is_markdown=(path.suffix == ".md")))
 
             if path.suffix == ".md":
                 for lineno, line in enumerate(text.splitlines(), 1):
-                    if "file://" in line:
-                        errors.append(f"[file-uri-in-doc] {rel}:{lineno}: contains local file:// URI")
                     for m in MD_LINK_RE.finditer(line):
                         target = m.group(1).strip().split()[0]
                         if target.startswith(("http://", "https://", "mailto:", "#")):
@@ -189,7 +206,9 @@ def main() -> int:
                         if not target_path:
                             continue
                         resolved = (path.parent / target_path).resolve()
-                        if not resolved.exists():
+                        if not resolved.is_relative_to(REPO_ROOT):
+                            errors.append(f"[escaping-md-link] {rel}:{lineno}: target '{target}' escapes repository root")
+                        elif not resolved.exists():
                             errors.append(f"[broken-md-link] {rel}:{lineno}: target '{target}' not found")
 
             if path.suffix == ".py":
@@ -198,7 +217,6 @@ def main() -> int:
                 except SyntaxError as exc:
                     errors.append(f"[syntax-error] {rel}:{exc.lineno}: {exc.msg}")
 
-    # 2. Check working tree for stray MUJOCO_LOG.TXT files.
     for stray in REPO_ROOT.rglob("MUJOCO_LOG.TXT"):
         if ".git" in stray.parts:
             continue
@@ -211,8 +229,8 @@ def main() -> int:
         return 1
 
     print(
-        f"repo_guard PASSED ({len(tracked)} tracked files checked: "
-        f"0 forbidden files, 0 secrets/IPs, 0 stale paths, 0 broken Markdown links, 0 syntax errors)."
+        f"repo_guard PASSED ({len(tracked)} files checked: "
+        f"0 forbidden files, 0 secrets/IPs, 0 stale slugs, 0 public-doc leaks, 0 broken Markdown links, 0 syntax errors)."
     )
     return 0
 

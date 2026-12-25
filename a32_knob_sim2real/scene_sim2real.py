@@ -1,21 +1,20 @@
-"""Build and fit the 100% Fixed-Wrist Sim-to-Real single-knob scene for A3.2 left hand (tsensei_v3_2_20d_1204).
+"""Build and fit the 100% Fixed-Wrist Sim-to-Real single-knob scene for A3.2 (`A3.2_v1.2` left/right or legacy `1204`).
 
 Key Sim-to-Real architectural guarantees:
   1. STRICTLY FIXED WRIST: `nu == 20` hand actuators ONLY (zero wrist joints, zero wrist actuators).
-     The hand base is mounted directly on a static `wrist_mount` body in worldbody so no privileged
-     `screw_z` tracking is possible or needed.
+     The hand base is mounted directly on static worldbody so no privileged `screw_z` tracking is possible or needed.
   2. MULTI-HEIGHT FIXED-WRIST ERGONOMICS:
      The fixed wrist height & orientation are jointly optimized so that Thumb, Index, and Middle distal
      belly pads cleanly grip the 25 mm 6-lobe M6 star knob BOTH at top of stroke (`z = 0 mm`, knob side
      flank `[45.0, 53.0] mm`) AND near bottom of stroke (`z = -10..-12 mm`, knob side flank `[33.0, 42.0] mm`)
-     purely via natural finger flexion, while maintaining >= 9 mm board clearance (`0.00 N` board collision!).
+     purely via natural finger flexion, while maintaining >= 5.5 mm board clearance (`0.00 N` board collision!).
   3. SAFE REAL-ROBOT PRE-APPROACH POSTURE (`q_start`):
      In addition to the close nominal contact posture `q_nom`, solves a natural curved pre-approach posture
-     `q_start` with >= 6.5 mm radial clearance across 360 deg so the real arm (and DR resets with +-4.5 mm
+     `q_start` with >= 5.5 mm radial clearance across 360 deg so the real arm (and DR resets with +-4.5 mm
      XY placement error!) can approach and start with strictly ZERO initial collision!
   4. HARDWARE-SAFE COMPLIANT PD DEFAULTS (<= 4.0 N contact force target):
-     Uses compliant impedance defaults (`hand_kp = 2.6 Nm/rad`, `hand_kd = 0.12`, `effort = 0.28 Nm`,
-     `slew = 4.5 rad/s`), explicitly recorded as simulation assumptions and randomized +-25% during DR.
+     Uses compliant impedance defaults (`hand_kp = 3.5 Nm/rad`, `hand_kd = 0.14`, `effort = 0.34 Nm`,
+     `slew = 5.0 rad/s`), explicitly recorded as simulation assumptions and randomized +-25% during DR.
 """
 
 from __future__ import annotations
@@ -98,12 +97,13 @@ DEFAULT_PHYSICS: dict = {
     ],
     "seed": 42,
     "model_scope": (
-        "Sim-to-Real A3.2 (tsensei_v3_2_20d_1204) left hand on Newton SolverMuJoCo; 100% FIXED WRIST (nu=20); "
-        "25 mm 6-lobe M6 star knob on birch board; pure-proprioception 50 Hz residual RL over gentle tripod gait; "
-        "<= 4.0 N contact force safety target; pre-engaged ideal helical equality (real thread entry not modeled)."
+        "Sim-to-Real A3.2 (`A3.2_v1.2` left/right or legacy `tsensei_v3_2_20d_1204`) on Newton SolverMuJoCo; "
+        "100% FIXED WRIST (nu=20); 25 mm 6-lobe M6 star knob on birch board (CW tighten); "
+        "pure-proprioception 50 Hz residual RL over gentle tripod gait; <= 4.0 N contact force safety target; "
+        "pre-engaged ideal helical equality (real thread entry not modeled)."
     ),
     "parameter_status": (
-        "Compliant PD gains (kp=2.6, kd=0.12), torque cap (0.28 Nm), slew limit (4.5 rad/s), friction, and thread "
+        "Compliant PD gains (kp=3.5, kd=0.14), torque cap (0.34 Nm), slew limit (5.0 rad/s), friction, and thread "
         "resistance are explicit simulation assumptions randomized broadly in DR — not factory-calibrated A3.2 specs."
     ),
 }
@@ -679,7 +679,8 @@ def fit_fixed_wrist_sim2real_scene(
         "pad_world_positions_m": p3_nom.tolist(),
         "pad_world_normals": n3_nom.tolist(),
         "pad_inward_cos": [float(np.dot(n3_nom[i], -outward[i])) for i in range(3)],
-        "palm_world_pos_m": data.xpos[palm_id].tolist(),
+        "palm_world_pos_m": (data.xpos[palm_id] + data.xmat[palm_id].reshape(3, 3) @ palm_center_local).tolist(),
+        "palm_flange_world_pos_m": data.xpos[palm_id].tolist(),
         "clearances_nom_360": cl_nom,
         "clearances_start_360": cl_start,
         "fixed_wrist_vertical_reach_audit": reach_audit,

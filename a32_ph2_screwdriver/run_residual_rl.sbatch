@@ -19,5 +19,5 @@ export OPENBLAS_NUM_THREADS=2
 export PYTHONUNBUFFERED=1
 
 echo "Host: $(hostname)  JobID: ${SLURM_JOB_ID:-local}  CPUs: ${SLURM_CPUS_PER_TASK:-24}  Args: $*"
-${DATA_ROOT}/envs/rl/bin/python -u \
+"${DATA_ROOT}/envs/rl/bin/python" -u \
   ${REPO_ROOT}/a32_ph2_screwdriver/train_residual_ppo.py "$@"

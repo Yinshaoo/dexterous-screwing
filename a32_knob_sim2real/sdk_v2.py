@@ -29,11 +29,14 @@ Key SDK 2.0.0 guarantees enforced here:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -229,7 +232,9 @@ def rad_to_sdk2_deg(q20_rad: np.ndarray, *, strict: bool = True) -> np.ndarray:
     """Convert 20D joint angles (rad) to float32 degrees for `A3HandApi::setJointAnglesDeg(float[20])`.
 
     When `strict=True`, raises `SDK2LimitViolationError` if any rotary channel exceeds SDK 2.0.0 bounds
-    (matching C++ SDK whole-frame rejection). When `strict=False`, clamps safely inside SDK 2.0.0 bounds first.
+    (matching C++ SDK whole-frame rejection). Applies an inward `1e-6 rad` safety margin and verifies
+    float32 round-trip so boundary values like `ThumbFlex = 1.74 rad` never round upward past the C++ cap.
+    When `strict=False`, clamps safely inside SDK 2.0.0 bounds first.
     """
     q = np.asarray(q20_rad, dtype=np.float64).reshape(20)
     if not np.isfinite(q).all():
@@ -238,10 +243,22 @@ def rad_to_sdk2_deg(q20_rad: np.ndarray, *, strict: bool = True) -> np.ndarray:
         bad = sdk2_rotary_violations(q)
         if bad:
             raise SDK2LimitViolationError(f"SDK 2.0.0 whole-frame rotary rejection: {bad}")
-        q_use = np.clip(q, SDK2_LOWER_RAD_20, SDK2_UPPER_RAD_20)
+        eps = np.where(SDK2_ROTARY_MASK, 1e-6, 0.0)
+        q_use = np.clip(q, SDK2_LOWER_RAD_20 + eps, SDK2_UPPER_RAD_20 - eps)
     else:
         q_use = clamp_rad_for_sdk2(q)
-    return np.rad2deg(q_use).astype(np.float32)
+    deg32 = np.rad2deg(q_use).astype(np.float32)
+    # Guarantee float32 -> rad round-trip stays strictly within C++ SDK rotary limits in both float32 & float64.
+    for i in range(20):
+        if not SDK2_ROTARY_MASK[i]:
+            continue
+        val = np.float32(deg32[i])
+        while math.radians(float(val)) > float(SDK2_UPPER_RAD_20[i]) or float(np.deg2rad(val)) > float(SDK2_UPPER_RAD_20[i]):
+            val = np.nextafter(val, np.float32(-np.inf))
+        while math.radians(float(val)) < float(SDK2_LOWER_RAD_20[i]) or float(np.deg2rad(val)) < float(SDK2_LOWER_RAD_20[i]):
+            val = np.nextafter(val, np.float32(np.inf))
+        deg32[i] = val
+    return deg32
 
 
 def sdk2_deg_to_rad(q20_deg: np.ndarray) -> np.ndarray:
@@ -334,28 +351,65 @@ def assert_no_chiral_mirror_fabrication(
             )
 
 
+REQUIRED_SIDE_BUNDLE_FILES: tuple[str, ...] = ("actor_policy_weights.npz", "deploy_config.json")
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def _npz_weights_identical(left_npz: Path, right_npz: Path) -> bool:
+    """Check whether two weight files are identical by raw digest OR by unpacked NumPy array contents."""
+    if _sha256_file(left_npz) == _sha256_file(right_npz):
+        return True
+    try:
+        with np.load(left_npz) as dl, np.load(right_npz) as dr:
+            keys_l = sorted(dl.files)
+            keys_r = sorted(dr.files)
+            if keys_l != keys_r or not keys_l:
+                return False
+            return all(np.array_equal(dl[k], dr[k]) for k in keys_l)
+    except Exception:
+        return False
+
+
 def _copy_side_bundle(src_dir: Path, dst_dir: Path) -> dict[str, Any]:
     dst_dir.mkdir(parents=True, exist_ok=True)
-    required = ("actor_policy_weights.npz", "deploy_config.json")
     copied: dict[str, str] = {}
-    for fname in required:
+    for fname in REQUIRED_SIDE_BUNDLE_FILES:
         sp = src_dir / fname
         if not sp.is_file():
             raise FileNotFoundError(f"Missing required bundle file: {sp}")
         dp = dst_dir / fname
         if sp.resolve() != dp.resolve():
-            shutil.copy2(sp, dp)
+            tmp_dp = dst_dir / f".{fname}.{os.getpid()}.tmp"
+            shutil.copy2(sp, tmp_dp)
+            os.replace(tmp_dp, dp)
         copied[fname] = _sha256_file(dp)
     for opt in ("export_manifest.json", "actor_policy_torchscript.pt"):
         sp = src_dir / opt
         if sp.is_file():
             dp = dst_dir / opt
             if sp.resolve() != dp.resolve():
-                shutil.copy2(sp, dp)
+                tmp_dp = dst_dir / f".{opt}.{os.getpid()}.tmp"
+                shutil.copy2(sp, tmp_dp)
+                os.replace(tmp_dp, dp)
             copied[opt] = _sha256_file(dp)
     cfg = json.loads((dst_dir / "deploy_config.json").read_text())
     return {"files_sha256": copied, "deploy_config_summary": {
@@ -366,8 +420,8 @@ def _copy_side_bundle(src_dir: Path, dst_dir: Path) -> dict[str, Any]:
     }}
 
 
-def package_dual_hand_bundle(
-    output_root: Path | str,
+def _package_dual_hand_bundle_unlocked(
+    out: Path,
     *,
     left_bundle_dir: Path | str | None = None,
     right_bundle_dir: Path | str | None = None,
@@ -375,17 +429,11 @@ def package_dual_hand_bundle(
     screw_direction: str = "cw_tighten",
     left_source_run: str | None = None,
     right_source_run: str | None = None,
+    prior_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble/update a dual-hand (`left/` + `right/`) single-hand policy retention package.
-
-    Enforces:
-      - Both `left` and `right` entries are ALWAYS present in `dual_hand_manifest.json`.
-      - If a side is trained & provided, its deploy config `hand_side` must match its slot, and
-        its weights must NOT be an identical mirrored copy of the opposite hand for CW tightening.
-      - Any side not yet trained is recorded honestly as `status: "pending_retrain"` (never fabricated).
-    """
-    out = Path(output_root)
-    out.mkdir(parents=True, exist_ok=True)
+    if screw_direction not in VALID_SCREW_DIRECTIONS:
+        raise ValueError(f"Invalid screw_direction={screw_direction!r}; expected one of {VALID_SCREW_DIRECTIONS}")
+    prior_sides = (prior_manifest or {}).get("sides", {})
     sides_meta: dict[str, dict[str, Any]] = {}
 
     for side, src, src_run in (
@@ -413,6 +461,14 @@ def package_dual_hand_bundle(
             raise ChiralityViolationError(
                 f"Screw direction mismatch for {side}/: expected '{screw_direction}', got '{cfg_dir}'."
             )
+        # Preserve original source_run provenance when re-referencing an already-packaged side directory.
+        resolved_source_run = src_run
+        if resolved_source_run is None:
+            prev_entry = prior_sides.get(side, {})
+            if prev_entry.get("status") == "ready" and prev_entry.get("source_run"):
+                resolved_source_run = str(prev_entry["source_run"])
+            else:
+                resolved_source_run = str(src_p)
         sides_meta[side] = {
             "status": "ready",
             "subdir": side,
@@ -420,19 +476,17 @@ def package_dual_hand_bundle(
             "screw_direction": cfg_dir,
             "hand_model": info["deploy_config_summary"]["hand_model"],
             "sdk_version": info["deploy_config_summary"]["sdk_version"],
-            "source_run": src_run or str(src_p),
+            "source_run": resolved_source_run,
             "files_sha256": info["files_sha256"],
         }
         if side == "right":
             sides_meta[side]["hardware_linkage_note"] = RIGHT_HAND_SDK2_LINKAGE_NOTE
 
-    # Guard against identical weight reuse between left and right for chiral CW tightening!
+    # Guard against identical weight reuse (raw digest OR re-zipped array equality) between left and right!
     if sides_meta["left"]["status"] == "ready" and sides_meta["right"]["status"] == "ready":
-        l_sha = sides_meta["left"]["files_sha256"]["actor_policy_weights.npz"]
-        r_sha = sides_meta["right"]["files_sha256"]["actor_policy_weights.npz"]
-        if l_sha == r_sha:
+        if _npz_weights_identical(out / "left" / "actor_policy_weights.npz", out / "right" / "actor_policy_weights.npz"):
             raise ChiralityViolationError(
-                "Left and right bundles have identical actor_policy_weights.npz SHA-256! "
+                "Left and right bundles have identical actor_policy_weights.npz contents! "
                 "A left-hand CW tightening policy cannot be reused as a right-hand CW tightening policy."
             )
 
@@ -451,11 +505,97 @@ def package_dual_hand_bundle(
         "right_hand_linkage_note": RIGHT_HAND_SDK2_LINKAGE_NOTE,
         "sides": sides_meta,
     }
-    (out / "dual_hand_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    _atomic_write_json(out / "dual_hand_manifest.json", manifest)
     return manifest
 
 
-def validate_dual_hand_bundle(bundle_root: Path | str, *, require_both_ready: bool = False) -> dict[str, Any]:
+def package_dual_hand_bundle(
+    output_root: Path | str,
+    *,
+    left_bundle_dir: Path | str | None = None,
+    right_bundle_dir: Path | str | None = None,
+    hand_model: str = A3_HAND_MODEL_V12,
+    screw_direction: str = "cw_tighten",
+    left_source_run: str | None = None,
+    right_source_run: str | None = None,
+) -> dict[str, Any]:
+    """Assemble/update a dual-hand (`left/` + `right/`) single-hand policy retention package safely under flock."""
+    out = Path(output_root)
+    out.mkdir(parents=True, exist_ok=True)
+    lock_path = out / ".dual_hand_bundle.lock"
+    with lock_path.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            prior = None
+            mpath = out / "dual_hand_manifest.json"
+            if mpath.is_file():
+                prior = json.loads(mpath.read_text())
+            return _package_dual_hand_bundle_unlocked(
+                out,
+                left_bundle_dir=left_bundle_dir,
+                right_bundle_dir=right_bundle_dir,
+                hand_model=hand_model,
+                screw_direction=screw_direction,
+                left_source_run=left_source_run,
+                right_source_run=right_source_run,
+                prior_manifest=prior,
+            )
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def update_dual_hand_bundle(
+    output_root: Path | str,
+    *,
+    side: str,
+    bundle_dir: Path | str,
+    hand_model: str = A3_HAND_MODEL_V12,
+    screw_direction: str = "cw_tighten",
+    source_run: str | None = None,
+) -> dict[str, Any]:
+    """Concurrency-safe single-side update to a shared dual-hand bundle preserving the opposite side verbatim."""
+    if side not in VALID_HAND_SIDES:
+        raise ValueError(f"Invalid side={side!r}; expected one of {VALID_HAND_SIDES}")
+    out = Path(output_root)
+    out.mkdir(parents=True, exist_ok=True)
+    lock_path = out / ".dual_hand_bundle.lock"
+    with lock_path.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            prior = None
+            mpath = out / "dual_hand_manifest.json"
+            if mpath.is_file():
+                prior = json.loads(mpath.read_text())
+            existing_left = out / "left" if (out / "left" / "deploy_config.json").is_file() else None
+            existing_right = out / "right" if (out / "right" / "deploy_config.json").is_file() else None
+            left_src_run = None
+            right_src_run = None
+            if side == "left":
+                existing_left = Path(bundle_dir)
+                left_src_run = source_run or str(bundle_dir)
+            else:
+                existing_right = Path(bundle_dir)
+                right_src_run = source_run or str(bundle_dir)
+            return _package_dual_hand_bundle_unlocked(
+                out,
+                left_bundle_dir=existing_left,
+                right_bundle_dir=existing_right,
+                hand_model=hand_model,
+                screw_direction=screw_direction,
+                left_source_run=left_src_run,
+                right_source_run=right_src_run,
+                prior_manifest=prior,
+            )
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def validate_dual_hand_bundle(
+    bundle_root: Path | str,
+    *,
+    require_both_ready: bool = False,
+    expected_screw_direction: str | None = "cw_tighten",
+) -> dict[str, Any]:
     """Verify integrity, SHA-256 checksums, SDK 2.0.0 compatibility, and chirality safety of a dual-hand bundle."""
     root = Path(bundle_root)
     mpath = root / "dual_hand_manifest.json"
@@ -464,6 +604,13 @@ def validate_dual_hand_bundle(bundle_root: Path | str, *, require_both_ready: bo
     manifest = json.loads(mpath.read_text())
     if manifest.get("sdk_version") != A3_SDK_VERSION:
         raise ValueError(f"Expected sdk_version={A3_SDK_VERSION!r}, got {manifest.get('sdk_version')!r}")
+    manifest_dir = manifest.get("screw_direction")
+    if manifest_dir not in VALID_SCREW_DIRECTIONS:
+        raise ChiralityViolationError(f"Invalid manifest screw_direction={manifest_dir!r}")
+    if expected_screw_direction is not None and manifest_dir != expected_screw_direction:
+        raise ChiralityViolationError(
+            f"Expected screw_direction={expected_screw_direction!r}, got {manifest_dir!r}"
+        )
 
     sides = manifest.get("sides", {})
     for side in VALID_HAND_SIDES:
@@ -472,8 +619,17 @@ def validate_dual_hand_bundle(bundle_root: Path | str, *, require_both_ready: bo
         entry = sides[side]
         st = entry.get("status")
         if st == "ready":
+            files_sha = entry.get("files_sha256")
+            if not isinstance(files_sha, dict) or not set(REQUIRED_SIDE_BUNDLE_FILES).issubset(files_sha):
+                raise ValueError(
+                    f"Side '{side}' files_sha256 must include {REQUIRED_SIDE_BUNDLE_FILES}, got {files_sha!r}"
+                )
+            if entry.get("screw_direction") != manifest_dir:
+                raise ChiralityViolationError(
+                    f"Side '{side}' manifest entry screw_direction={entry.get('screw_direction')!r} != {manifest_dir!r}"
+                )
             sdir = root / entry["subdir"]
-            for fname, expected_sha in entry["files_sha256"].items():
+            for fname, expected_sha in files_sha.items():
                 fp = sdir / fname
                 if not fp.is_file():
                     raise FileNotFoundError(f"Missing {side} bundle file: {fp}")
@@ -483,6 +639,11 @@ def validate_dual_hand_bundle(bundle_root: Path | str, *, require_both_ready: bo
             cfg = json.loads((sdir / "deploy_config.json").read_text())
             if cfg.get("hand_side", "left") != side:
                 raise ChiralityViolationError(f"{side}/deploy_config.json declares hand_side={cfg.get('hand_side')!r}")
+            cfg_dir = cfg.get("screw_direction")
+            if cfg_dir != manifest_dir:
+                raise ChiralityViolationError(
+                    f"{side}/deploy_config.json declares screw_direction={cfg_dir!r}, expected {manifest_dir!r}"
+                )
         elif st == "pending_retrain":
             if require_both_ready:
                 raise ValueError(f"Side '{side}' is still pending_retrain (require_both_ready=True)")
@@ -490,6 +651,8 @@ def validate_dual_hand_bundle(bundle_root: Path | str, *, require_both_ready: bo
             raise ValueError(f"Invalid status for side '{side}': {st!r}")
 
     if sides["left"]["status"] == "ready" and sides["right"]["status"] == "ready":
-        if sides["left"]["files_sha256"]["actor_policy_weights.npz"] == sides["right"]["files_sha256"]["actor_policy_weights.npz"]:
-            raise ChiralityViolationError("Left and right weights have identical SHA-256; chiral mirror reuse detected.")
+        l_npz = root / sides["left"]["subdir"] / "actor_policy_weights.npz"
+        r_npz = root / sides["right"]["subdir"] / "actor_policy_weights.npz"
+        if _npz_weights_identical(l_npz, r_npz):
+            raise ChiralityViolationError("Left and right weights have identical contents; chiral mirror reuse detected.")
     return manifest

@@ -1,7 +1,8 @@
-"""CPU-only unit tests for A3.2 v1.2 hand assets, SDK 2.0.0 interface/limits, chirality guard & dual bundles."""
+"""CPU-only unit & regression tests for A3.2 v1.2 assets, SDK 2.0.0, chirality guard, dual bundles, renderer & repo_guard."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -11,13 +12,14 @@ import unittest
 
 import numpy as np
 
-from a32_knob_sim2real.deploy_real_hand import Sim2RealKnobController
+from a32_knob_sim2real.deploy_real_hand import Sim2RealKnobController, resolve_side_bundle_dir
 from a32_knob_sim2real.hand_v12 import (
     DEFAULT_DATA_ROOT,
     load_hand_asset,
     pad_belly_zones,
     pad_frames,
 )
+from a32_knob_sim2real.render_sim2real_video import camera_presets_for_side, resolve_hand_base_link
 from a32_knob_sim2real.sdk_v2 import (
     A3_HAND_MODEL_LEGACY,
     A3_HAND_MODEL_V12,
@@ -26,6 +28,9 @@ from a32_knob_sim2real.sdk_v2 import (
     A32_URDF_JOINT_ORDER,
     ChiralityViolationError,
     SDK2LimitViolationError,
+    SDK2_LOWER_RAD_20,
+    SDK2_ROTARY_MASK,
+    SDK2_UPPER_RAD_20,
     actuator_to_angles_deg_20,
     actuator_to_hand_slots,
     angles_deg_to_actuator_20,
@@ -36,8 +41,22 @@ from a32_knob_sim2real.sdk_v2 import (
     rad_to_sdk2_deg,
     sdk2_deg_to_rad,
     sdk2_rotary_violations,
+    update_dual_hand_bundle,
     validate_dual_hand_bundle,
 )
+
+
+def _load_repo_guard_module():
+    guard_path = Path(__file__).resolve().parents[1] / "scripts" / "repo_guard.py"
+    spec = importlib.util.spec_from_file_location("repo_guard", guard_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write_dummy_npz(path: Path, value: float) -> None:
+    np.savez(path, w0=np.full((2, 2), value, dtype=np.float32))
 
 
 class TestA32V12SDK2DualHand(unittest.TestCase):
@@ -55,8 +74,8 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
             75.0, 12.0, 90.0, 90.0,
         ], dtype=np.float64)
         act = angles_deg_to_actuator_20(q_deg)
-        self.assertAlmostEqual(float(act[18]), 16.939022, places=4)  # Pinky PIP (SDK 2.0.0 medium link)
-        self.assertAlmostEqual(float(act[19]), 12.437477, places=4)  # Pinky DIP (small link)
+        self.assertAlmostEqual(float(act[18]), 16.939022, places=4)
+        self.assertAlmostEqual(float(act[19]), 12.437477, places=4)
         q_lin90 = np.full(20, 90.0) * np.array([0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1])
         self.assertAlmostEqual(float(angles_deg_to_actuator_20(q_lin90)[4]), 19.627779, places=4)
 
@@ -68,36 +87,49 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
         self.assertEqual(mit_out.shape, (2,))
         self.assertAlmostEqual(float(mit_out[1]), 90.0, places=9)  # ThumbRoll -> MIT 1
         self.assertAlmostEqual(float(mit_out[0]), 65.0, places=9)  # ThumbFlex -> MIT 0
-        self.assertAlmostEqual(float(self_pos[1]), float(act[18]), places=9)  # Pinky PIP -> slot #1
+        self.assertAlmostEqual(float(self_pos[1]), float(act[18]), places=9)
 
-    def test_sdk2_strict_rotary_rejection_and_clamp(self) -> None:
-        # URDF allows ThumbRoll up to 130 deg (2.2689 rad), but SDK 2.0.0 rejects > 2.09 rad (119.75 deg)!
+    def test_sdk2_strict_rotary_rejection_and_float32_boundary_roundtrip(self) -> None:
+        # P0-4 regression: exact boundary ThumbFlex=1.74, ThumbRoll=2.09, Yaw=+/-0.35 must NOT round above cap in float32!
+        q_hi = SDK2_UPPER_RAD_20.copy()
+        q_lo = SDK2_LOWER_RAD_20.copy()
+        for q_edge in (q_hi, q_lo):
+            deg32 = rad_to_sdk2_deg(q_edge, strict=True)
+            self.assertEqual(deg32.dtype, np.float32)
+            for i in range(20):
+                if not SDK2_ROTARY_MASK[i]:
+                    continue
+                rad_f64 = math.radians(float(deg32[i]))
+                rad_f32 = float(np.deg2rad(np.float32(deg32[i])))
+                self.assertGreaterEqual(rad_f64, float(SDK2_LOWER_RAD_20[i]))
+                self.assertLessEqual(rad_f64, float(SDK2_UPPER_RAD_20[i]))
+                self.assertGreaterEqual(rad_f32, float(SDK2_LOWER_RAD_20[i]))
+                self.assertLessEqual(rad_f32, float(SDK2_UPPER_RAD_20[i]))
+
+        # URDF allows ThumbRoll up to 130 deg (2.2689 rad), but SDK 2.0.0 rejects > 2.09 rad (119.75 deg)
         q_bad = np.zeros(20, dtype=np.float64)
         q_bad[0] = math.radians(125.0)
         self.assertEqual(len(sdk2_rotary_violations(q_bad)), 1)
         with self.assertRaises(SDK2LimitViolationError):
             rad_to_sdk2_deg(q_bad, strict=True)
 
-        # ThumbFlex > 1.74 rad (99.69 deg) also triggers whole-frame rejection
         q_bad2 = np.zeros(20, dtype=np.float64)
         q_bad2[1] = math.radians(100.0)
         with self.assertRaises(SDK2LimitViolationError):
             rad_to_sdk2_deg(q_bad2, strict=True)
 
-        # 4-finger yaw > 0.35 rad triggers whole-frame rejection
         q_bad3 = np.zeros(20, dtype=np.float64)
         q_bad3[5] = 0.40
         with self.assertRaises(SDK2LimitViolationError):
             rad_to_sdk2_deg(q_bad3, strict=True)
 
-        # Safe clamping guarantees valid SDK 2.0.0 conversion
         q_clamped = clamp_rad_for_sdk2(q_bad)
         deg = rad_to_sdk2_deg(q_clamped, strict=True)
         self.assertEqual(deg.dtype, np.float32)
-        self.assertLessEqual(float(deg[0]), math.degrees(2.09) + 1e-4)
+        self.assertLessEqual(math.radians(float(deg[0])), 2.09)
         self.assertLess(float(np.max(np.abs(sdk2_deg_to_rad(deg) - q_clamped))), 1e-4)
 
-    def test_chirality_guard_and_dual_hand_bundle(self) -> None:
+    def test_chirality_guard_dual_bundle_validation_and_source_run_preservation(self) -> None:
         self.assertEqual(mirror_left_to_right_chirality_effect("cw_tighten"), "ccw_loosen")
         with self.assertRaises(ChiralityViolationError):
             assert_no_chiral_mirror_fabrication(
@@ -114,41 +146,105 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
             r_src = troot / "src_right"
             l_src.mkdir()
             r_src.mkdir()
-            (l_src / "actor_policy_weights.npz").write_bytes(b"left-weights-unique")
+            _write_dummy_npz(l_src / "actor_policy_weights.npz", 1.0)
             (l_src / "deploy_config.json").write_text(json.dumps({
                 "hand_model": A3_HAND_MODEL_V12, "hand_side": "left", "sdk_version": "2.0.0", "screw_direction": "cw_tighten"
             }))
-            (r_src / "actor_policy_weights.npz").write_bytes(b"right-weights-unique")
+            _write_dummy_npz(r_src / "actor_policy_weights.npz", 2.0)
             (r_src / "deploy_config.json").write_text(json.dumps({
                 "hand_model": A3_HAND_MODEL_V12, "hand_side": "right", "sdk_version": "2.0.0", "screw_direction": "cw_tighten"
             }))
 
-            # 1. Partial dual bundle honestly marks missing right side as pending_retrain
-            dual1 = troot / "dual_partial"
-            m1 = package_dual_hand_bundle(dual1, left_bundle_dir=l_src, right_bundle_dir=None)
-            self.assertEqual(m1["sides"]["left"]["status"], "ready")
+            # P0-2 regression: sequential update_dual_hand_bundle preserves unchanged side's original source_run!
+            dual = troot / "dual_shared"
+            update_dual_hand_bundle(dual, side="left", bundle_dir=l_src, source_run="/runs/ppo-left-32881")
+            m1 = validate_dual_hand_bundle(dual, require_both_ready=False)
+            self.assertEqual(m1["sides"]["left"]["source_run"], "/runs/ppo-left-32881")
             self.assertEqual(m1["sides"]["right"]["status"], "pending_retrain")
-            validate_dual_hand_bundle(dual1, require_both_ready=False)
             with self.assertRaises(ValueError):
-                validate_dual_hand_bundle(dual1, require_both_ready=True)
+                validate_dual_hand_bundle(dual, require_both_ready=True)
 
-            # 2. Identical weights between left & right must be rejected as chiral mirror fabrication
-            r_dup = troot / "src_right_dup"
-            r_dup.mkdir()
-            shutil.copy2(l_src / "actor_policy_weights.npz", r_dup / "actor_policy_weights.npz")
-            (r_dup / "deploy_config.json").write_text(json.dumps({
+            update_dual_hand_bundle(dual, side="right", bundle_dir=r_src, source_run="/runs/ppo-right-32882")
+            m2 = validate_dual_hand_bundle(dual, require_both_ready=True)
+            self.assertEqual(m2["sides"]["left"]["source_run"], "/runs/ppo-left-32881")
+            self.assertEqual(m2["sides"]["right"]["source_run"], "/runs/ppo-right-32882")
+            self.assertIn("hardware_linkage_note", m2["sides"]["right"])
+
+            # P1-2 check: resolve_side_bundle_dir resolves right/ when hand_side="right"
+            self.assertEqual(resolve_side_bundle_dir(dual, hand_side="right"), dual / "right")
+            self.assertEqual(resolve_side_bundle_dir(dual, hand_side="left"), dual / "left")
+
+            # P1-1 regression: re-zipped identical array contents rejected as ChiralityViolationError
+            r_rezip = troot / "src_right_rezip"
+            r_rezip.mkdir()
+            np.savez_compressed(r_rezip / "actor_policy_weights.npz", w0=np.full((2, 2), 1.0, dtype=np.float32))
+            (r_rezip / "deploy_config.json").write_text(json.dumps({
                 "hand_model": A3_HAND_MODEL_V12, "hand_side": "right", "sdk_version": "2.0.0", "screw_direction": "cw_tighten"
             }))
             with self.assertRaises(ChiralityViolationError):
-                package_dual_hand_bundle(troot / "dual_dup", left_bundle_dir=l_src, right_bundle_dir=r_dup)
+                package_dual_hand_bundle(troot / "dual_rezip", left_bundle_dir=l_src, right_bundle_dir=r_rezip)
 
-            # 3. Distinct left + right trained bundles pass strict validation
-            dual2 = troot / "dual_full"
-            package_dual_hand_bundle(dual2, left_bundle_dir=l_src, right_bundle_dir=r_src)
-            m2 = validate_dual_hand_bundle(dual2, require_both_ready=True)
-            self.assertEqual(m2["sides"]["left"]["status"], "ready")
-            self.assertEqual(m2["sides"]["right"]["status"], "ready")
-            self.assertIn("hardware_linkage_note", m2["sides"]["right"])
+            # P1-1 regression: validate_dual_hand_bundle rejects ccw_loosen & missing required files_sha256 keys
+            bad_dir_bundle = troot / "dual_ccw"
+            shutil.copytree(dual, bad_dir_bundle)
+            rcfg_p = bad_dir_bundle / "right" / "deploy_config.json"
+            rcfg = json.loads(rcfg_p.read_text())
+            rcfg["screw_direction"] = "ccw_loosen"
+            rcfg_p.write_text(json.dumps(rcfg))
+            # Update manifest SHA so only the screw_direction guard triggers
+            m_ccw = json.loads((bad_dir_bundle / "dual_hand_manifest.json").read_text())
+            import hashlib
+            m_ccw["sides"]["right"]["files_sha256"]["deploy_config.json"] = hashlib.sha256(rcfg_p.read_bytes()).hexdigest()
+            (bad_dir_bundle / "dual_hand_manifest.json").write_text(json.dumps(m_ccw))
+            with self.assertRaises(ChiralityViolationError):
+                validate_dual_hand_bundle(bad_dir_bundle, require_both_ready=True)
+
+            bad_sha_bundle = troot / "dual_missing_sha"
+            shutil.copytree(dual, bad_sha_bundle)
+            m_bad = json.loads((bad_sha_bundle / "dual_hand_manifest.json").read_text())
+            m_bad["sides"]["left"]["files_sha256"].pop("actor_policy_weights.npz")
+            (bad_sha_bundle / "dual_hand_manifest.json").write_text(json.dumps(m_bad))
+            with self.assertRaises(ValueError):
+                validate_dual_hand_bundle(bad_sha_bundle, require_both_ready=False)
+
+    def test_render_base_link_and_right_camera_mirror(self) -> None:
+        # P0-1 & P2-4 regression
+        self.assertEqual(resolve_hand_base_link({"hand_base_link": "palm_link"}), "palm_link")
+        self.assertEqual(resolve_hand_base_link({}), "base_link")
+        l_cam1, l_cam2 = camera_presets_for_side("left")
+        r_cam1, r_cam2 = camera_presets_for_side("right")
+        self.assertAlmostEqual(l_cam1["azimuth"], -r_cam1["azimuth"])
+        self.assertAlmostEqual(l_cam2["azimuth"], -r_cam2["azimuth"])
+        self.assertAlmostEqual(l_cam1["lookat"][1], -r_cam1["lookat"][1])
+        self.assertAlmostEqual(l_cam2["lookat"][1], -r_cam2["lookat"][1])
+
+    def test_repo_guard_ipv4_bypass_and_markdown_hygiene(self) -> None:
+        # P0-3 & P1-3 regression (build synthetic RFC5737 test IPs dynamically so repo_guard stays green)
+        rg = _load_repo_guard_module()
+        ip_a = ".".join(("203", "0", "113", "42"))
+        ip_b = ".".join(("198", "51", "100", "7"))
+        for leak_line in (
+            f'server = "{ip_a}"',
+            f"ipv4: {ip_b}",
+            f"ssh dev@{ip_a}",
+            f"env_host={ip_b}",
+            f"vpn gateway {ip_a}",
+        ):
+            errs = rg.scan_text_content("dummy.py", leak_line, is_markdown=False)
+            self.assertTrue(any("[secret-or-ip]" in e for e in errs), f"Expected IP violation for: {leak_line}")
+
+        # Legitimate version strings must NOT trigger false positives
+        for safe_line in ("v1.2.3.4", "driver 550.144.03.1", "version 2.0.0.1"):
+            errs = rg.scan_text_content("dummy.md", safe_line, is_markdown=True)
+            self.assertEqual(errs, [], f"Unexpected false positive for: {safe_line}: {errs}")
+
+        # Any tracked *.md must reject private hostname, personal /home/ path, and bare legacy slug
+        md_errs_host = rg.scan_text_content("docs/any.md", "Runs on " + "Tensei" + "Node1", is_markdown=True)
+        self.assertTrue(any("[public-doc-hygiene]" in e for e in md_errs_host))
+        md_errs_home = rg.scan_text_content("docs/any.md", "cd /home/" + "alice/repo", is_markdown=True)
+        self.assertTrue(any("[public-doc-hygiene]" in e for e in md_errs_home))
+        slug_errs = rg.scan_text_content("docs/any.md", "old " + "lyn-" + "bolt-nut", is_markdown=True)
+        self.assertTrue(any("[stale-legacy-slug]" in e for e in slug_errs))
 
     def test_a32_v12_assets_and_left_right_symmetry(self) -> None:
         v12_left = load_hand_asset(A3_HAND_MODEL_V12, "left")
@@ -164,13 +260,11 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
 
         p_l, n_l = pad_frames(v12_left)
         p_r, n_r = pad_frames(v12_right)
-        # Exact XZ-plane mirror: x & z equal, y negated
         self.assertTrue(np.allclose(p_l[:, [0, 2]], p_r[:, [0, 2]], atol=1e-5))
         self.assertTrue(np.allclose(p_l[:, 1], -p_r[:, 1], atol=1e-5))
         self.assertTrue(np.allclose(n_l[:, [0, 2]], n_r[:, [0, 2]], atol=1e-4))
         self.assertTrue(np.allclose(n_l[:, 1], -n_r[:, 1], atol=1e-4))
 
-        # Belly pad zones must mirror across y=0 cleanly
         z_l = pad_belly_zones(v12_left)
         z_r = pad_belly_zones(v12_right)
         for fn in v12_left.fingers[:3]:

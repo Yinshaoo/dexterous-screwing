@@ -37,7 +37,7 @@ from a32_knob_sim2real.sdk_v2 import (
     RIGHT_HAND_SDK2_LINKAGE_NOTE,
     SDK2_SAFE_LOWER_RAD_20,
     SDK2_SAFE_UPPER_RAD_20,
-    package_dual_hand_bundle,
+    update_dual_hand_bundle,
 )
 
 
@@ -747,20 +747,13 @@ def run_train(args: argparse.Namespace) -> None:
         if args.dual_bundle_root is not None:
             side = str(meta.get("hand_side", "left"))
             droot = Path(args.dual_bundle_root)
-            existing_left = droot / "left" if (droot / "left" / "deploy_config.json").is_file() else None
-            existing_right = droot / "right" if (droot / "right" / "deploy_config.json").is_file() else None
-            if side == "left":
-                existing_left = out_dir / "deploy_bundle"
-            else:
-                existing_right = out_dir / "deploy_bundle"
-            package_dual_hand_bundle(
+            update_dual_hand_bundle(
                 droot,
-                left_bundle_dir=existing_left,
-                right_bundle_dir=existing_right,
+                side=side,
+                bundle_dir=out_dir / "deploy_bundle",
                 hand_model=str(meta.get("hand_model", "A3.2_v1.2")),
                 screw_direction=str(meta.get("screw_direction", "cw_tighten")),
-                left_source_run=str(out_dir) if side == "left" else None,
-                right_source_run=str(out_dir) if side == "right" else None,
+                source_run=str(out_dir),
             )
             print(f"Updated dual-hand bundle manifest at {droot / 'dual_hand_manifest.json'}", flush=True)
         print("TRAINING COMPLETE!", flush=True)

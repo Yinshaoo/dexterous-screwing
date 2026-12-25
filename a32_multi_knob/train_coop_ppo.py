@@ -580,7 +580,9 @@ def run_train(args: argparse.Namespace) -> None:
     (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
     with tarfile.open(out / "source.tar.gz", "w:gz") as tar:
         for p in ("a32_multi_knob", "AGENTS.md"):
-            tar.add(REPO_ROOT / p, arcname=p, filter=lambda ti: None if "__pycache__" in ti.name else ti)
+            src = REPO_ROOT / p
+            if src.exists():
+                tar.add(src, arcname=p, filter=lambda ti: None if "__pycache__" in ti.name else ti)
     (out / "source.sha256").write_text(sha256_file(out / "source.tar.gz") + "\n")
     deps = sorted(f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions())
     (out / "requirements.lock.txt").write_text("\n".join(deps) + "\n")

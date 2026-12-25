@@ -12,9 +12,10 @@ from scipy.spatial.transform import Rotation
 
 from a32_knob_sim2real.env_sim2real import A32KnobSim2RealEnv
 from a32_knob_sim2real.gait_math import BASE_FREQ_HZ, BLEND_STEPS, eval_gait_knots
+from a32_knob_sim2real.hand_v12 import DEFAULT_DATA_ROOT
 
 
-DEFAULT_SCENE_DIR = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-knob-sim2real/scene")
+DEFAULT_SCENE_DIR = DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12" / "scene_left"
 
 
 def main() -> None:

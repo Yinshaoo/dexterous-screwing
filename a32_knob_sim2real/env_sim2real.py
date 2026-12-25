@@ -1,7 +1,7 @@
 """Native Newton 1.9 SolverMuJoCo fixed-wrist Sim-to-Real environment for A3.2 + 25 mm 6-Lobe Star Knob.
 
 Strict hardware-aligned physical contracts verified at startup and every step:
-  - Exact 20 actuators (`nu == 20`): ONLY the 20 A3.2 left-hand joints! ZERO wrist joints, ZERO wrist actuators!
+  - Exact 20 actuators (`nu == 20`): ONLY the 20 A3.2 hand joints (left or right)! ZERO wrist joints, ZERO wrist actuators!
   - Knob screw has NO actuators and NO external forces (`qfrc_applied == 0`, `xfrc_applied == 0`).
   - Zero contact gap (`rigid_gap = 0.0`), native MuJoCo elliptic contacts, hand self-collision enabled.
   - Per-finger 3D contact force vector & Euclidean norm `||F_i||_2` (stricter than normal-only force for <= 4 N!).

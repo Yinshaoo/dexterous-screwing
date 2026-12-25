@@ -5,7 +5,7 @@
 ## 核心设计原则
 - **真实接触物理**：螺丝刀为自由 6DoF 刚体，0 激活 weld，0 工具/螺丝执行器；保留原始 A3.2 URDF 网格、惯量、自碰撞与机械限位；手腕仅允许 1-DoF 纯轴向 `Z` 随动（严禁腕部偏航 `wrist_yaw`，静态 XY 安装误差完全由手指自适配）。
 - **周期参考 + 全回合残差控制**：从已验证的 55 周期参考轨迹（`24846`, `+4.05` 圈）提取 79 步标准周期参考；残差 PPO 从 `initial_seat` 第 0 步即介入控制（132D 非特权本体 + 掌心系三轴指尖触觉观测，20D 平滑手指关节残差 `±0.28 rad`），同时严格排除落座期转角不计入进度奖励，失败触发正向进度全额撤回。
-- **双环境隔离通信**：Newton 物理工作进程运行于 `/data/shared/yinsh/dexterous-screwing/platform-migration/env-ae4adf9-mjcf/bin/python`（Python 3.12 + Newton 1.9 + MuJoCo 4.1），SB3 PPO 学习器与 OSMesa 渲染运行于 `/data/shared/yinsh/dexterous-screwing/envs/rl/bin/python`（Python 3.10 + PyTorch 2.5.1 + SB3 2.7.0），全部计算在 `TenseiNode1` 经 Slurm 调度执行。
+- **双环境隔离通信**：Newton 物理工作进程运行于 `/data/shared/yinsh/dexterous-screwing/platform-migration/env-ae4adf9-mjcf/bin/python`（Python 3.12 + Newton 1.9 + MuJoCo 4.1），SB3 PPO 学习器与 OSMesa 渲染运行于 `/data/shared/yinsh/dexterous-screwing/envs/rl/bin/python`（Python 3.10 + PyTorch 2.5.1 + SB3 2.7.0），全部计算经 Slurm 调度执行。
 
 ## 目录结构
 
@@ -26,10 +26,10 @@
 | `run_residual_rl.sbatch` | 残差 PPO 基线、smoke、多核训练与独立审计 Slurm 提交脚本 |
 | `render_residual_videos.sbatch` | 残差对照视频与 50 s 扰动耐力视频一键 1.0x 渲染脚本 |
 
-## 复现命令（TenseiNode1 / Slurm）
+## 复现命令（Slurm）
 
 ```bash
-cd /home/yinsh/code/dexterous-screwing
+cd /path/to/dexterous-screwing
 
 # 1. PPO 更新与保存/恢复 smoke 校验（必跑前置）
 sbatch --cpus-per-task=16 --mem=48G --time=00:06:00 a32_ph2_screwdriver/run_residual_rl.sbatch \

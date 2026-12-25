@@ -24,9 +24,9 @@ N_ENVS="${N_ENVS:-34}"
 N_EVAL="${N_EVAL:-6}"
 TOTAL_STEPS="${TOTAL_STEPS:-6000000}"
 
-${DATA_ROOT}/envs/rl/bin/python -u -m a32_multi_knob.train_coop_ppo \
+"${DATA_ROOT}/envs/rl/bin/python" -u -m a32_multi_knob.train_coop_ppo \
   --mode train \
-  --scene-meta ${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json \
+  --scene-meta "${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json" \
   --out-dir "${DATA_ROOT}/platform-migration/a32-multi-knob/ppo-res-coop-${SLURM_JOB_ID}" \
   --n-envs "${N_ENVS}" \
   --n-eval-workers "${N_EVAL}" \

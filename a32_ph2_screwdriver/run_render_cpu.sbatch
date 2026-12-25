@@ -11,7 +11,7 @@ set -euo pipefail
 REPO_ROOT="${REPO_ROOT:-/home/yinsh/code/dexterous-screwing}"
 DATA_ROOT="${DATA_ROOT:-/data/shared/yinsh/dexterous-screwing}"
 test "$(hostname)" = TenseiNode1
-DATA=${DATA_ROOT}
+DATA="${DATA_ROOT}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa LIBGL_ALWAYS_SOFTWARE=1
 export LD_LIBRARY_PATH="$DATA/envs/osmesa-speed/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"

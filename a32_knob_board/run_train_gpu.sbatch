@@ -12,16 +12,16 @@
 set -euo pipefail
 REPO_ROOT="${REPO_ROOT:-/home/yinsh/code/dexterous-screwing}"
 DATA_ROOT="${DATA_ROOT:-/data/shared/yinsh/dexterous-screwing}"
-cd ${REPO_ROOT}
+cd "${REPO_ROOT}"
 export PYTHONPATH="${REPO_ROOT}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-knob-board/ppo-speed-${SLURM_JOB_ID}}"
 EXTRA_ARGS=("$@")
 
-${DATA_ROOT}/envs/rl/bin/python -u -m a32_knob_board.train_knob_ppo \
+"${DATA_ROOT}/envs/rl/bin/python" -u -m a32_knob_board.train_knob_ppo \
   --mode train \
-  --scene-meta ${DATA_ROOT}/platform-migration/a32-knob-board/scene/scene_meta.json \
+  --scene-meta "${DATA_ROOT}/platform-migration/a32-knob-board/scene/scene_meta.json" \
   --out-dir "$OUT_DIR" \
   --n-envs "${N_ENVS:-30}" \
   --total-timesteps "${TOTAL_TIMESTEPS:-12000000}" \

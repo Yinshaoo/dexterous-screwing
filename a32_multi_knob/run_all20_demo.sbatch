@@ -25,9 +25,9 @@ CKPT_DIR="${1:?Pass checkpoint directory as arg 1}"
 OUT_DIR="${DATA_ROOT}/platform-migration/a32-multi-knob/demo-all20-${SLURM_JOB_ID}"
 
 echo "=== 1. Independent 24-angle 360-deg High-Speed 3-Finger Coop Audit ==="
-${DATA_ROOT}/envs/rl/bin/python -u -m a32_multi_knob.train_coop_ppo \
+"${DATA_ROOT}/envs/rl/bin/python" -u -m a32_multi_knob.train_coop_ppo \
   --mode eval \
-  --scene-meta ${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json \
+  --scene-meta "${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json" \
   --checkpoint "${CKPT_DIR}" \
   --out-dir "${OUT_DIR}/audit_24angle" \
   --n-eval-workers 8 \
@@ -36,9 +36,9 @@ ${DATA_ROOT}/envs/rl/bin/python -u -m a32_multi_knob.train_coop_ppo \
   --device cpu
 
 echo "=== 2. Continuous ALL-20-KNOBS (4x5) Sequential Demo + Bit-Exact Open-Loop Replay ==="
-${DATA_ROOT}/envs/rl/bin/python -u -m a32_multi_knob.run_4knob_demo \
-  --demo-meta ${DATA_ROOT}/platform-migration/a32-multi-knob/scene/demo_all20_meta.json \
-  --train-meta ${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json \
+"${DATA_ROOT}/envs/rl/bin/python" -u -m a32_multi_knob.run_4knob_demo \
+  --demo-meta "${DATA_ROOT}/platform-migration/a32-multi-knob/scene/demo_all20_meta.json" \
+  --train-meta "${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json" \
   --checkpoint "${CKPT_DIR}" \
   --out-dir "${OUT_DIR}" \
   --goal-turns 12.0 \
@@ -50,8 +50,8 @@ ${DATA_ROOT}/envs/rl/bin/python -u -m a32_multi_knob.run_4knob_demo \
   --device cpu
 
 echo "=== 3. Rendering 1.0x Dual-View 1280x720 @ 25fps ALL-20-KNOBS Video ==="
-${DATA_ROOT}/envs/rl/bin/python -u -m a32_multi_knob.render_demo_video \
-  --scene-meta ${DATA_ROOT}/platform-migration/a32-multi-knob/scene/demo_all20_meta.json \
+"${DATA_ROOT}/envs/rl/bin/python" -u -m a32_multi_knob.render_demo_video \
+  --scene-meta "${DATA_ROOT}/platform-migration/a32-multi-knob/scene/demo_all20_meta.json" \
   --trace "${OUT_DIR}/demo_all20_trace.json" \
   --out-dir "${OUT_DIR}/video" \
   --out-name a32-multi-knob-4x5-all20-1x.mp4 \

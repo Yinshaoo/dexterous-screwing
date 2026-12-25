@@ -22,9 +22,9 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
 INIT_FROM="${1:-${DATA_ROOT}/platform-migration/a32-multi-knob/ppo-res-coop-30949}"
 
-${DATA_ROOT}/envs/rl/bin/python -u -m a32_multi_knob.train_coop_ppo \
+"${DATA_ROOT}/envs/rl/bin/python" -u -m a32_multi_knob.train_coop_ppo \
   --mode train \
-  --scene-meta ${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json \
+  --scene-meta "${DATA_ROOT}/platform-migration/a32-multi-knob/scene/train_scene_meta.json" \
   --out-dir "${DATA_ROOT}/platform-migration/a32-multi-knob/ppo-fast-${SLURM_JOB_ID}" \
   --init-from "${INIT_FROM}" \
   --n-envs 34 \

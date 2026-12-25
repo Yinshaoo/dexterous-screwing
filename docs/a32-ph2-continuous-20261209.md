@@ -39,7 +39,7 @@
   - 关闭刀头-螺丝接触 10 s 负对照：螺丝转角 `+1.40e-5 圈`（`0.005°`），最大槽口接触 `0`。
 
 ## 文件与产出
-- 代码目录：`/home/yinsh/code/dexterous-screwing/a32_ph2_screwdriver/`
+- 代码目录：[`a32_ph2_screwdriver/`](../a32_ph2_screwdriver/)
   - `prepare_ph2_assets.py`、`scene_ph2.py`、`env_ph2.py`、`cyclic_gait.py`、`verify_scene.py`、`run_continuous_ph2.py`、`render_ph2_video.py`、`run_cpu.sbatch`、`run_render_cpu.sbatch`
 - 资产清单：`/data/shared/yinsh/dexterous-screwing/assets/ph2_a32_stock/manifest.json`
 - 正式运行产出：`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-continuous-55c/`

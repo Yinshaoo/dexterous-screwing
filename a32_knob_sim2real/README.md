@@ -19,9 +19,11 @@ Direct-to-hardware **100% Fixed-Wrist, Pure-Proprioception, `≤ 4.0 N` Force-Sa
 
 ---
 
-## Independent 84-Episode Pure-NumPy Hardware Certification (`eval_sim2real.py`)
+## Independent 84-Episode Pure-NumPy Hardware Certification — `v0.4.0` (`tsensei_v3_2_20d_1204`, left hand)
 
-Evaluated strictly through the exported zero-dependency `Sim2RealKnobController` (`final_deploy_bundle`, `actor_policy_weights.npz` parity vs PyTorch `3.58e-7`, zero-privilege-leakage diff `0.0`):
+> **Status Note**: The certified `84 / 84` benchmark below is from Release **`v0.4.0`** (`tsensei_v3_2_20d_1204` left hand). Dedicated **`A3.2_v1.2` left and right** CW tightening policies under **SDK `2.0.0`** are pending certification once their training runs complete.
+
+Evaluated strictly through the exported zero-dependency `Sim2RealKnobController` (`eval_sim2real.py`, `final_deploy_bundle`, `actor_policy_weights.npz` parity vs PyTorch `3.58e-7`, zero-privilege-leakage diff `0.0`):
 
 | Held-Out Suite (Target `+9.0` Turns, Fixed Wrist) | Pass Rate | Mean Speed | Max-Finger `≤ 4.0 N` | Per-Finger `≤ 4.0 N` (T/I/M) | 3D Force `P50 / P90` | 3-Finger Min Torque Share | Zero-Board Episodes | Mean Infer Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -56,9 +58,9 @@ python3 -m a32_knob_sim2real.deploy_example \
 ```
 
 ### Physical Mounting & Controller Checklist Before Running on Real A3.2 Hand
-1. **Joint order**: Verify all 20 channels match `A32_LEFT_JOINT_ORDER` in `deploy_real_hand.py` (`thumb[0..3], index[4..7], middle[8..11], ring[12..15], little[16..19]`, radians, signs matching `tsensei_v3_2_20d_1204` left URDF).
+1. **Joint order & SDK `2.0.0` units/limits**: Verify all 20 channels match `A32_JOINT_ORDER` (`a3::Joint` 0..19) in `deploy_real_hand.py` (`thumb[0..3], index[4..7], middle[8..11], ring[12..15], little[16..19]`, signs matching `A3.2_v1.2` / `tsensei_v3_2_20d_1204` URDF). For **A3 C++ Control SDK `2.0.0`** (`A3HandApi::setJointAnglesDeg`), use `ctrl.step_sdk2_deg(q_meas_deg, qd_meas_deg_s)` which outputs float32 degrees clamped safely inside SDK `2.0.0` rotary limits (`ThumbRoll ≤ 119.75°`, `ThumbFlex ≤ 99.69°`, 4-finger yaw `±20.0°`); legacy radian callers may still use `ctrl.step(q_meas_rad, qd_meas_rad_s)`.
 2. **Compliant impedance / current cap**: Configure the A3.2 low-level servo gains to a gentle compliant profile (simulation baseline: `kp ≈ 3.5 Nm/rad`, `kd ≈ 0.14`, torque/current cap corresponding to `~0.34 Nm` / `≤ 4.0 N` fingertip force; bench-verify on a single finger against a kitchen/force scale before touching the knob!).
-3. **Pre-approach pose**: Command the hand to `ctrl.safe_release_target()` (`q_start`, giving `5.8–7.9 mm` radial clearance around the 25 mm knob), move the robot arm to the fixed nominal pose in `deploy_config.json` (`hand_position_in_knob_frame_m`, `hand_euler_xyz_deg`, or `+0.5 mm` Z safety bias), lock the arm brake, and start the 50 Hz `ctrl.step(q_meas, qd_meas)` loop!
+3. **Pre-approach pose**: Command the hand to `ctrl.safe_release_target_sdk2_deg()` (or `ctrl.safe_release_target()` in radians, giving `5.8–7.9 mm` radial clearance around the 25 mm knob), move the robot arm to the fixed nominal pose in `deploy_config.json` (`hand_position_in_knob_frame_m`, `hand_euler_xyz_deg`, or `+0.5 mm` Z safety bias), lock the arm brake, and start the 50 Hz `ctrl.step_sdk2_deg(...)` / `ctrl.step(...)` loop!
 
 ### Explicit Simulation Assumptions & Boundaries
 - Compliant PD gains, torque caps (`0.34 Nm`), slew limits (`5.0 rad/s`), surface friction, and M6 thread friction (`0.5–15 mNm`) are explicit simulation assumptions randomized broadly in DR — not factory-calibrated A3.2 motor parameters.
