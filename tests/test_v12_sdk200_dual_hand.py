@@ -20,7 +20,7 @@ from a32_knob_sim2real.hand_v12 import (
     pad_frames,
 )
 from a32_knob_sim2real.render_sim2real_video import camera_presets_for_side, resolve_hand_base_link
-from a32_knob_sim2real.train_sim2real_ppo import compute_eval_score
+from a32_knob_sim2real.train_sim2real_ppo import compute_eval_score, should_promote_to_dual_bundle
 from a32_knob_sim2real.sdk_v2 import (
     A3_HAND_MODEL_LEGACY,
     A3_HAND_MODEL_V12,
@@ -276,8 +276,7 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
             self.assertAlmostEqual(z_l[fn]["y_min_m"], -z_r[fn]["y_max_m"], places=6)
             self.assertAlmostEqual(z_l[fn]["y_max_m"], -z_r[fn]["y_min_m"], places=6)
 
-    def test_eval_score_tiered_ranking_and_bounded_board_penalty(self) -> None:
-        # Premature upd=008 (DR1 8/12 failing, board=0) MUST NOT beat upd=440 (12/12 passing, board=12N graze)
+    def test_eval_score_tiered_ranking_and_monotonic_board_penalty(self) -> None:
         nom_pass = {
             "pass_rate": 1.0, "mean_turns": 9.01, "mean_rpm": 70.0,
             "mean_pct_le_4N": 0.916, "mean_sub_pct_le_4N": 0.65, "mean_p90_f_n": 3.31,
@@ -288,31 +287,134 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
             "mean_pct_le_4N": 0.864, "mean_sub_pct_le_4N": 0.618, "mean_p90_f_n": 4.13,
             "max_board_n": 0.0, "mean_min_tau_share": 0.215, "mean_pad_frac": 0.95,
         }
-        dr_late_graze = {
-            "pass_rate": 1.0, "mean_turns": 9.01, "mean_rpm": 64.8,
-            "mean_pct_le_4N": 0.80, "mean_sub_pct_le_4N": 0.50, "mean_p90_f_n": 4.80,
-            "max_board_n": 27.51, "mean_min_tau_share": 0.24, "mean_pad_frac": 0.95,
+        dr_late_graze_10 = {
+            "pass_rate": 1.0, "mean_turns": 9.01, "mean_rpm": 50.0,
+            "mean_pct_le_4N": 0.82, "mean_sub_pct_le_4N": 0.50, "mean_p90_f_n": 4.60,
+            "max_board_n": 10.0, "mean_min_tau_share": 0.24, "mean_pad_frac": 0.95,
         }
-        dr_late_clean_board = {**dr_late_graze, "max_board_n": 0.0}
+        dr_late_graze_27 = {**dr_late_graze_10, "max_board_n": 27.51, "mean_rpm": 55.0}
+        dr_late_crash_100 = {**dr_late_graze_10, "max_board_n": 100.0, "mean_rpm": 55.0}
+        dr_late_clean_board = {**dr_late_graze_10, "max_board_n": 0.0}
+
+        # P1-1: Strict monotonicity above 9.05 N DR1 and 3.05 N NOM (100 N crash NEVER beats 10 N graze)
+        _, s_weak = compute_eval_score(nom_pass, dr_early_weak)
+        _, s_10 = compute_eval_score(nom_pass, dr_late_graze_10)
+        _, s_27 = compute_eval_score(nom_pass, dr_late_graze_27)
+        _, s_100 = compute_eval_score(nom_pass, dr_late_crash_100)
+        _, s_clean = compute_eval_score(nom_pass, dr_late_clean_board)
+        self.assertGreater(s_27, s_weak)
+        self.assertGreater(s_10, s_27)
+        self.assertGreater(s_27, s_100)
+        self.assertGreater(s_clean, s_10)
+
+        nom_4 = {**nom_pass, "max_board_n": 4.0}
+        nom_20 = {**nom_pass, "max_board_n": 20.0}
+        nom_80 = {**nom_pass, "max_board_n": 80.0}
+        _, sn4 = compute_eval_score(nom_4, dr_late_clean_board)
+        _, sn20 = compute_eval_score(nom_20, dr_late_clean_board)
+        _, sn80 = compute_eval_score(nom_80, dr_late_clean_board)
+        self.assertGreater(sn4, sn20)
+        self.assertGreater(sn20, sn80)
+
+        # P1-1: Unsafe 11/12 (65% <=4N, 100 N crash) MUST NOT outscore ultra-safe 10/12 (96% <=4N, 0 N board)
+        dr_unsafe_11 = {
+            "pass_rate": 11.0 / 12.0, "mean_turns": 8.9, "mean_rpm": 52.0,
+            "mean_pct_le_4N": 0.65, "mean_sub_pct_le_4N": 0.35, "mean_p90_f_n": 4.80,
+            "max_board_n": 100.0, "mean_min_tau_share": 0.20, "mean_pad_frac": 0.90,
+        }
+        dr_ultrasafe_10 = {
+            "pass_rate": 10.0 / 12.0, "mean_turns": 8.6, "mean_rpm": 45.0,
+            "mean_pct_le_4N": 0.96, "mean_sub_pct_le_4N": 0.85, "mean_p90_f_n": 2.90,
+            "max_board_n": 0.0, "mean_min_tau_share": 0.24, "mean_pad_frac": 0.97,
+        }
+        _, s_unsafe_11 = compute_eval_score(nom_pass, dr_unsafe_11)
+        _, s_safe_10 = compute_eval_score(nom_pass, dr_ultrasafe_10)
+        self.assertGreater(s_safe_10, s_unsafe_11)
+
+        # P1-1: 12/12 qualified strictly beats 11/12 qualified, and qualified enforces DR1 tau/pad floors
         nom_qual = {**nom_pass, "mean_pct_le_4N": 0.95, "mean_p90_f_n": 2.8}
-        dr_qual = {
-            "pass_rate": 1.0, "mean_turns": 9.01, "mean_rpm": 58.0,
-            "mean_pct_le_4N": 0.91, "mean_sub_pct_le_4N": 0.78, "mean_p90_f_n": 3.60,
+        dr_qual_12 = {
+            "pass_rate": 1.0, "mean_turns": 9.01, "mean_rpm": 55.0,
+            "mean_pct_le_4N": 0.90, "mean_sub_pct_le_4N": 0.75, "mean_p90_f_n": 3.50,
             "max_board_n": 0.0, "mean_min_tau_share": 0.25, "mean_pad_frac": 0.97,
         }
+        dr_qual_11 = {**dr_qual_12, "pass_rate": 11.0 / 12.0, "mean_pct_le_4N": 0.96, "mean_p90_f_n": 2.80}
+        dr_bad_tau = {**dr_qual_12, "mean_min_tau_share": 0.05}
+        q12, sq12 = compute_eval_score(nom_qual, dr_qual_12)
+        q11, sq11 = compute_eval_score(nom_qual, dr_qual_11)
+        q_bad_tau, _ = compute_eval_score(nom_qual, dr_bad_tau)
+        self.assertTrue(q12)
+        self.assertTrue(q11)
+        self.assertFalse(q_bad_tau)
+        self.assertGreater(sq12, sq11)
 
-        q_weak, s_weak = compute_eval_score(nom_pass, dr_early_weak)
-        q_graze, s_graze = compute_eval_score(nom_pass, dr_late_graze)
-        q_clean, s_clean = compute_eval_score(nom_pass, dr_late_clean_board)
-        q_qual, s_qual = compute_eval_score(nom_qual, dr_qual)
+    def test_polish_promotion_guard_and_sbatch_preflight(self) -> None:
+        # P1-2: --only-promote-qualified blocks overwriting live bundle when unqualified
+        self.assertFalse(should_promote_to_dual_bundle(best_qualified=False, only_promote_qualified=True))
+        self.assertTrue(should_promote_to_dual_bundle(best_qualified=True, only_promote_qualified=True))
+        self.assertTrue(should_promote_to_dual_bundle(best_qualified=False, only_promote_qualified=False))
 
-        self.assertFalse(q_weak)
-        self.assertFalse(q_graze)
-        self.assertFalse(q_clean)
-        self.assertTrue(q_qual)
-        self.assertGreater(s_graze, s_weak)
-        self.assertGreater(s_clean, s_graze)
-        self.assertGreater(s_qual, s_clean)
+        # P1-2 & P2-1: polish sbatch isolates candidate bundle, sets --only-promote-qualified,
+        # handles local SLURM_JOB_ID fallback, and fails fast on explicit missing INIT_PREFIX
+        sbatch = Path(__file__).resolve().parents[1] / "a32_knob_sim2real" / "run_polish_gpu.sbatch"
+        txt = sbatch.read_text(encoding="utf-8")
+        self.assertIn("dual_deploy_bundle_candidate", txt)
+        self.assertIn("--only-promote-qualified", txt)
+        self.assertIn("${SLURM_JOB_ID:-local}", txt)
+        self.assertIn("INIT_PREFIX_EXPLICIT", txt)
+
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            (tdir / "latest_model.zip").write_bytes(b"x")
+            (tdir / "latest_vecnorm.pkl").write_bytes(b"y")
+            res = subprocess.run(
+                ["bash", str(sbatch)],
+                env={"PATH": "/usr/bin:/bin", "INIT_DIR": str(tdir), "INIT_PREFIX": "best"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Missing Stage-1 polish seed checkpoint", res.stderr)
+
+    def test_deploy_strict_sdk2_rejects_sdk1_and_invalid_dry_run_args(self) -> None:
+        # P2-2: zero SDK 1.x fallback + require_v12 enforcement + seconds <= 0 guard
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "bundle_sdk1"
+            bdir.mkdir()
+            np.savez(
+                bdir / "actor_policy_weights.npz",
+                policy_obs_dim=np.array(197), act_dim=np.array(13),
+                obs_mean=np.zeros(197), obs_var=np.ones(197), obs_eps=np.array(1e-8), clip_obs=np.array(10.0),
+                w0=np.zeros((256, 197)), b0=np.zeros(256), ln0_w=np.ones(256), ln0_b=np.zeros(256), ln0_eps=np.array(1e-5),
+                w1=np.zeros((256, 256)), b1=np.zeros(256), ln1_w=np.ones(256), ln1_b=np.zeros(256), ln1_eps=np.array(1e-5),
+                w_out=np.zeros((13, 256)), b_out=np.zeros(13),
+            )
+            base_cfg = {
+                "hand_model": A3_HAND_MODEL_V12,
+                "hand_side": "left",
+                "sdk_version": "1.2.0",
+                "screw_direction": "cw_tighten",
+                "gait_knots_12": np.zeros((4, 12)).tolist(),
+                "start_qpos_rad": np.zeros(20).tolist(),
+                "urdf_lower_20": np.zeros(20).tolist(),
+                "urdf_upper_20": np.ones(20).tolist(),
+                "policy_lower_12": np.zeros(12).tolist(),
+                "policy_upper_12": np.ones(12).tolist(),
+            }
+            (bdir / "deploy_config.json").write_text(json.dumps(base_cfg))
+            with self.assertRaises(ValueError):
+                Sim2RealKnobController(bdir)
+
+            # Valid SDK 2.0.0 with legacy hand_model must fail when require_v12=True, and seconds <= 0 must raise ValueError
+            base_cfg["sdk_version"] = "2.0.0"
+            base_cfg["hand_model"] = A3_HAND_MODEL_LEGACY
+            (bdir / "deploy_config.json").write_text(json.dumps(base_cfg))
+            with self.assertRaises(ValueError):
+                run_sdk2_dry_run(bdir, require_v12=True, seconds=1.0)
+            with self.assertRaises(ValueError):
+                run_sdk2_dry_run(bdir, require_v12=False, seconds=0.0)
 
     def test_v12_dual_bundle_sdk2_dry_run_left_and_right(self) -> None:
         dual = DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12" / "dual_deploy_bundle"

@@ -13,9 +13,11 @@ zero legacy SDK 1.x fallback):
     left-hand mechanism parameters; verify right-hand slot/linkage calibration against device delivery config
     before energizing physical right-hand hardware.
   - **Optional SDK 2.0.0 `TouchSlot` tactile roadmap**: the current 197D pure-proprioception policy requires ZERO
-    tactile sensors; future tactile-feedback policies can optionally subscribe to SDK 2.0.0
-    `TelemetrySnapshot::touch[0..kTouchSlotNum-1]` (`kTouchSlotNum = 6`, Force mode `0x21` / Combined normal+shear
-    mode `0x22`) without changing the 20D `setJointAnglesDeg` actuator command path.
+    tactile sensors; future tactile-feedback policies can optionally subscribe to SDK 2.0.0 skin tactile telemetry
+    via `A3HandApi::touch()` / `kFunTouchData (0x04)` / `zeroTouch()` reading `TelemetrySnapshot::touch[0..kTouchSlotNum-1]`
+    (`kTouchSlotNum = 6`, Force mode `0x21` / Combined normal+shear mode `0x22`) without changing the 20D
+    `setJointAnglesDeg` actuator command path. Do **NOT** confuse skin tactile `TouchSlot` telemetry with
+    `setTouchIqFeed` / `TouchIqFeed` (motor touch-key IQ current feedforward, CAN `0x212`, not tactile skin).
 
 Hardware Interface:
   - Inputs at 50 Hz (`dt = 0.02 s`):
@@ -362,7 +364,9 @@ def run_sdk2_dry_run(
     qd_deg = np.zeros(20, dtype=np.float64)
     ctrl.reset_sdk2_deg(q_deg)
 
-    n_steps = int(round(seconds / CONTROL_DT))
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        raise ValueError(f"seconds must be a finite positive duration, got {seconds!r}")
+    n_steps = max(1, int(round(seconds / CONTROL_DT)))
     infer_us = []
     max_slew_rad_s = 0.0
     prev_cmd_rad = np.deg2rad(q_deg)
@@ -403,10 +407,16 @@ def run_sdk2_dry_run(
             stall_triggered = True
             break
 
+    if not stall_triggered:
+        raise RuntimeError("Bottom-out stall detector failed to trigger during frozen-encoder self-test")
+
     q_rel_deg = ctrl.safe_release_target_sdk2_deg()
-    assert q_rel_deg.shape == (20,) and q_rel_deg.dtype == np.float32
-    assert not sdk2_rotary_violations(np.deg2rad(q_rel_deg.astype(np.float64)))
-    assert rotary_violations == 0
+    if q_rel_deg.shape != (20,) or q_rel_deg.dtype != np.float32:
+        raise RuntimeError(f"Invalid safe_release_target_sdk2_deg shape/dtype: {q_rel_deg.shape}, {q_rel_deg.dtype}")
+    if sdk2_rotary_violations(np.deg2rad(q_rel_deg.astype(np.float64))):
+        raise RuntimeError("safe_release_target_sdk2_deg violated SDK 2.0.0 rotary limits")
+    if rotary_violations != 0:
+        raise RuntimeError(f"Dry-run observed {rotary_violations} SDK 2.0.0 rotary limit violation(s)")
 
     return {
         "bundle_dir": str(ctrl.bundle_dir),

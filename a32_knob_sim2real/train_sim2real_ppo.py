@@ -400,25 +400,46 @@ def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal
 
 
 def compute_eval_score(ev_nom: dict[str, Any], ev_dr1: dict[str, Any]) -> tuple[bool, float]:
-    """Compute `(qualified, score)` for checkpoint selection without letting single-episode board spikes
-    rank an early failing (`<91%` DR1) checkpoint above a strong `12/12` DR1-passing checkpoint."""
-    passing_tier = ev_nom["pass_rate"] >= 0.99 and ev_dr1["pass_rate"] >= 0.91
+    """Compute `(qualified, score)` for checkpoint selection with strictly monotonic sublinear board penalties.
+
+    Guarantees:
+      - Full `+500` passing tier requires `12/12` NOM & `12/12` DR1 with compliant board forces (`<0.2N / <0.5N`).
+      - Unsafe `11/12` high-board policies never receive the `+500` tier bonus and cannot outscore safer policies.
+      - Board penalties remain strictly monotonic above `9.05 N` DR1 / `3.05 N` NOM via a logarithmic tail so a
+        `100 N` board crash strictly scores lower than a `10 N` graze.
+      - `qualified` requires balanced 3-finger torque share and pad contact purity on BOTH NOM and DR1.
+    """
+    full_pass_nom = ev_nom["pass_rate"] >= 0.99
+    full_pass_dr1 = ev_dr1["pass_rate"] >= 0.99
+    full_pass_safe = (
+        full_pass_nom
+        and full_pass_dr1
+        and float(ev_nom["max_board_n"]) < 0.2
+        and float(ev_dr1["max_board_n"]) < 0.5
+    )
+    full_pass_any = full_pass_nom and full_pass_dr1 and float(ev_nom["max_board_n"]) < 1.0
     qualified = (
-        passing_tier
+        full_pass_nom
+        and ev_dr1["pass_rate"] >= 0.91
         and ev_nom["mean_pct_le_4N"] >= 0.92
         and ev_dr1["mean_pct_le_4N"] >= 0.88
         and ev_nom["mean_p90_f_n"] <= 3.9
         and ev_dr1["mean_p90_f_n"] <= 4.1
-        and ev_nom["max_board_n"] < 0.2
-        and ev_dr1["max_board_n"] < 0.5
+        and float(ev_nom["max_board_n"]) < 0.2
+        and float(ev_dr1["max_board_n"]) < 0.5
         and ev_nom["mean_min_tau_share"] >= 0.16
         and ev_nom["mean_pad_frac"] >= 0.85
+        and float(ev_dr1.get("mean_min_tau_share", 0.0)) >= 0.14
+        and float(ev_dr1.get("mean_pad_frac", 0.0)) >= 0.80
     )
-    board_pen_dr1 = min(180.0, 20.0 * max(0.0, float(ev_dr1["max_board_n"]) - 0.05))
-    board_pen_nom = min(120.0, 40.0 * max(0.0, float(ev_nom["max_board_n"]) - 0.05))
+    x_dr = max(0.0, float(ev_dr1["max_board_n"]) - 0.05)
+    x_nom = max(0.0, float(ev_nom["max_board_n"]) - 0.05)
+    board_pen_dr1 = min(140.0, 20.0 * x_dr) + 25.0 * math.log1p(max(0.0, x_dr - 7.0))
+    board_pen_nom = min(90.0, 40.0 * x_nom) + 25.0 * math.log1p(max(0.0, x_nom - 2.25))
+    tier_bonus = 500.0 if full_pass_safe else (250.0 if full_pass_any else 0.0)
     score = (
         (1000.0 if qualified else 0.0)
-        + (500.0 if passing_tier else 0.0)
+        + tier_bonus
         + 260.0 * ev_dr1["pass_rate"]
         + 120.0 * ev_nom["pass_rate"]
         + 18.0 * ev_dr1["mean_turns"]
@@ -432,6 +453,11 @@ def compute_eval_score(ev_nom: dict[str, Any], ev_dr1: dict[str, Any]) -> tuple[
         - board_pen_nom
     )
     return qualified, float(score)
+
+
+def should_promote_to_dual_bundle(*, best_qualified: bool, only_promote_qualified: bool) -> bool:
+    """Return True iff the run is allowed to update `dual_bundle_root`."""
+    return (not only_promote_qualified) or bool(best_qualified)
 
 
 class Sim2RealCurriculumCallback(BaseCallback):
@@ -756,17 +782,27 @@ def run_train(args: argparse.Namespace) -> None:
             export_deploy_actor(model, vecnorm, out_dir / "deploy_bundle")
             write_deploy_config(meta, gait_ref, out_dir / "deploy_bundle", goal_turns=args.goal_turns)
         if args.dual_bundle_root is not None:
-            side = str(meta.get("hand_side", "left"))
-            droot = Path(args.dual_bundle_root)
-            update_dual_hand_bundle(
-                droot,
-                side=side,
-                bundle_dir=out_dir / "deploy_bundle",
-                hand_model=str(meta.get("hand_model", "A3.2_v1.2")),
-                screw_direction=str(meta.get("screw_direction", "cw_tighten")),
-                source_run=str(out_dir),
-            )
-            print(f"Updated dual-hand bundle manifest at {droot / 'dual_hand_manifest.json'}", flush=True)
+            if should_promote_to_dual_bundle(
+                best_qualified=cb.best_qualified,
+                only_promote_qualified=args.only_promote_qualified,
+            ):
+                side = str(meta.get("hand_side", "left"))
+                droot = Path(args.dual_bundle_root)
+                update_dual_hand_bundle(
+                    droot,
+                    side=side,
+                    bundle_dir=out_dir / "deploy_bundle",
+                    hand_model=str(meta.get("hand_model", "A3.2_v1.2")),
+                    screw_direction=str(meta.get("screw_direction", "cw_tighten")),
+                    source_run=str(out_dir),
+                )
+                print(f"Updated dual-hand bundle manifest at {droot / 'dual_hand_manifest.json'}", flush=True)
+            else:
+                print(
+                    f"Skipping dual-hand bundle promotion at {args.dual_bundle_root} "
+                    f"(best_qualified={cb.best_qualified}, --only-promote-qualified enabled).",
+                    flush=True,
+                )
         print("TRAINING COMPLETE!", flush=True)
     finally:
         for w in eval_workers:
@@ -790,6 +826,11 @@ def main() -> None:
     p.add_argument("--init-model", type=Path, default=None)
     p.add_argument("--init-vecnorm", type=Path, default=None)
     p.add_argument("--dual-bundle-root", type=Path, default=None)
+    p.add_argument(
+        "--only-promote-qualified",
+        action="store_true",
+        help="Only update --dual-bundle-root if the run achieved best_qualified=True (protects live bundles).",
+    )
     args = p.parse_args()
     if args.mode == "smoke":
         run_smoke(args)
