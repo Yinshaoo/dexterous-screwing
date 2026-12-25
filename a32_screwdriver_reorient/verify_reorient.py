@@ -9,8 +9,9 @@ Verifies on BOTH `left` and `right` `A3.2_v1.2` hands:
      with true CoM kinetic energy (`d.cvel`) bounded and zero NaN.
   3. 200-sample random valid-q self-collision sweep confirming 0 knuckle-carrier false collisions (`palm_link` vs
      `thumb_metacarpal_link` & 4 proximal phalanges).
-  4. CoM DR `[115, 145] mm` + tabletop yaw/XY pose DR reset clearance sweep (zero initial hand-tool/hand-table contact).
-  5. Stage 1 bounded wrist lift (`dz = +250 mm`, `pitch = +36 deg`) height continuity against `scene_stage2_fixed.xml`
+  4. CoM DR `[110, 150] mm` + multi-size tool geometry DR + tabletop yaw/XY pose DR reset clearance sweep (zero initial
+     hand-tool/hand-table contact across 7 OOD/in-dist buckets on left & right).
+  5. Stage 1 bounded wrist lift (`dz = +265 mm`, `pitch = +36 deg`) height continuity against `scene_stage2_fixed.xml`
      and lifted 4-finger mean distal pad Z `>= 200 mm`, plus Stage 2 frozen-wrist check and open-loop exact replay.
   6. Distinct Stage 2 contact-free reset audit vs. contact-present belly-pad handoff audit (`require_contact=True`),
      strict `SDK 2.0.0` `rad_to_sdk2_deg(strict=True)` float32 round-trip, and non-mirroring chirality guard.
@@ -168,13 +169,20 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
         for _ in range(100):  # 2.0 s @ 50 Hz
             obs = env_s12.step(env_s12.open_q, wrist_target_2d=np.array([0.24, 0.0]), stage=1)
             max_ht_con = max(max_ht_con, int(obs["hand_tool_contacts"]))
-            max_ke = max(max_ke, float(obs["tool_kinetic_energy_j"]))
+            ke_val = float(obs["tool_kinetic_energy_j"])
+            if not math.isfinite(ke_val):
+                all_fin = False
+            elif ke_val > max_ke:
+                max_ke = ke_val
             all_fin = all_fin and bool(obs["all_finite"])
         settled_tilt = float(obs["horiz_tilt_deg"])
         tip_z_mm = float(obs["blade_tip_z_m"] * 1000.0)
         final_ke = float(obs["tool_kinetic_energy_j"])
         passed = bool(
             all_fin
+            and math.isfinite(settled_tilt)
+            and math.isfinite(tip_z_mm)
+            and math.isfinite(final_ke)
             and max_ht_con == 0
             and int(obs["tool_table_contacts"]) > 0
             and tilt_lo <= settled_tilt <= tilt_hi
@@ -203,7 +211,11 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
     obs_s2_drop = obs_s2_0
     for _ in range(75):  # 1.5 s @ 50 Hz
         obs_s2_drop = env_s2.step(env_s2.open_q, stage=2)
-        max_s2_ke = max(max_s2_ke, float(obs_s2_drop["tool_kinetic_energy_j"]))
+        ke_s2 = float(obs_s2_drop["tool_kinetic_energy_j"])
+        if not math.isfinite(ke_s2):
+            all_fin_s2 = False
+        elif ke_s2 > max_s2_ke:
+            max_s2_ke = ke_s2
         all_fin_s2 = all_fin_s2 and bool(obs_s2_drop["all_finite"])
         if int(obs_s2_drop["tool_table_contacts"]) > 0:
             ever_hit_table = True
@@ -215,7 +227,14 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
         "ever_hit_table": ever_hit_table,
         "max_kinetic_energy_j": round(max_s2_ke, 6),
         "all_finite": all_fin_s2,
-        "pass": bool(all_fin_s2 and ever_hit_table and (init_tip_z_mm - final_tip_z_mm) > 50.0 and final_tip_z_mm < 25.0),
+        "pass": bool(
+            all_fin_s2
+            and math.isfinite(init_tip_z_mm)
+            and math.isfinite(final_tip_z_mm)
+            and ever_hit_table
+            and (init_tip_z_mm - final_tip_z_mm) > 50.0
+            and final_tip_z_mm < 25.0
+        ),
     }
     report["negative_controls"] = neg_controls
 
@@ -283,7 +302,11 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
             blade_mu_scale=b_mu,
             zero_hand_torque=True,
         )
-        s1_zero_pen = bool(int(obs_b1["hand_tool_contacts"]) == 0 and int(obs_b1["hand_table_contacts"]) == 0)
+        s1_zero_pen = bool(
+            bool(obs_b1["all_finite"])
+            and int(obs_b1["hand_tool_contacts"]) == 0
+            and int(obs_b1["hand_table_contacts"]) == 0
+        )
         # Settle tool on table with hand parked clear
         env_s12.reset(
             hand_q=env_s12.open_q,
@@ -302,13 +325,19 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
         obs_settle = obs_b1
         for _ in range(50):  # 1.0 s settling
             obs_settle = env_s12.step(env_s12.open_q, wrist_target_2d=np.array([0.26, 0.0]), stage=1)
-            max_ke_b = max(max_ke_b, float(obs_settle["tool_kinetic_energy_j"]))
+            ke_b = float(obs_settle["tool_kinetic_energy_j"])
+            if not math.isfinite(ke_b):
+                fin_b = False
+            elif ke_b > max_ke_b:
+                max_ke_b = ke_b
             fin_b = fin_b and bool(obs_settle["all_finite"])
-        s1_stable = bool(fin_b and int(obs_settle["tool_table_contacts"]) > 0 and max_ke_b < 0.08)
+        s1_tilt = float(obs_settle["horiz_tilt_deg"])
+        s1_stable = bool(fin_b and math.isfinite(s1_tilt) and int(obs_settle["tool_table_contacts"]) > 0 and max_ke_b < 0.08)
 
         # Stage 2 fixed-wrist tilted clearance (-65, 0, +65 deg) + vertical blade-tip clearance >= 40 mm
         s2_max_ht = 0
-        s2_min_tip_z_mm = 999.0
+        s2_min_tip_z_mm = float("inf")
+        s2_all_finite = True
         for tilt_deg in (-65.0, 0.0, 65.0):
             rot_t = Rotation.from_euler("y", math.radians(tilt_deg))
             t_pos = s2_waist_world - rot_t.apply(np.array([0.0, 0.0, geom.waist_z_m], dtype=np.float64))
@@ -322,20 +351,31 @@ def _verify_side(out_dir: Path, side: str, data_root: Path) -> dict[str, Any]:
                 handle_mu_scale=h_mu,
                 blade_mu_scale=b_mu,
             )
+            tip_mm = float(obs_b2["blade_tip_z_m"] * 1000.0)
+            s2_all_finite = s2_all_finite and bool(obs_b2["all_finite"]) and math.isfinite(tip_mm)
             s2_max_ht = max(s2_max_ht, int(obs_b2["hand_tool_contacts"]))
-            s2_min_tip_z_mm = min(s2_min_tip_z_mm, float(obs_b2["blade_tip_z_m"] * 1000.0))
+            if math.isfinite(tip_mm) and tip_mm < s2_min_tip_z_mm:
+                s2_min_tip_z_mm = tip_mm
 
-        passed_b = bool(s1_zero_pen and s1_stable and s2_max_ht == 0 and s2_min_tip_z_mm >= 40.0)
+        passed_b = bool(
+            s1_zero_pen
+            and s1_stable
+            and s2_all_finite
+            and math.isfinite(s2_min_tip_z_mm)
+            and s2_max_ht == 0
+            and s2_min_tip_z_mm >= 40.0
+        )
         bucket_rows[bname] = {
             "category": bspec["category"],
             "geom": geom.to_dict(),
             "mass_kg": mass_kg,
             "com_z_mm": round(com_z_m * 1000.0, 2),
             "stage1_zero_penetration": s1_zero_pen,
-            "stage1_settled_tilt_deg": round(float(obs_settle["horiz_tilt_deg"]), 2),
+            "stage1_settled_tilt_deg": round(s1_tilt, 2),
             "stage1_table_stable": s1_stable,
+            "stage2_all_finite": s2_all_finite,
             "stage2_max_init_hand_tool_contacts": s2_max_ht,
-            "stage2_min_blade_tip_z_mm": round(s2_min_tip_z_mm, 2),
+            "stage2_min_blade_tip_z_mm": round(s2_min_tip_z_mm, 2) if math.isfinite(s2_min_tip_z_mm) else None,
             "pass": passed_b,
         }
     report["multi_size_dr_eval_buckets"] = {

@@ -128,7 +128,10 @@ class ToolGeometrySpec:
 
     def __post_init__(self) -> None:
         for fname in ("handle_diam_scale", "handle_len_scale", "blade_diam_scale", "blade_len_scale"):
-            val = float(getattr(self, fname))
+            raw = getattr(self, fname)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise TypeError(f"Invalid {fname}={raw!r} ({type(raw).__name__}); expected finite non-bool number")
+            val = float(raw)
             if not math.isfinite(val) or val <= 0.1 or val > 3.0:
                 raise ValueError(f"Invalid {fname}={val!r}; must be finite in (0.1, 3.0]")
 
@@ -537,7 +540,8 @@ def _write_scene_xml(
     if include_stage1_wrist:
         ws = cfg["stage1_wrist"]
         mount = world.find(f"body[@name='{hand.base}']")
-        assert mount is not None
+        if mount is None:
+            raise RuntimeError(f"Hand base body {hand.base!r} missing from MJCF worldbody")
         world.remove(mount)
         origin = mount.attrib.pop("pos")
         # Project local Y-axis into horizontal XY plane (`z = 0`) so wrist_pitch has strictly zero world-Z yaw coupling.
@@ -1433,6 +1437,8 @@ class ReorientPhysicsEnv:
         wrist_target_2d: np.ndarray | None = None,
         stage: int = 1,
     ) -> dict[str, Any]:
+        if isinstance(stage, bool) or stage not in (1, 2):
+            raise ValueError(f"Invalid stage={stage!r}; expected integer 1 or 2")
         # Strictly enforce SDK 2.0.0 safe rotary clamping before actuation.
         q_safe = clamp_rad_for_sdk2(q20_rad, urdf_lo20=self.hand.limits[:, 0], urdf_hi20=self.hand.limits[:, 1])
         _ = rad_to_sdk2_deg(q_safe, strict=True)

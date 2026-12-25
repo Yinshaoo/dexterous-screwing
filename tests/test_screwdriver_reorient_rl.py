@@ -18,14 +18,18 @@ Covers:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import gymnasium as gym
 import numpy as np
+import torch
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
@@ -43,9 +47,11 @@ from a32_knob_sim2real.sdk_v2 import (
 from a32_screwdriver_reorient.deploy_real_reorient import (
     HardwareContractError,
     ModalityMismatchError,
+    PureNumpyReorientActorDeploy,
     SDK2TouchSlotHook,
     SafetyAbortError,
     Sim2RealReorientController,
+    resolve_reorient_bundle_dir,
     run_deploy,
 )
 from a32_screwdriver_reorient.env_reorient import (
@@ -72,7 +78,9 @@ from a32_screwdriver_reorient.scene_reorient import (
 )
 from a32_screwdriver_reorient.train_reorient_ppo import (
     BinaryReorientClient,
+    NewtonReorientVecEnv,
     ReorientAsymmetricActorCriticPolicy,
+    check_publish_qualification,
     export_reorient_deploy_actor,
     run_smoke,
     update_2x2_modality_manifest,
@@ -83,7 +91,7 @@ from a32_screwdriver_reorient.train_reorient_ppo import (
 
 
 class _DummyReorientGymEnv(gym.Env):
-    """Lightweight CPU Gymnasium stub matching Demo 1 `(196,)` obs / `(20,)` act shapes."""
+    """Lightweight CPU Gymnasium stub matching Demo 1 `(204,)` no_tactile obs / `(20,)` act shapes."""
 
     def __init__(self, seed: int = 0):
         super().__init__()
@@ -467,28 +475,31 @@ class TestScrewdriverReorientRL(unittest.TestCase):
             s_left = Path(tmp) / "scene_left"
             build_reorient_scene(s_left, hand_side="left", include_stage1_wrist=True, data_root=DEFAULT_DATA_ROOT)
 
-            cli = BinaryReorientClient(
-                s_left / "scene_meta.json",
-                stage_mode="full",
-                obs_modality=OBS_MODALITY_NO_TACTILE,
-                dr_level=0.0,
-            )
-            try:
-                cli.set_eval_bucket("ood_small")
-                cli.send_reset(seed=777)
-                obs_small = cli.recv_reset()
+            for mod in (OBS_MODALITY_NO_TACTILE, OBS_MODALITY_WITH_TACTILE):
+                pdim, _, _ = obs_dims_for_modality(mod)
+                cli = BinaryReorientClient(
+                    s_left / "scene_meta.json",
+                    stage_mode="full",
+                    obs_modality=mod,
+                    dr_level=0.0,
+                )
+                try:
+                    cli.set_eval_bucket("ood_small")
+                    cli.send_reset(seed=777)
+                    obs_small = cli.recv_reset()
 
-                cli.set_eval_bucket("ood_large")
-                cli.send_reset(seed=777)
-                obs_large = cli.recv_reset()
+                    cli.set_eval_bucket("ood_large")
+                    cli.send_reset(seed=777)
+                    obs_large = cli.recv_reset()
 
-                # At collision-free reset, Actor pure-proprioception obs[:148] MUST be strictly blind to tool size!
-                np.testing.assert_allclose(obs_small[:POLICY_OBS_DIM], obs_large[:POLICY_OBS_DIM], atol=0.0)
-                # Critic privileged obs[148:] MUST observe the distinct tool geometry / mass / CoM!
-                priv_diff = float(np.max(np.abs(obs_small[POLICY_OBS_DIM:] - obs_large[POLICY_OBS_DIM:])))
-                self.assertGreater(priv_diff, 0.5)
-            finally:
-                cli.close()
+                    self.assertTrue(np.isfinite(obs_small).all() and np.isfinite(obs_large).all())
+                    # At collision-free reset, Actor obs[:pdim] MUST be strictly blind to tool size in BOTH modalities!
+                    np.testing.assert_allclose(obs_small[:pdim], obs_large[:pdim], atol=0.0, equal_nan=False)
+                    # Critic privileged obs[pdim:] MUST observe the distinct tool geometry / mass / CoM!
+                    priv_diff = float(np.max(np.abs(obs_small[pdim:] - obs_large[pdim:])))
+                    self.assertGreater(priv_diff, 0.5)
+                finally:
+                    cli.close()
 
     def test_2x2_smoke_manifest_deploy_dry_run_and_safety_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -591,7 +602,7 @@ class TestScrewdriverReorientRL(unittest.TestCase):
             # (c) Legacy 1204 hand_model rejected (zero legacy fallback!)
             bad_legacy = tmp_dir / "bad_legacy"
             bad_legacy.mkdir()
-            for fn in ("actor_policy_weights.npz", "deploy_config.json"):
+            for fn in ("actor_policy_weights.npz", "deploy_config.json", "export_manifest.json"):
                 (bad_legacy / fn).write_bytes((smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)] / fn).read_bytes())
             cfg_bad = json.loads((bad_legacy / "deploy_config.json").read_text())
             cfg_bad["hand_model"] = "tsensei_v3_2_20d_1204"
@@ -608,7 +619,7 @@ class TestScrewdriverReorientRL(unittest.TestCase):
                     ack_right_hand_linkage=False,
                 )
 
-            # 5. Runtime safety gates: wrist_yaw abort, E-stop, over-torque, tracking-error, over-force tactile!
+            # 5. Runtime safety gates: wrist_yaw abort (+ P1-1 E-stop latch!), E-stop, over-torque, tracking-error, over-force!
             ctrl = Sim2RealReorientController(
                 smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)],
                 hand_side="left",
@@ -618,13 +629,17 @@ class TestScrewdriverReorientRL(unittest.TestCase):
                 dry_run=True,
             )
             q0 = ctrl.open_q.copy()
-            # (a) Non-zero wrist_yaw -> immediate SafetyAbortError
+            # (a) P1-1: Non-zero wrist_yaw -> immediate SafetyAbortError AND latches estop_latched=True!
             with self.assertRaises(SafetyAbortError):
                 ctrl.step(q0, wrist_meas_2d=np.array([0.055, 0.0]), wrist_yaw_rad=0.05)
+            self.assertTrue(ctrl.estop_latched)
+            with self.assertRaises(SafetyAbortError):
+                ctrl.step(q0, wrist_meas_2d=np.array([0.055, 0.0]), wrist_yaw_rad=0.0)
             # (b) Over-torque -> immediate SafetyAbortError
             ctrl.reset(q0)
             with self.assertRaises(SafetyAbortError):
                 ctrl.step(q0, joint_torque_nm=np.full(20, 0.60))
+            self.assertTrue(ctrl.estop_latched)
             # (c) E-stop latch -> SafetyAbortError
             ctrl.reset(q0)
             ctrl.trigger_estop("test_estop")
@@ -651,6 +666,223 @@ class TestScrewdriverReorientRL(unittest.TestCase):
             )
             with self.assertRaises(SafetyAbortError):
                 ctrl_t.step(ctrl_t.open_q)
+            self.assertTrue(ctrl_t.estop_latched)
+
+            # (f) P1-2: Custom tactile hook returning NaN on a valid slot MUST trigger E-stop (never NaN > thr == False!)
+            class _NanValidHook:
+                def poll(self):
+                    return np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0]), np.zeros(6), np.ones(6), {"tactile_available": True}
+
+            ctrl_nan = Sim2RealReorientController(
+                smoke_bundles[("left", OBS_MODALITY_WITH_TACTILE)],
+                hand_side="left",
+                obs_modality=OBS_MODALITY_WITH_TACTILE,
+                tactile_mode="monitor",
+                tactile_hook=_NanValidHook(),  # type: ignore[arg-type]
+                startup_ramp_s=0.0,
+                dry_run=True,
+            )
+            with self.assertRaises(SafetyAbortError):
+                ctrl_nan.step(ctrl_nan.open_q)
+            self.assertTrue(ctrl_nan.estop_latched)
+
+            # (g) P1-3: Missing export_manifest.json or boolean zero_priv_leakage_diff: false MUST be rejected!
+            no_em = tmp_dir / "no_export_manifest"
+            shutil.copytree(smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)], no_em)
+            (no_em / "export_manifest.json").unlink()
+            with self.assertRaises(FileNotFoundError):
+                resolve_reorient_bundle_dir(no_em, hand_side="left")
+
+            bool_em = tmp_dir / "bool_leakage"
+            shutil.copytree(smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)], bool_em)
+            em_data = json.loads((bool_em / "export_manifest.json").read_text())
+            em_data["zero_priv_leakage_diff"] = False
+            (bool_em / "export_manifest.json").write_text(json.dumps(em_data))
+            with self.assertRaises(HardwareContractError):
+                resolve_reorient_bundle_dir(bool_em, hand_side="left")
+
+            bool_pdim = tmp_dir / "bool_pdim"
+            shutil.copytree(smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)], bool_pdim)
+            cfg_bp = json.loads((bool_pdim / "deploy_config.json").read_text())
+            cfg_bp["policy_obs_dim"] = True
+            (bool_pdim / "deploy_config.json").write_text(json.dumps(cfg_bp))
+            with self.assertRaises(HardwareContractError):
+                resolve_reorient_bundle_dir(bool_pdim, hand_side="left")
+
+            # Also verify validate_2x2_modality_manifest rejects missing export_manifest.json & bool leakage!
+            bad_2x2 = tmp_dir / "bad_2x2"
+            shutil.copytree(root_2x2, bad_2x2)
+            em_2 = bad_2x2 / "no_tactile" / "left" / "export_manifest.json"
+            em_d2 = json.loads(em_2.read_text())
+            em_d2["zero_priv_leakage_diff"] = False
+            em_2.write_text(json.dumps(em_d2))
+            with self.assertRaises(ValueError):
+                validate_2x2_modality_manifest(bad_2x2)
+            em_2.unlink()
+            with self.assertRaises(FileNotFoundError):
+                validate_2x2_modality_manifest(bad_2x2)
+
+            # (h) P2-1: Invalid numeric args, NaN weights, and invalid wrist_state_2d in reset() rejected!
+            for bad_args in (
+                {"seconds": 0.0},
+                {"seconds": float("nan")},
+                {"slew_rate": -1.0},
+                {"startup_ramp_s": float("nan")},
+                {"release_ramp_s": 0.0},
+            ):
+                base_ns = dict(
+                    hand_side="left", bundle_dir=root_2x2, obs_modality=OBS_MODALITY_NO_TACTILE,
+                    tactile_mode="off", dry_run=True, seconds=2.0, slew_rate=4.5,
+                    startup_ramp_s=0.1, release_ramp_s=0.2, ack_right_hand_linkage=False,
+                )
+                base_ns.update(bad_args)
+                with self.assertRaises(HardwareContractError):
+                    run_deploy(argparse.Namespace(**base_ns))
+
+            nan_npz_dir = tmp_dir / "nan_npz"
+            shutil.copytree(smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)], nan_npz_dir)
+            with np.load(nan_npz_dir / "actor_policy_weights.npz", allow_pickle=False) as z:
+                arrs = {k: z[k].copy() for k in z.files}
+            arrs["w0"][0, 0] = np.nan
+            np.savez(nan_npz_dir / "actor_policy_weights.npz", **arrs)
+            with self.assertRaises(HardwareContractError):
+                PureNumpyReorientActorDeploy(nan_npz_dir / "actor_policy_weights.npz")
+
+            with self.assertRaises(SafetyAbortError):
+                ctrl.reset(q0, wrist_state_2d=np.array([np.nan, 0.0]))
+            with self.assertRaises(SafetyAbortError):
+                ctrl.reset(q0, wrist_state_2d=np.array([0.95, 0.0]))
+
+    def test_p0_publish_qualification_gate_and_non_clobbering_prechecks(self) -> None:
+        # 1. Qualification gate rejects stage2_only, 0% SR, low safety, and insufficient episodes
+        ok, reason = check_publish_qualification(stage_mode="stage2_only", best_success_rate=0.95, best_pct_le_4n=0.98, n_episodes=64)
+        self.assertFalse(ok)
+        self.assertIn("stage2_only", reason)
+
+        ok, _ = check_publish_qualification(stage_mode="full", best_success_rate=0.0, best_pct_le_4n=1.0, n_episodes=64)
+        self.assertFalse(ok)
+
+        ok, _ = check_publish_qualification(stage_mode="full", best_success_rate=0.80, best_pct_le_4n=0.70, n_episodes=64)
+        self.assertFalse(ok)
+
+        ok, _ = check_publish_qualification(stage_mode="full", best_success_rate=0.80, best_pct_le_4n=0.95, n_episodes=4)
+        self.assertFalse(ok)
+
+        ok, reason = check_publish_qualification(stage_mode="full", best_success_rate=0.80, best_pct_le_4n=0.95, n_episodes=32)
+        self.assertTrue(ok, reason)
+
+        # 2. Pre-checks MUST abort BEFORE clobbering an existing valid ready sibling on disk!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            meta_l = build_reorient_scene(tmp_dir / "sl", hand_side="left", include_stage1_wrist=True, data_root=DEFAULT_DATA_ROOT)
+            meta_r = build_reorient_scene(tmp_dir / "sr", hand_side="right", include_stage1_wrist=True, data_root=DEFAULT_DATA_ROOT)
+
+            def _make_b(meta: dict, seed: int, dst: Path) -> None:
+                vec = VecNormalize(DummyVecEnv([lambda: _DummyReorientGymEnv(seed)]), norm_obs=True, norm_reward=True)
+                model = PPO(
+                    ReorientAsymmetricActorCriticPolicy, vec, n_steps=16, batch_size=16, n_epochs=1,
+                    policy_kwargs={"pi_arch": (32, 32), "vf_arch": (32, 32)}, device="cpu", seed=seed, verbose=0,
+                )
+                export_reorient_deploy_actor(model, vec, dst, obs_modality=OBS_MODALITY_NO_TACTILE)
+                write_reorient_deploy_config(meta, dst, stage_mode="full", obs_modality=OBS_MODALITY_NO_TACTILE)
+
+            b_l, b_r = tmp_dir / "bl", tmp_dir / "br"
+            _make_b(meta_l, 11, b_l)
+            _make_b(meta_r, 99, b_r)
+
+            root_2x2 = tmp_dir / "live_2x2"
+            update_2x2_modality_manifest(root_2x2, obs_modality=OBS_MODALITY_NO_TACTILE, side="left", bundle_dir=b_l, source_run="run_l")
+            update_2x2_modality_manifest(root_2x2, obs_modality=OBS_MODALITY_NO_TACTILE, side="right", bundle_dir=b_r, source_run="run_r")
+            right_npz = root_2x2 / "no_tactile" / "right" / "actor_policy_weights.npz"
+            orig_right_sha = hashlib.sha256(right_npz.read_bytes()).hexdigest()
+
+            # Attempt to overwrite ready right/ with mirrored left weights -> must raise BEFORE touching right/ on disk!
+            b_mirror = tmp_dir / "b_mirror"
+            shutil.copytree(b_r, b_mirror)
+            (b_mirror / "actor_policy_weights.npz").write_bytes((b_l / "actor_policy_weights.npz").read_bytes())
+            with self.assertRaises(ChiralityViolationError):
+                update_2x2_modality_manifest(root_2x2, obs_modality=OBS_MODALITY_NO_TACTILE, side="right", bundle_dir=b_mirror)
+            self.assertEqual(hashlib.sha256(right_npz.read_bytes()).hexdigest(), orig_right_sha)
+            validate_2x2_modality_manifest(root_2x2)
+
+            # Attempt to overwrite with missing export_manifest.json -> raises before touching disk!
+            b_no_em = tmp_dir / "b_no_em"
+            shutil.copytree(b_r, b_no_em)
+            (b_no_em / "export_manifest.json").unlink()
+            with self.assertRaises(FileNotFoundError):
+                update_2x2_modality_manifest(root_2x2, obs_modality=OBS_MODALITY_NO_TACTILE, side="right", bundle_dir=b_no_em)
+            self.assertEqual(hashlib.sha256(right_npz.read_bytes()).hexdigest(), orig_right_sha)
+
+    def test_p1_2_nan_reward_revocation_and_p1_4_popen_vecenv_cleanup(self) -> None:
+        # P1-2: NaN in finger_forces_n MUST trigger non_finite revocation even when all_finite=True!
+        act0 = np.zeros(ACT_DIM, dtype=np.float64)
+        tr = ReorientRewardTracker()
+        tr.reset(init_tool_z_m=0.20, init_cos_align=0.0)
+        r_pos, _, _, _ = tr.compute(
+            stage=2, tool_z_m=0.22, cos_align=0.90,
+            handoff={"belly_pad_digits": 3, "thumb_opposed": True, "grip_z_tool_mm": 146.0, "blade_tip_z_mm": 80.0, "handoff_ready": False},
+            finger_forces_n=np.array([1.8, 1.5, 1.6, 1.2, 0.0]), hand_tool_contacts=4, hand_table_contacts=0, tool_table_contacts=0,
+            act20=act0, prev_act20=act0, prev_prev_act20=act0, all_finite=True, lifted_once=True,
+        )
+        self.assertGreater(r_pos, 5.0)
+        r_nan, term, succ, reason = tr.compute(
+            stage=2, tool_z_m=0.22, cos_align=0.95,
+            handoff={"belly_pad_digits": 3, "thumb_opposed": True, "grip_z_tool_mm": 146.0, "blade_tip_z_mm": 80.0, "handoff_ready": False},
+            finger_forces_n=np.array([np.nan, 1.0, 1.0, 1.0, 0.0]), hand_tool_contacts=4, hand_table_contacts=0, tool_table_contacts=0,
+            act20=act0, prev_act20=act0, prev_prev_act20=act0, all_finite=True, lifted_once=True,
+        )
+        self.assertTrue(term and not succ and reason == "non_finite")
+        self.assertTrue(math.isfinite(r_nan))
+        self.assertLessEqual(r_pos + r_nan, -25.0 + 1e-6)
+
+        # P1-2: verify_zero_privilege_leakage & export_reorient_deploy_actor reject NaN outputs explicitly!
+        vec = VecNormalize(DummyVecEnv([lambda: _DummyReorientGymEnv(1)]), norm_obs=True, norm_reward=True)
+        model = PPO(
+            ReorientAsymmetricActorCriticPolicy, vec, n_steps=16, batch_size=16, n_epochs=1,
+            policy_kwargs={"pi_arch": (32, 32), "vf_arch": (32, 32)}, device="cpu", seed=1, verbose=0,
+        )
+        with mock.patch.object(
+            model.policy,
+            "_predict",
+            return_value=torch.full((16, ACT_DIM), float("nan"), dtype=torch.float32),
+        ):
+            with self.assertRaises(RuntimeError):
+                verify_zero_privilege_leakage(model)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch(
+                "a32_screwdriver_reorient.train_reorient_ppo.PureNumpyReorientActor.__call__",
+                return_value=np.full(ACT_DIM, np.nan, dtype=np.float32),
+            ):
+                with self.assertRaises(RuntimeError):
+                    export_reorient_deploy_actor(model, vec, Path(tmp) / "nan_export", obs_modality=OBS_MODALITY_NO_TACTILE)
+
+        # P1-4: Popen failure closes _stderr_fh and unlinks temp stderr log cleanly; VecEnv closes siblings on partial fail!
+        with mock.patch("a32_screwdriver_reorient.train_reorient_ppo.subprocess.Popen", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                BinaryReorientClient(Path("/nonexistent/meta.json"))
+
+        closed_flags: list[bool] = []
+
+        class _FakeWorker:
+            def __init__(self, idx: int):
+                self.idx = idx
+            def wait_ready(self) -> None:
+                if self.idx == 1:
+                    raise RuntimeError("worker 1 failed handshake")
+            def close(self) -> None:
+                closed_flags.append(self.idx)
+
+        call_idx = {"n": 0}
+        def _fake_client(*args, **kwargs):
+            i = call_idx["n"]
+            call_idx["n"] += 1
+            return _FakeWorker(i)
+
+        with mock.patch("a32_screwdriver_reorient.train_reorient_ppo.BinaryReorientClient", side_effect=_fake_client):
+            with self.assertRaises(RuntimeError):
+                NewtonReorientVecEnv(3, Path("/nonexistent/meta.json"))
+        self.assertEqual(sorted(closed_flags), [0, 1, 2])
 
 
 if __name__ == "__main__":

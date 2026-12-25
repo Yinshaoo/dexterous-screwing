@@ -1,8 +1,8 @@
 """CPU-only unit & regression tests for Demo 1 (`a32_screwdriver_reorient`).
 
 Covers:
-  - PH2 provenance, SHA-256, and bistable resting pivot inside CoM DR `[115, 145] mm`.
-  - P1-1: Stage 1->2 lift height continuity (`dz = +250 mm`) and lifted 4-finger mean distal pad Z `>= 200 mm`.
+  - PH2 provenance, SHA-256, and bistable resting pivot inside CoM DR `[110, 150] mm`.
+  - P1-1: Stage 1->2 lift height continuity (`dz = +265 mm`) and lifted 4-finger mean distal pad Z `>= 200 mm`.
   - P1-2: Pure horizontal `wrist_pitch` axis (`|axis_z| < 1e-9`, zero yaw coupling).
   - P1-3: 0 false knuckle-carrier self-collisions across 200 random SDK-2.0.0-valid `q` poses.
   - P1-5: Real `source_side` / `is_mirrored_copy` chirality enforcement in `evaluate_handoff_to_ph2` and
@@ -43,6 +43,7 @@ from a32_screwdriver_reorient.env_reorient import (
     SDK2_TOUCH_SLOT_NUM,
     TACTILE_PROXY_DIM,
     TactileProxyCalibrationDR,
+    build_pure_proprio_obs,
     obs_dims_for_modality,
     sanitize_and_encode_tactile_24,
 )
@@ -319,6 +320,25 @@ class TestScrewdriverReorient(unittest.TestCase):
         self.assertLess(min(gains_seen), 0.70)
         self.assertGreater(max(gains_seen), 1.60)
         self.assertGreater(dead_slots_seen, 0)
+
+    def test_p2_3_reject_bool_tool_geometry_and_invalid_stage(self) -> None:
+        with self.assertRaises(TypeError):
+            ToolGeometrySpec(handle_diam_scale=True)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            ToolGeometrySpec(blade_len_scale=False)  # type: ignore[arg-type]
+
+        z20 = np.zeros(20, dtype=np.float64)
+        lo20 = np.zeros(20, dtype=np.float64)
+        hi20 = np.ones(20, dtype=np.float64)
+        for bad_stage in (True, False, 0, 3):
+            with self.assertRaises(ValueError):
+                build_pure_proprio_obs(
+                    q_meas20=z20, qd_meas20=z20, q_cmd20=z20, q_prev2_meas20=z20,
+                    prev_act20=z20, prev_prev_act20=z20, lo20=lo20, hi20=hi20,
+                    stage=bad_stage,  # type: ignore[arg-type]
+                    wrist_q_meas2=np.array([0.0, 0.0]), wrist_cmd2=np.array([0.0, 0.0]),
+                    lift_progress=0.0, ep_time_frac=0.0,
+                )
 
 
 if __name__ == "__main__":

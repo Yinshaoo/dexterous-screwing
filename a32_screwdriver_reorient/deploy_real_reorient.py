@@ -96,6 +96,31 @@ class SafetyAbortError(RuntimeError):
     """Raised on E-stop, wrist_yaw violation, non-finite sensor reading, or sustained tracking/torque fault."""
 
 
+def _require_nonbool_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise HardwareContractError(f"Expected non-bool int for {name}, got {val!r} ({type(val).__name__})")
+    return int(val)
+
+
+def _require_finite_nonbool_float(
+    val: Any,
+    name: str,
+    *,
+    min_val: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise HardwareContractError(f"Expected finite non-bool float for {name}, got {val!r} ({type(val).__name__})")
+    f = float(val)
+    if not math.isfinite(f):
+        raise HardwareContractError(f"Expected finite float for {name}, got {val!r}")
+    if strictly_positive and f <= 0.0:
+        raise HardwareContractError(f"Expected positive float for {name}, got {f}")
+    if min_val is not None and f < min_val:
+        raise HardwareContractError(f"Expected {name} >= {min_val}, got {f}")
+    return f
+
+
 def _expected_policy_dim(obs_modality: str) -> int:
     if obs_modality == OBS_MODALITY_NO_TACTILE:
         return PROPRIO_OBS_DIM
@@ -152,6 +177,16 @@ class PureNumpyReorientActorDeploy:
 
     def __init__(self, weights_npz: Path | str):
         with np.load(weights_npz, allow_pickle=False) as z:
+            required_keys = (
+                "policy_obs_dim", "act_dim", "obs_mean", "obs_var", "obs_eps", "clip_obs",
+                "w0", "b0", "ln0_w", "ln0_b", "ln0_eps",
+                "w1", "b1", "ln1_w", "ln1_b", "ln1_eps",
+                "w_out", "b_out",
+            )
+            missing = [k for k in required_keys if k not in z.files]
+            if missing:
+                raise HardwareContractError(f"Missing weight arrays in {weights_npz}: {missing}")
+
             self.policy_obs_dim = int(z["policy_obs_dim"])
             self.act_dim = int(z["act_dim"])
             if self.act_dim != ACT_DIM:
@@ -161,14 +196,61 @@ class PureNumpyReorientActorDeploy:
                 if "obs_modality" in z.files
                 else (OBS_MODALITY_WITH_TACTILE if self.policy_obs_dim > PROPRIO_OBS_DIM else OBS_MODALITY_NO_TACTILE)
             )
+            if self.obs_modality not in VALID_OBS_MODALITIES:
+                raise ModalityMismatchError(f"Invalid obs_modality={self.obs_modality!r} in {weights_npz}")
+            if self.policy_obs_dim != _expected_policy_dim(self.obs_modality):
+                raise ModalityMismatchError(
+                    f"Weights policy_obs_dim={self.policy_obs_dim} != expected {_expected_policy_dim(self.obs_modality)}"
+                )
+
             self.obs_mean = z["obs_mean"].astype(np.float32)
-            self.obs_inv_std = (1.0 / np.sqrt(z["obs_var"].astype(np.float32) + float(z["obs_eps"]))).astype(np.float32)
+            obs_var = z["obs_var"].astype(np.float32)
+            obs_eps = float(z["obs_eps"])
             self.clip_obs = float(z["clip_obs"])
             self.w0, self.b0 = z["w0"].astype(np.float32), z["b0"].astype(np.float32)
             self.ln0_w, self.ln0_b, self.ln0_eps = z["ln0_w"].astype(np.float32), z["ln0_b"].astype(np.float32), float(z["ln0_eps"])
             self.w1, self.b1 = z["w1"].astype(np.float32), z["b1"].astype(np.float32)
             self.ln1_w, self.ln1_b, self.ln1_eps = z["ln1_w"].astype(np.float32), z["ln1_b"].astype(np.float32), float(z["ln1_eps"])
             self.w_out, self.b_out = z["w_out"].astype(np.float32), z["b_out"].astype(np.float32)
+
+            if not (math.isfinite(obs_eps) and math.isfinite(self.clip_obs) and self.clip_obs > 0.0):
+                raise HardwareContractError(f"Invalid obs_eps={obs_eps} or clip_obs={self.clip_obs} in {weights_npz}")
+            if not (math.isfinite(self.ln0_eps) and self.ln0_eps > 0.0 and math.isfinite(self.ln1_eps) and self.ln1_eps > 0.0):
+                raise HardwareContractError(f"Invalid LayerNorm eps in {weights_npz}")
+
+            h0 = int(self.w0.shape[0]) if self.w0.ndim == 2 else -1
+            h1 = int(self.w1.shape[0]) if self.w1.ndim == 2 else -1
+            expected_shapes = {
+                "obs_mean": (self.policy_obs_dim,),
+                "obs_var": (self.policy_obs_dim,),
+                "w0": (h0, self.policy_obs_dim),
+                "b0": (h0,),
+                "ln0_w": (h0,),
+                "ln0_b": (h0,),
+                "w1": (h1, h0),
+                "b1": (h1,),
+                "ln1_w": (h1,),
+                "ln1_b": (h1,),
+                "w_out": (ACT_DIM, h1),
+                "b_out": (ACT_DIM,),
+            }
+            arrays = {
+                "obs_mean": self.obs_mean, "obs_var": obs_var,
+                "w0": self.w0, "b0": self.b0, "ln0_w": self.ln0_w, "ln0_b": self.ln0_b,
+                "w1": self.w1, "b1": self.b1, "ln1_w": self.ln1_w, "ln1_b": self.ln1_b,
+                "w_out": self.w_out, "b_out": self.b_out,
+            }
+            if h0 <= 0 or h1 <= 0:
+                raise HardwareContractError(f"Invalid hidden layer shapes w0={self.w0.shape}, w1={self.w1.shape}")
+            for name, arr in arrays.items():
+                if arr.shape != expected_shapes[name]:
+                    raise HardwareContractError(f"Weight {name!r} shape {arr.shape} != expected {expected_shapes[name]}")
+                if not np.isfinite(arr).all():
+                    raise HardwareContractError(f"Non-finite values in weight array {name!r} of {weights_npz}")
+            denom = obs_var.astype(np.float64) + obs_eps
+            if not np.all(denom > 0.0):
+                raise HardwareContractError(f"Non-positive obs_var + obs_eps in {weights_npz}")
+            self.obs_inv_std = (1.0 / np.sqrt(denom)).astype(np.float32)
 
     @staticmethod
     def _layernorm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> np.ndarray:
@@ -349,6 +431,14 @@ def resolve_reorient_bundle_dir(
     root = Path(bundle_dir)
     if (root / "modality_2x2_manifest.json").is_file():
         m2x2 = json.loads((root / "modality_2x2_manifest.json").read_text())
+        if m2x2.get("hand_model") != A3_HAND_MODEL_V12:
+            raise HardwareContractError(
+                f"2x2 manifest {root} declares unsupported hand_model={m2x2.get('hand_model')!r}; expected {A3_HAND_MODEL_V12!r}."
+            )
+        if m2x2.get("sdk_version") != A3_SDK_VERSION:
+            raise HardwareContractError(
+                f"2x2 manifest {root} declares unsupported sdk_version={m2x2.get('sdk_version')!r}; expected {A3_SDK_VERSION!r}."
+            )
         mod = obs_modality or OBS_MODALITY_NO_TACTILE
         if mod not in m2x2.get("modalities", {}):
             raise ModalityMismatchError(f"2x2 manifest at {root} missing modality {mod!r}")
@@ -373,8 +463,12 @@ def resolve_reorient_bundle_dir(
 
     cfg_path = side_dir / "deploy_config.json"
     npz_path = side_dir / "actor_policy_weights.npz"
-    if not cfg_path.is_file() or not npz_path.is_file():
-        raise FileNotFoundError(f"Incomplete Demo 1 deploy bundle at {side_dir} (need deploy_config.json & actor_policy_weights.npz)")
+    em_path = side_dir / "export_manifest.json"
+    if not cfg_path.is_file() or not npz_path.is_file() or not em_path.is_file():
+        raise FileNotFoundError(
+            f"Incomplete Demo 1 deploy bundle at {side_dir} "
+            f"(requires deploy_config.json, actor_policy_weights.npz, and export_manifest.json)"
+        )
 
     cfg = json.loads(cfg_path.read_text())
     # Strict A3.2_v1.2 + SDK 2.0.0 contract (ZERO legacy 1204 or SDK 1.x fallback!)
@@ -391,9 +485,9 @@ def resolve_reorient_bundle_dir(
             f"Hand side mismatch: bundle {side_dir} declares hand_side={cfg.get('hand_side')!r}, requested {hand_side!r}."
         )
 
-    bundle_mod = str(cfg.get("obs_modality", OBS_MODALITY_NO_TACTILE))
-    if bundle_mod not in VALID_OBS_MODALITIES:
-        raise ModalityMismatchError(f"Unknown bundle obs_modality={bundle_mod!r} in {cfg_path}")
+    bundle_mod = cfg.get("obs_modality")
+    if not isinstance(bundle_mod, str) or bundle_mod not in VALID_OBS_MODALITIES:
+        raise ModalityMismatchError(f"Missing or invalid bundle obs_modality={bundle_mod!r} in {cfg_path}")
     if obs_modality is not None and bundle_mod != obs_modality:
         raise ModalityMismatchError(
             f"Strict modality guard: requested --obs-modality {obs_modality!r}, "
@@ -401,21 +495,25 @@ def resolve_reorient_bundle_dir(
         )
 
     exp_pdim = _expected_policy_dim(bundle_mod)
-    if int(cfg.get("policy_obs_dim", -1)) != exp_pdim:
+    cfg_pdim = _require_nonbool_int(cfg.get("policy_obs_dim"), "deploy_config.policy_obs_dim")
+    if cfg_pdim != exp_pdim:
         raise ModalityMismatchError(
-            f"Bundle deploy_config.json policy_obs_dim={cfg.get('policy_obs_dim')} != expected {exp_pdim} for {bundle_mod!r}"
+            f"Bundle deploy_config.json policy_obs_dim={cfg_pdim} != expected {exp_pdim} for {bundle_mod!r}"
         )
 
-    em_path = side_dir / "export_manifest.json"
-    if em_path.is_file():
-        em = json.loads(em_path.read_text())
-        if float(em.get("zero_priv_leakage_diff", 1.0)) != 0.0:
-            raise HardwareContractError(
-                f"Refusing to deploy bundle with non-zero privilege leakage: {em.get('zero_priv_leakage_diff')}"
-            )
-        if "obs_modality" in em and em["obs_modality"] != bundle_mod:
+    em = json.loads(em_path.read_text())
+    leak = _require_finite_nonbool_float(em.get("zero_priv_leakage_diff"), "export_manifest.zero_priv_leakage_diff")
+    if leak != 0.0:
+        raise HardwareContractError(f"Refusing to deploy bundle with non-zero privilege leakage: {leak}")
+    if "obs_modality" in em and em["obs_modality"] != bundle_mod:
+        raise ModalityMismatchError(
+            f"export_manifest.json obs_modality={em['obs_modality']!r} != deploy_config.json {bundle_mod!r}"
+        )
+    if "policy_obs_dim" in em:
+        em_pdim = _require_nonbool_int(em["policy_obs_dim"], "export_manifest.policy_obs_dim")
+        if em_pdim != exp_pdim:
             raise ModalityMismatchError(
-                f"export_manifest.json obs_modality={em['obs_modality']!r} != deploy_config.json {bundle_mod!r}"
+                f"export_manifest.json policy_obs_dim={em_pdim} != expected {exp_pdim} for {bundle_mod!r}"
             )
     return side_dir, cfg
 
@@ -506,19 +604,23 @@ class Sim2RealReorientController:
         self.sdk_lo20 = np.asarray(cfg["sdk2_lower_20"], dtype=np.float64).reshape(20)
         self.sdk_hi20 = np.asarray(cfg["sdk2_upper_20"], dtype=np.float64).reshape(20)
 
-        self.dt = float(dt)
-        self.slew_rate = float(slew_rate_rad_s)
-        self.startup_ramp_steps = int(round(max(0.0, startup_ramp_s) / self.dt))
-        self.max_policy_steps = int(round(max(1.0, episode_seconds) / self.dt))
+        self.dt = _require_finite_nonbool_float(dt, "dt", strictly_positive=True)
+        self.slew_rate = _require_finite_nonbool_float(slew_rate_rad_s, "slew_rate_rad_s", strictly_positive=True)
+        ramp_s = _require_finite_nonbool_float(startup_ramp_s, "startup_ramp_s", min_val=0.0)
+        ep_s = _require_finite_nonbool_float(episode_seconds, "episode_seconds", strictly_positive=True)
+        self.startup_ramp_steps = int(round(ramp_s / self.dt))
+        self.max_policy_steps = max(1, int(round(ep_s / self.dt)))
 
-        # Safety thresholds
-        self.max_tracking_err_rad = float(max_tracking_err_rad)
-        self.rms_tracking_err_rad = float(rms_tracking_err_rad)
-        self.tracking_fault_steps_req = max(1, int(round(tracking_fault_hold_s / self.dt)))
-        self.over_torque_abort_nm = float(over_torque_abort_nm)
-        self.over_force_abort_n = float(over_force_abort_n)
-        self.sustained_force_abort_n = float(sustained_force_abort_n)
-        self.force_fault_steps_req = max(1, int(round(force_fault_hold_s / self.dt)))
+        # Safety thresholds (strictly finite positive)
+        self.max_tracking_err_rad = _require_finite_nonbool_float(max_tracking_err_rad, "max_tracking_err_rad", strictly_positive=True)
+        self.rms_tracking_err_rad = _require_finite_nonbool_float(rms_tracking_err_rad, "rms_tracking_err_rad", strictly_positive=True)
+        t_hold = _require_finite_nonbool_float(tracking_fault_hold_s, "tracking_fault_hold_s", strictly_positive=True)
+        self.tracking_fault_steps_req = max(1, int(round(t_hold / self.dt)))
+        self.over_torque_abort_nm = _require_finite_nonbool_float(over_torque_abort_nm, "over_torque_abort_nm", strictly_positive=True)
+        self.over_force_abort_n = _require_finite_nonbool_float(over_force_abort_n, "over_force_abort_n", strictly_positive=True)
+        self.sustained_force_abort_n = _require_finite_nonbool_float(sustained_force_abort_n, "sustained_force_abort_n", strictly_positive=True)
+        f_hold = _require_finite_nonbool_float(force_fault_hold_s, "force_fault_hold_s", strictly_positive=True)
+        self.force_fault_steps_req = max(1, int(round(f_hold / self.dt)))
 
         self.estop_latched = False
         self.abort_reason = ""
@@ -556,10 +658,16 @@ class Sim2RealReorientController:
         self.capture_dwell_steps = 0
         if self.stage == 1:
             w0 = np.array([0.055, 0.0], dtype=np.float64) if wrist_state_2d is None else np.asarray(wrist_state_2d, dtype=np.float64).reshape(2)
+            self.wrist_contract.validate_waypoint(wrist_z_m=float(w0[0]), wrist_pitch_rad=float(w0[1]), wrist_yaw_rad=0.0, stage=1)
             self.wrist_cmd2 = w0.copy()
             self.locked_stage2_wrist: tuple[float, float] | None = None
         else:
-            self.wrist_cmd2 = np.array([self.wrist_contract.lift_z_target_m, self.wrist_contract.pitch_target_rad], dtype=np.float64)
+            if wrist_state_2d is not None:
+                w0 = np.asarray(wrist_state_2d, dtype=np.float64).reshape(2)
+                self.wrist_contract.validate_waypoint(wrist_z_m=float(w0[0]), wrist_pitch_rad=float(w0[1]), wrist_yaw_rad=0.0, stage=2)
+                self.wrist_cmd2 = w0.copy()
+            else:
+                self.wrist_cmd2 = np.array([self.wrist_contract.lift_z_target_m, self.wrist_contract.pitch_target_rad], dtype=np.float64)
             self.locked_stage2_wrist = (float(self.wrist_cmd2[0]), float(self.wrist_cmd2[1]))
 
         self.step_idx = 0
@@ -629,10 +737,16 @@ class Sim2RealReorientController:
         if self.estop_latched:
             raise SafetyAbortError(f"E-STOP LATCHED: {self.abort_reason}")
 
-        # 1. Sustained tracking-error abort
+        # 1. Sustained tracking-error abort (explicit NaN-safe check)
         err_vec = np.abs(self.q_cmd20 - q_meas)
+        if not np.isfinite(err_vec).all():
+            self.trigger_estop("non_finite_tracking_error")
+            raise SafetyAbortError(self.abort_reason)
         max_err = float(np.max(err_vec))
         rms_err = float(np.sqrt(np.mean(err_vec ** 2)))
+        if (not math.isfinite(max_err)) or (not math.isfinite(rms_err)):
+            self.trigger_estop("non_finite_tracking_error")
+            raise SafetyAbortError(self.abort_reason)
         if max_err > self.max_tracking_err_rad or rms_err > self.rms_tracking_err_rad:
             self._tracking_fault_count += 1
         else:
@@ -643,22 +757,30 @@ class Sim2RealReorientController:
             )
             raise SafetyAbortError(self.abort_reason)
 
-        # 2. Over-torque abort (immediate on hard peak > over_torque_abort_nm)
+        # 2. Over-torque abort (immediate on non-finite or hard peak > over_torque_abort_nm)
         if joint_torque_nm is not None:
             tau = np.asarray(joint_torque_nm, dtype=np.float64).reshape(20)
             if not np.isfinite(tau).all():
                 self.trigger_estop("non_finite_joint_torque")
                 raise SafetyAbortError(self.abort_reason)
             peak_tau = float(np.max(np.abs(tau)))
-            if peak_tau > self.over_torque_abort_nm:
+            if (not math.isfinite(peak_tau)) or peak_tau > self.over_torque_abort_nm:
                 self.trigger_estop(f"over_torque_abort (peak={peak_tau:.3f} Nm > {self.over_torque_abort_nm:.3f} Nm)")
                 raise SafetyAbortError(self.abort_reason)
 
-        # 3. Skin tactile force safety gate (when hardware skin is online)
-        if touch_norm_n is not None and np.any(touch_valid > 0.5):
-            safe_f = np.where(touch_valid > 0.5, np.maximum(0.0, touch_norm_n), 0.0)
+        # 3. Skin tactile force safety gate (NaN-safe: non-finite value on any valid slot triggers E-stop!)
+        tv = np.asarray(touch_valid, dtype=np.float64).reshape(SDK2_TOUCH_SLOT_NUM)
+        if not np.isfinite(tv).all():
+            self.trigger_estop("non_finite_tactile_valid_mask")
+            raise SafetyAbortError(self.abort_reason)
+        if touch_norm_n is not None and np.any(tv > 0.5):
+            tn = np.asarray(touch_norm_n, dtype=np.float64).reshape(SDK2_TOUCH_SLOT_NUM)
+            if np.any((tv > 0.5) & (~np.isfinite(tn))):
+                self.trigger_estop("non_finite_valid_tactile_force")
+                raise SafetyAbortError(self.abort_reason)
+            safe_f = np.where(tv > 0.5, np.maximum(0.0, np.where(np.isfinite(tn), tn, 0.0)), 0.0)
             peak_f = float(np.max(safe_f))
-            if peak_f > self.over_force_abort_n:
+            if (not math.isfinite(peak_f)) or peak_f > self.over_force_abort_n:
                 self.trigger_estop(f"over_force_abort (peak_skin_force={peak_f:.2f} N > {self.over_force_abort_n:.2f} N)")
                 raise SafetyAbortError(self.abort_reason)
             if peak_f > self.sustained_force_abort_n:
@@ -699,13 +821,17 @@ class Sim2RealReorientController:
         self._q_prev_meas = q_meas.copy()
 
         w_meas = self.wrist_cmd2.copy() if wrist_meas_2d is None else np.asarray(wrist_meas_2d, dtype=np.float64).reshape(2)
-        self.wrist_contract.validate_waypoint(
-            wrist_z_m=float(w_meas[0]),
-            wrist_pitch_rad=float(w_meas[1]),
-            wrist_yaw_rad=float(wrist_yaw_rad),
-            stage=self.stage,
-            locked_stage2_wrist=self.locked_stage2_wrist,
-        )
+        try:
+            self.wrist_contract.validate_waypoint(
+                wrist_z_m=float(w_meas[0]),
+                wrist_pitch_rad=float(w_meas[1]),
+                wrist_yaw_rad=float(wrist_yaw_rad),
+                stage=self.stage,
+                locked_stage2_wrist=self.locked_stage2_wrist,
+            )
+        except SafetyAbortError as exc:
+            self.trigger_estop(str(exc))
+            raise
 
         # Poll optional SDK 2.0.0 skin tactile hook (graceful no-crash when absent).
         t_norm, t_shear, t_valid, t_tel = self.tactile_hook.poll()
@@ -720,6 +846,7 @@ class Sim2RealReorientController:
                 q_out = self._clamp20(self.q_cmd20 + np.clip(q_des - self.q_cmd20, -dq_max, dq_max))
             else:
                 q_out = q_des
+            _ = rad_to_sdk2_deg(q_out, strict=True)
             self.q_cmd20 = q_out.copy()
             self.step_idx += 1
             if self.step_idx == self.startup_ramp_steps:
@@ -836,9 +963,10 @@ class Sim2RealReorientController:
         duration_s: float = 1.0,
     ) -> list[np.ndarray]:
         """Generate a smooth, slew-limited, SDK-2.0.0-strict cosine release trajectory back to `open_clear_q`."""
+        dur = _require_finite_nonbool_float(duration_s, "duration_s", strictly_positive=True)
         q_cur = self._clamp20(sdk2_deg_to_rad(q20_current_deg))
         q_open = self._clamp20(self.open_q)
-        n_steps = max(1, int(round(max(self.dt, duration_s) / self.dt)))
+        n_steps = max(1, int(round(max(self.dt, dur) / self.dt)))
         dq_max = self.slew_rate * self.dt
         traj: list[np.ndarray] = []
         q_prev = q_cur.copy()
@@ -871,15 +999,20 @@ class DryRunHardwareStub:
 
 def run_deploy(args: argparse.Namespace) -> dict[str, Any]:
     """Execute Demo 1 deployment loop (dry-run benchmark or live hardware interface)."""
+    seconds = _require_finite_nonbool_float(args.seconds, "seconds", min_val=CONTROL_DT)
+    slew_rate = _require_finite_nonbool_float(args.slew_rate, "slew_rate", strictly_positive=True)
+    startup_ramp_s = _require_finite_nonbool_float(args.startup_ramp_s, "startup_ramp_s", min_val=0.0)
+    release_ramp_s = _require_finite_nonbool_float(args.release_ramp_s, "release_ramp_s", strictly_positive=True)
+
     ctrl = Sim2RealReorientController(
         args.bundle_dir,
         hand_side=args.hand_side,
         obs_modality=args.obs_modality,
         tactile_mode=args.tactile_mode,
         dt=CONTROL_DT,
-        slew_rate_rad_s=args.slew_rate,
-        startup_ramp_s=args.startup_ramp_s,
-        episode_seconds=args.seconds,
+        slew_rate_rad_s=slew_rate,
+        startup_ramp_s=startup_ramp_s,
+        episode_seconds=seconds,
         dry_run=bool(args.dry_run),
         ack_right_hand_linkage=bool(args.ack_right_hand_linkage),
     )
@@ -900,9 +1033,10 @@ def run_deploy(args: argparse.Namespace) -> dict[str, Any]:
     if ctrl.hardware_linkage_note:
         print(f"WARNING (right-hand hardware guard): {ctrl.hardware_linkage_note}", flush=True)
 
-    n_steps = int(round(args.seconds / CONTROL_DT))
+    n_steps = max(1, int(round(seconds / CONTROL_DT)))
     infer_us: list[float] = []
     max_slew_rad_s = 0.0
+    slew_finite = True
     sdk2_rejections = 0
     prev_q_rad = sdk2_deg_to_rad(init_q_deg)
     last_tel: dict[str, Any] = {}
@@ -921,12 +1055,16 @@ def run_deploy(args: argparse.Namespace) -> dict[str, Any]:
         q_cmd_rad = sdk2_deg_to_rad(q_cmd_deg)
         if sdk2_rotary_violations(q_cmd_rad):
             sdk2_rejections += 1
-        max_slew_rad_s = max(max_slew_rad_s, float(np.max(np.abs(q_cmd_rad - prev_q_rad)) / CONTROL_DT))
+        step_slew = float(np.max(np.abs(q_cmd_rad - prev_q_rad)) / CONTROL_DT)
+        if not math.isfinite(step_slew):
+            slew_finite = False
+        elif step_slew > max_slew_rad_s:
+            max_slew_rad_s = step_slew
         prev_q_rad = q_cmd_rad
         hw.send_command(q_cmd_deg, w_cmd)
         last_tel = tel
 
-    release_traj = ctrl.safe_release_ramp_sdk2_deg(hw.q_deg, duration_s=args.release_ramp_s)
+    release_traj = ctrl.safe_release_ramp_sdk2_deg(hw.q_deg, duration_s=release_ramp_s)
     release_sdk2_ok = all(not sdk2_rotary_violations(sdk2_deg_to_rad(q_d)) for q_d in release_traj)
 
     report = {
@@ -953,7 +1091,7 @@ def run_deploy(args: argparse.Namespace) -> dict[str, Any]:
         "final_stage1_phase": str(last_tel.get("stage1_phase", ctrl.stage1_phase)),
         "safe_release_steps": len(release_traj),
         "safe_release_sdk2_valid": bool(release_sdk2_ok),
-        "pass": bool(sdk2_rejections == 0 and release_sdk2_ok and max_slew_rad_s <= args.slew_rate + 1e-3),
+        "pass": bool(slew_finite and sdk2_rejections == 0 and release_sdk2_ok and max_slew_rad_s <= slew_rate + 1e-3),
     }
     print(json.dumps(report, indent=2), flush=True)
     if not report["pass"]:

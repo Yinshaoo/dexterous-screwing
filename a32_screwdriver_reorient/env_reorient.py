@@ -302,6 +302,8 @@ def build_pure_proprio_obs(
     ep_time_frac: float,
 ) -> np.ndarray:
     """Build strictly 148D non-privileged Actor observation (encoders, commands, action history, stage clock ONLY)."""
+    if isinstance(stage, bool) or stage not in (1, 2):
+        raise ValueError(f"Invalid stage={stage!r}; expected integer 1 or 2")
     q_n = normalize_q20(q_meas20, lo20, hi20)
     qd_n = np.clip(qd_meas20 / 6.0, -5.0, 5.0)
     q_err = np.clip((q_cmd20 - q_meas20) / 0.5, -5.0, 5.0)
@@ -373,17 +375,32 @@ class ReorientRewardTracker:
         remaining_frac: float = 0.0,
         grip_center_mm: float = 146.0,
     ) -> tuple[float, bool, bool, str]:
-        """Compute step reward & termination."""
+        """Compute step reward & termination (strictly NaN-safe; any non-finite signal revokes 100% progress)."""
         forces = np.asarray(finger_forces_n, dtype=np.float64).reshape(5)
-        max_f = float(np.max(forces))
+        tip_z_mm = float(handoff["blade_tip_z_mm"])
+        inputs_finite = bool(
+            all_finite
+            and np.isfinite(forces).all()
+            and math.isfinite(float(tool_z_m))
+            and math.isfinite(float(cos_align))
+            and math.isfinite(tip_z_mm)
+            and np.isfinite(act20).all()
+            and np.isfinite(prev_act20).all()
+            and np.isfinite(prev_prev_act20).all()
+        )
         self.total_steps += 1
+        if not inputs_finite:
+            reward = -(self.earned_pos_reward + 25.0)
+            self.earned_pos_reward = 0.0
+            return float(reward), True, False, "non_finite"
+
+        max_f = float(np.max(forces))
         if max_f <= 4.0:
             self.steps_le_4n += 1
 
         n_belly = int(handoff["belly_pad_digits"])
         thumb_opp = bool(handoff["thumb_opposed"])
         grip_z_mm = handoff["grip_z_tool_mm"]
-        tip_z_mm = float(handoff["blade_tip_z_mm"])
 
         supported = hand_tool_contacts >= 2 and n_belly >= 2
         force_ok = 1.0 if (supported and max_f <= 4.0) else 0.0
@@ -957,11 +974,20 @@ class A32ReorientRLEnv:
         if truncated and reason == "running":
             reason = "timeout"
 
-        max_f = float(np.max(raw["finger_forces_n"]))
-        self.stats["max_f_n"] = max(self.stats["max_f_n"], max_f)
-        if max_f <= 4.0:
-            self.stats["steps_le_4N"] += 1
-        self.stats["min_axis_err_deg"] = min(self.stats["min_axis_err_deg"], float(handoff["axis_err_deg"]))
+        forces_raw = np.asarray(raw["finger_forces_n"], dtype=np.float64)
+        if not np.isfinite(forces_raw).all():
+            self.stats["max_f_n"] = float("nan")
+        else:
+            max_f = float(np.max(forces_raw))
+            if math.isfinite(self.stats["max_f_n"]) and max_f > self.stats["max_f_n"]:
+                self.stats["max_f_n"] = max_f
+            if max_f <= 4.0:
+                self.stats["steps_le_4N"] += 1
+        ax_err = float(handoff["axis_err_deg"])
+        if not math.isfinite(ax_err):
+            self.stats["min_axis_err_deg"] = float("nan")
+        elif math.isfinite(self.stats["min_axis_err_deg"]) and ax_err < self.stats["min_axis_err_deg"]:
+            self.stats["min_axis_err_deg"] = ax_err
         self.stats["max_hold_steps"] = max(self.stats["max_hold_steps"], int(self.reward_tracker.hold_steps))
 
         self.prev_prev_act20 = self.prev_act20.copy()
