@@ -450,11 +450,63 @@ def _package_dual_hand_bundle_unlocked(
     prior_sides = (prior_manifest or {}).get("sides", {})
     sides_meta: dict[str, dict[str, Any]] = {}
 
+    # Phase 1: Strictly pre-validate ALL source side bundles BEFORE copying or overwriting any file in out/<side>/.
+    validated_sources: dict[str, tuple[Path, str | None]] = {}
     for side, src, src_run in (
         ("left", left_bundle_dir, left_source_run),
         ("right", right_bundle_dir, right_source_run),
     ):
         if src is None:
+            continue
+        src_p = Path(src)
+        for fname in REQUIRED_SIDE_BUNDLE_FILES:
+            fp = src_p / fname
+            if not fp.is_file():
+                raise FileNotFoundError(f"Missing required bundle file: {fp}")
+        cfg = json.loads((src_p / "deploy_config.json").read_text())
+        cfg_side = cfg.get("hand_side", "left")
+        if cfg_side != side:
+            raise ChiralityViolationError(
+                f"Side mismatch: bundle {src_p} declares hand_side='{cfg_side}' but was assigned to '{side}/'."
+            )
+        cfg_dir = cfg.get("screw_direction", "cw_tighten")
+        if cfg_dir != screw_direction:
+            raise ChiralityViolationError(
+                f"Screw direction mismatch for {side}/: expected '{screw_direction}', got '{cfg_dir}'."
+            )
+        cfg_mod = cfg.get("modality", "no_tactile")
+        if cfg_mod != obs_modality:
+            raise ValueError(
+                f"Modality mismatch for {side}/: bundle {src_p} declares modality={cfg_mod!r}, "
+                f"expected obs_modality={obs_modality!r}."
+            )
+        # If referencing an already-packaged side directory inside `out`, verify its SHA-256 against prior_manifest.
+        prev_entry = prior_sides.get(side, {})
+        if (
+            prev_entry.get("status") == "ready"
+            and (out / side).is_dir()
+            and src_p.resolve() == (out / side).resolve()
+        ):
+            prev_shas = prev_entry.get("files_sha256", {})
+            for fname, exp_sha in prev_shas.items():
+                pfp = src_p / fname
+                if not pfp.is_file() or _sha256_file(pfp) != exp_sha:
+                    raise ValueError(f"Existing {side}/ bundle failed pre-update SHA-256 check on {pfp}")
+        validated_sources[side] = (src_p, src_run)
+
+    # Guard against identical weight reuse (raw digest OR re-zipped array equality) BEFORE writing to out/<side>/!
+    if "left" in validated_sources and "right" in validated_sources:
+        l_src_npz = validated_sources["left"][0] / "actor_policy_weights.npz"
+        r_src_npz = validated_sources["right"][0] / "actor_policy_weights.npz"
+        if _npz_weights_identical(l_src_npz, r_src_npz):
+            raise ChiralityViolationError(
+                "Left and right bundles have identical actor_policy_weights.npz contents! "
+                "A left-hand CW tightening policy cannot be reused as a right-hand CW tightening policy."
+            )
+
+    # Phase 2: All validations passed; safely copy validated side bundles and atomically write manifest.
+    for side in VALID_HAND_SIDES:
+        if side not in validated_sources:
             sides_meta[side] = {
                 "status": "pending_retrain",
                 "subdir": side,
@@ -464,24 +516,10 @@ def _package_dual_hand_bundle_unlocked(
                 "note": f"Dedicated {side}-hand {screw_direction} ({obs_modality}) policy not yet trained; mirroring opposite hand is forbidden due to thread chirality.",
             }
             continue
-        src_p = Path(src)
+        src_p, src_run = validated_sources[side]
         info = _copy_side_bundle(src_p, out / side)
-        cfg_side = info["deploy_config_summary"]["hand_side"]
-        if cfg_side != side:
-            raise ChiralityViolationError(
-                f"Side mismatch: bundle {src_p} declares hand_side='{cfg_side}' but was assigned to '{side}/'."
-            )
         cfg_dir = info["deploy_config_summary"]["screw_direction"]
-        if cfg_dir != screw_direction:
-            raise ChiralityViolationError(
-                f"Screw direction mismatch for {side}/: expected '{screw_direction}', got '{cfg_dir}'."
-            )
         cfg_mod = info["deploy_config_summary"]["obs_modality"]
-        if cfg_mod != obs_modality:
-            raise ValueError(
-                f"Modality mismatch for {side}/: bundle {src_p} declares modality={cfg_mod!r}, "
-                f"expected obs_modality={obs_modality!r}."
-            )
         # Preserve original source_run provenance when re-referencing an already-packaged side directory.
         resolved_source_run = src_run
         if resolved_source_run is None:
@@ -503,14 +541,6 @@ def _package_dual_hand_bundle_unlocked(
         }
         if side == "right":
             sides_meta[side]["hardware_linkage_note"] = RIGHT_HAND_SDK2_LINKAGE_NOTE
-
-    # Guard against identical weight reuse (raw digest OR re-zipped array equality) between left and right!
-    if sides_meta["left"]["status"] == "ready" and sides_meta["right"]["status"] == "ready":
-        if _npz_weights_identical(out / "left" / "actor_policy_weights.npz", out / "right" / "actor_policy_weights.npz"):
-            raise ChiralityViolationError(
-                "Left and right bundles have identical actor_policy_weights.npz contents! "
-                "A left-hand CW tightening policy cannot be reused as a right-hand CW tightening policy."
-            )
 
     manifest = {
         "schema_version": 1,

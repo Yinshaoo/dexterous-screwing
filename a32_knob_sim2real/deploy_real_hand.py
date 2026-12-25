@@ -1,7 +1,8 @@
 """Standalone zero-dependency Real-Hardware Deployment SDK for A3.2 Fixed-Wrist Single-Knob Screwing.
 
 Requires ONLY Python 3 + NumPy (NO Newton, NO MuJoCo, NO PyTorch, NO SB3!).
-Runs 197D pure-proprioception MLP inference in < 0.3 ms per 50 Hz step on any Linux/Jetson/x86 host.
+Runs dual-modality (`no_tactile` 197D pure-proprioception OR `with_tactile` 233D proprio + 36D skin tactile)
+MLP inference in < 0.3 ms per 50 Hz step on any Linux/Jetson/x86 host.
 
 Targets **A3.2_v1.2** (left and right hands, wrist-flange origin, 24 convex hulls) strictly with
 **A3 C++ Control SDK 2.0.0** (`AGIMani/a3.2_cpp_sdk_v2`, `v2.0.0-docs-r3`, `A3HandApi::setJointAnglesDeg`,
@@ -12,12 +13,12 @@ zero legacy SDK 1.x fallback):
   - **Right-hand hardware linkage check**: per A3.2 developer docs, SDK 2.0.0's built-in linear linkage table uses
     left-hand mechanism parameters; verify right-hand slot/linkage calibration against device delivery config
     before energizing physical right-hand hardware.
-  - **Optional SDK 2.0.0 `TouchSlot` tactile roadmap**: the current 197D pure-proprioception policy requires ZERO
-    tactile sensors; future tactile-feedback policies can optionally subscribe to SDK 2.0.0 skin tactile telemetry
-    via `A3HandApi::touch()` / `kFunTouchData (0x04)` / `zeroTouch()` reading `TelemetrySnapshot::touch[0..kTouchSlotNum-1]`
-    (`kTouchSlotNum = 6`, Force mode `0x21` / Combined normal+shear mode `0x22`) without changing the 20D
-    `setJointAnglesDeg` actuator command path. Do **NOT** confuse skin tactile `TouchSlot` telemetry with
-    `setTouchIqFeed` / `TouchIqFeed` (motor touch-key IQ current feedforward, CAN `0x212`, not tactile skin).
+  - **Permanent 2x2 Dual-Modality Contract (`no_tactile` / `with_tactile`)**:
+      * `no_tactile` (197D): 100% pure proprioception; requires ZERO tactile sensors and rejects any tactile stream.
+      * `with_tactile` (233D): proprioception + 36D normalized 6-slot skin tactile proxy decoded from SDK 2.0.0
+        `A3HandApi::touch()` / `kFunTouchData (0x04)` / `zeroTouch()` (`kTouchSlotNum = 6`, modes `0=Adc`,
+        `1=Force` / `0x21`, `2=Combined` / `0x22`) via `tactile_proxy.decode_sdk2_touch_slots()`.
+      * Strictly separated from motor touch-key IQ feedforward `setTouchIqFeed` (CAN `0x212`, NOT skin tactile).
 
 Hardware Interface:
   - Inputs at 50 Hz (`dt = 0.02 s`):
@@ -104,34 +105,83 @@ def _layer_norm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> np.n
     return ((x - mean) / math.sqrt(float(var) + eps)) * w + b
 
 
+def _extract_strict_npz_int(arr: np.ndarray, name: str) -> int:
+    a = np.asarray(arr)
+    if a.ndim != 0 or a.dtype == np.bool_ or a.dtype.kind not in ("i", "u"):
+        raise ValueError(f"NPZ key {name!r} must be a non-bool integer scalar, got shape={a.shape}, dtype={a.dtype}")
+    return int(a.item())
+
+
 class PureNumpyActor:
     """Exact pure-NumPy 197D (`no_tactile`) or 233D (`with_tactile`) -> 256 -> 256 -> 13 MLP."""
 
     def __init__(self, weights_npz: Path | str):
-        d = np.load(weights_npz)
-        self.policy_obs_dim = int(d["policy_obs_dim"])
-        self.act_dim = int(d["act_dim"])
-        valid_dims = (POLICY_OBS_DIM, POLICY_OBS_DIM + TACTILE_FEATURE_DIM)
-        if self.policy_obs_dim not in valid_dims or self.act_dim != ACT_DIM:
-            raise ValueError(
-                f"Unsupported actor dims: policy_obs_dim={self.policy_obs_dim} (expected one of {valid_dims}), "
-                f"act_dim={self.act_dim} (expected {ACT_DIM})"
-            )
-        self.obs_mean = d["obs_mean"].astype(np.float64)
-        self.obs_inv_std = 1.0 / np.sqrt(d["obs_var"].astype(np.float64) + float(d["obs_eps"]))
-        self.clip_obs = float(d["clip_obs"])
-        self.w0, self.b0 = d["w0"].astype(np.float64), d["b0"].astype(np.float64)
-        self.ln0_w, self.ln0_b, self.ln0_eps = d["ln0_w"].astype(np.float64), d["ln0_b"].astype(np.float64), float(d["ln0_eps"])
-        self.w1, self.b1 = d["w1"].astype(np.float64), d["b1"].astype(np.float64)
-        self.ln1_w, self.ln1_b, self.ln1_eps = d["ln1_w"].astype(np.float64), d["ln1_b"].astype(np.float64), float(d["ln1_eps"])
-        self.w_out, self.b_out = d["w_out"].astype(np.float64), d["b_out"].astype(np.float64)
+        with np.load(weights_npz) as d:
+            self.policy_obs_dim = _extract_strict_npz_int(d["policy_obs_dim"], "policy_obs_dim")
+            self.act_dim = _extract_strict_npz_int(d["act_dim"], "act_dim")
+            valid_dims = (POLICY_OBS_DIM, POLICY_OBS_DIM + TACTILE_FEATURE_DIM)
+            if self.policy_obs_dim not in valid_dims or self.act_dim != ACT_DIM:
+                raise ValueError(
+                    f"Unsupported actor dims: policy_obs_dim={self.policy_obs_dim} (expected one of {valid_dims}), "
+                    f"act_dim={self.act_dim} (expected {ACT_DIM})"
+                )
+            self.obs_mean = np.asarray(d["obs_mean"], dtype=np.float64).copy()
+            obs_var = np.asarray(d["obs_var"], dtype=np.float64).copy()
+            obs_eps = float(np.asarray(d["obs_eps"]).item())
+            self.clip_obs = float(np.asarray(d["clip_obs"]).item())
+            self.w0 = np.asarray(d["w0"], dtype=np.float64).copy()
+            self.b0 = np.asarray(d["b0"], dtype=np.float64).copy()
+            self.ln0_w = np.asarray(d["ln0_w"], dtype=np.float64).copy()
+            self.ln0_b = np.asarray(d["ln0_b"], dtype=np.float64).copy()
+            self.ln0_eps = float(np.asarray(d["ln0_eps"]).item())
+            self.w1 = np.asarray(d["w1"], dtype=np.float64).copy()
+            self.b1 = np.asarray(d["b1"], dtype=np.float64).copy()
+            self.ln1_w = np.asarray(d["ln1_w"], dtype=np.float64).copy()
+            self.ln1_b = np.asarray(d["ln1_b"], dtype=np.float64).copy()
+            self.ln1_eps = float(np.asarray(d["ln1_eps"]).item())
+            self.w_out = np.asarray(d["w_out"], dtype=np.float64).copy()
+            self.b_out = np.asarray(d["b_out"], dtype=np.float64).copy()
+
+        for name, arr in (
+            ("obs_mean", self.obs_mean),
+            ("obs_var", obs_var),
+            ("w0", self.w0),
+            ("b0", self.b0),
+            ("ln0_w", self.ln0_w),
+            ("ln0_b", self.ln0_b),
+            ("w1", self.w1),
+            ("b1", self.b1),
+            ("ln1_w", self.ln1_w),
+            ("ln1_b", self.ln1_b),
+            ("w_out", self.w_out),
+            ("b_out", self.b_out),
+        ):
+            if not np.isfinite(arr).all():
+                raise ValueError(f"Non-finite values in actor weight/stat {name!r}")
+        for name, val in (
+            ("obs_eps", obs_eps),
+            ("clip_obs", self.clip_obs),
+            ("ln0_eps", self.ln0_eps),
+            ("ln1_eps", self.ln1_eps),
+        ):
+            if not (math.isfinite(val) and val > 0.0):
+                raise ValueError(f"Actor scalar {name!r} must be finite > 0, got {val!r}")
+        if np.any(obs_var < 0.0):
+            raise ValueError("Actor obs_var contains negative variance entries")
+        self.obs_inv_std = 1.0 / np.sqrt(obs_var + obs_eps)
+        if not np.isfinite(self.obs_inv_std).all():
+            raise ValueError("Non-finite obs_inv_std in PureNumpyActor")
 
     def __call__(self, actor_obs: np.ndarray) -> np.ndarray:
         x = np.asarray(actor_obs, dtype=np.float64).reshape(self.policy_obs_dim)
+        if not np.isfinite(x).all():
+            raise ValueError("PureNumpyActor received non-finite actor_obs")
         x = np.clip((x - self.obs_mean) * self.obs_inv_std, -self.clip_obs, self.clip_obs)
         h0 = np.tanh(_layer_norm(self.w0 @ x + self.b0, self.ln0_w, self.ln0_b, self.ln0_eps))
         h1 = np.tanh(_layer_norm(self.w1 @ h0 + self.b1, self.ln1_w, self.ln1_b, self.ln1_eps))
         act = self.w_out @ h1 + self.b_out
+        if not np.isfinite(act).all():
+            raise RuntimeError("PureNumpyActor produced non-finite action output")
         return np.clip(act, -1.0, 1.0).astype(np.float32)
 
 
@@ -211,7 +261,8 @@ class Sim2RealKnobController:
 
         # Strict deploy-time dual-modality contract verification via `tactile_contract_check()`:
         # Legacy pre-2x2 bundles without a `modality` field are accepted as `no_tactile` ONLY if their Actor
-        # weights are strictly 197D; any `with_tactile` bundle MUST explicitly declare full modality metadata.
+        # weights are strictly 197D; overlay `self.cfg` on top of canonical defaults so recursive forbidden-key
+        # checks (`uses_iq_feed_0x212`, `setTouchIqFeed`, `0x212`, `priv_obs`) ALWAYS scan the legacy config!
         if "modality" in self.cfg:
             contract_meta: Mapping[str, Any] = self.cfg
         else:
@@ -219,11 +270,12 @@ class Sim2RealKnobController:
                 raise TactileContractError(
                     f"Bundle {bdir} omits 'modality' metadata yet has policy_obs_dim={self.actor.policy_obs_dim} != {POLICY_OBS_DIM}."
                 )
-            contract_meta = build_modality_metadata(
+            defaults = build_modality_metadata(
                 MODALITY_NO_TACTILE,
                 proprio_obs_dim=POLICY_OBS_DIM,
                 hand_side=self.hand_side,
             )
+            contract_meta = {**defaults, **self.cfg}
         expected_mod = obs_modality if obs_modality is not None else str(contract_meta.get("modality", MODALITY_NO_TACTILE))
         self.modality_contract = tactile_contract_check(
             contract_meta,

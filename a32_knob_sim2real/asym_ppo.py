@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,12 @@ from a32_knob_sim2real.tactile_proxy import (
 )
 
 
+def _require_strict_int(value: Any, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be a non-bool integer, got {value!r}")
+    return int(value)
+
+
 class AsymmetricMlpExtractor(nn.Module):
     """Dual-branch MLP extractor where Actor strictly sees `features[:, :policy_dim]` and Critic sees full `features`."""
 
@@ -51,8 +58,8 @@ class AsymmetricMlpExtractor(nn.Module):
         vf_arch: tuple[int, ...] = (256, 256),
     ):
         super().__init__()
-        self.policy_dim = int(policy_dim)
-        self.critic_dim = int(feature_dim)
+        self.policy_dim = _require_strict_int(policy_dim, "policy_dim")
+        self.critic_dim = _require_strict_int(feature_dim, "feature_dim")
         expected_critic = self.policy_dim + PRIV_OBS_DIM
         if self.critic_dim != expected_critic:
             raise ValueError(
@@ -91,7 +98,7 @@ class AsymmetricActorCriticPolicy(ActorCriticPolicy):
     """SB3 ActorCriticPolicy with strict deployable Actor (`no_tactile` 197D or `with_tactile` 233D) and privileged Critic."""
 
     def __init__(self, *args: Any, policy_dim: int = POLICY_OBS_DIM, **kwargs: Any):
-        self._policy_dim = int(policy_dim)
+        self._policy_dim = _require_strict_int(policy_dim, "policy_dim")
         self._pi_arch = tuple(kwargs.pop("pi_arch", (256, 256)))
         self._vf_arch = tuple(kwargs.pop("vf_arch", (256, 256)))
         super().__init__(*args, **kwargs)
@@ -122,8 +129,10 @@ def verify_zero_privilege_leakage(model, device: str = "cpu") -> float:
         t_b = torch.as_tensor(obs_b, device=model.device)
         act_a = model.policy._predict(t_a, deterministic=True).cpu().numpy()
         act_b = model.policy._predict(t_b, deterministic=True).cpu().numpy()
+    if not (np.isfinite(act_a).all() and np.isfinite(act_b).all()):
+        raise RuntimeError("NON-FINITE ACTOR OUTPUT DETECTED during zero-privilege leakage check!")
     max_diff = float(np.max(np.abs(act_a - act_b)))
-    if max_diff != 0.0:
+    if not (math.isfinite(max_diff) and max_diff == 0.0):
         raise RuntimeError(f"PRIVILEGE LEAKAGE DETECTED! Actor changed by {max_diff} when privileged obs changed!")
     return max_diff
 
@@ -226,12 +235,14 @@ def export_deploy_actor(
         t_live = torch.as_tensor(norm_full, device=model.device)
         pt_live_out = np.clip(model.policy._predict(t_live, deterministic=True).cpu().numpy(), -1.0, 1.0)
     np_out = np.stack([np_actor(test_actor[i]) for i in range(32)], axis=0)
+    if not (np.isfinite(pt_out).all() and np.isfinite(pt_live_out).all() and np.isfinite(np_out).all()):
+        raise RuntimeError("Non-finite output detected during Pure-NumPy vs PyTorch Actor parity check!")
     max_parity_err = float(np.max(np.abs(pt_out - np_out)))
     live_parity_err = float(np.max(np.abs(pt_live_out - np_out)))
-    if max_parity_err >= 1e-6:
-        raise RuntimeError(f"Pure-NumPy Actor parity mismatch (>= 1e-6): {max_parity_err:.3e}")
-    if live_parity_err >= 1e-5:
-        raise RuntimeError(f"Pure-NumPy vs live-device PyTorch Actor mismatch (>= 1e-5): {live_parity_err:.3e}")
+    if not (math.isfinite(max_parity_err) and max_parity_err < 1e-6):
+        raise RuntimeError(f"Pure-NumPy Actor parity mismatch (must be finite < 1e-6): {max_parity_err:.3e}")
+    if not (math.isfinite(live_parity_err) and live_parity_err < 1e-5):
+        raise RuntimeError(f"Pure-NumPy vs live-device PyTorch Actor mismatch (must be finite < 1e-5): {live_parity_err:.3e}")
 
     no_tactile_leak = None
     if resolved_modality == MODALITY_NO_TACTILE:

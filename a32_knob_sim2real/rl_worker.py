@@ -1,8 +1,10 @@
 """High-throughput Newton/MuJoCo Sim-to-Real Asymmetric Actor-Critic RL worker for Fixed-Wrist Single-Knob Screwing.
 
 Strict Sim-to-Real design:
-  - Returns flat 240D observation = `[policy_obs (197D pure proprioception) | priv_obs (43D training-only Critic)]`.
-  - Policy obs (first 197D) uses STRICTLY noisy/biased joint encoders `(q, qd)`, tracking error `(q_cmd - q_meas)`,
+  - Returns flat observation `[actor_obs | priv_obs (43D training-only Critic)]`:
+      * `no_tactile` (default): `240D = 197D pure proprioception + 43D privileged`.
+      * `with_tactile`: `276D = 197D proprioception + 36D SDK 2.0.0 kFunTouchData (0x04) 6-slot skin tactile DR proxy + 43D privileged`.
+  - Proprioception (first 197D) uses STRICTLY noisy/biased joint encoders `(q, qd)`, tracking error `(q_cmd - q_meas)`,
     previous action, and internal gait phase clock — with optional action latency (0..2 steps) & obs latency (0..1 step)!
   - ZERO wrist actuators (`nu == 20`), ZERO privileged wrist Z tracking, ZERO knob actuators, ZERO external forces!
   - Strong per-finger 3D force barrier keeping >= 90% of time <= 4.0 N (audited at BOTH 50 Hz AND 500 Hz substep peaks!)

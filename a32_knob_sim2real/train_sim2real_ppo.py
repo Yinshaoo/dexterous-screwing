@@ -1,4 +1,4 @@
-"""1-GPU Asymmetric Actor-Critic PPO training, CUDA smoke, and Sim-to-Real hardware certification for A3.2 Fixed-Wrist Single Knob."""
+"""Asymmetric Actor-Critic PPO training (`--device cpu` default for CPU MuJoCo rollouts), smoke, and Sim-to-Real hardware certification for A3.2 Fixed-Wrist Single Knob."""
 
 from __future__ import annotations
 
@@ -139,12 +139,17 @@ class BinarySim2RealClient:
     def wait_ready(self) -> None:
         if self._ready:
             return
-        magic, obs_dim, act_dim = struct.unpack("<BII", _read_exact(self.proc.stdout, 9))
-        if magic != 0xAA or obs_dim != self.critic_obs_dim or act_dim != ACT_DIM:
-            raise RuntimeError(
-                f"Worker handshake mismatch: magic={magic:#x}, obs={obs_dim} (expected {self.critic_obs_dim}), act={act_dim}"
-            )
-        self._ready = True
+        try:
+            assert self.proc.stdout is not None
+            magic, obs_dim, act_dim = struct.unpack("<BII", _read_exact(self.proc.stdout, 9))
+            if magic != 0xAA or obs_dim != self.critic_obs_dim or act_dim != ACT_DIM:
+                raise RuntimeError(
+                    f"Worker handshake mismatch: magic={magic:#x}, obs={obs_dim} (expected {self.critic_obs_dim}), act={act_dim}"
+                )
+            self._ready = True
+        except BaseException:
+            self.close()
+            raise
 
     def set_dr_level(self, dr_level: float) -> None:
         assert self.proc.stdin is not None and self.proc.stdout is not None
@@ -179,22 +184,40 @@ class BinarySim2RealClient:
         return obs, float(rew), bool(term), bool(trunc), info
 
     def close(self) -> None:
-        if self.proc.poll() is None:
-            try:
-                assert self.proc.stdin is not None
-                self.proc.stdin.write(b"C")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=3.0)
-            except Exception:
-                self.proc.kill()
-                self.proc.wait()
+        try:
+            if self.proc.poll() is None:
+                try:
+                    if self.proc.stdin is not None and not self.proc.stdin.closed:
+                        self.proc.stdin.write(b"C")
+                        self.proc.stdin.flush()
+                    self.proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                    except OSError:
+                        pass
+                    self.proc.wait()
+        finally:
+            for stream in (self.proc.stdin, self.proc.stdout):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
 
 def spawn_workers_parallel(n: int, scene_meta: Path, **kwargs) -> list[BinarySim2RealClient]:
-    workers = [BinarySim2RealClient(scene_meta, wait_ready=False, **kwargs) for _ in range(n)]
-    for w in workers:
-        w.wait_ready()
-    return workers
+    workers: list[BinarySim2RealClient] = []
+    try:
+        for _ in range(n):
+            workers.append(BinarySim2RealClient(scene_meta, wait_ready=False, **kwargs))
+        for w in workers:
+            w.wait_ready()
+        return workers
+    except BaseException:
+        for w in workers:
+            w.close()
+        raise
 
 
 class NewtonSim2RealVecEnv(VecEnv):
@@ -681,11 +704,13 @@ def _verify_dual_bundle_modality_isolation(dual_bundle_root: Path | None, obs_mo
 
 
 def _audit_exported_bundle_contract(bundle_dir: Path, *, obs_modality: str, hand_side: str, export_info: dict[str, Any]) -> dict[str, Any]:
-    """Enforce zero privileged leakage, <1e-6 NumPy parity, no_tactile zero-leakage, and deploy contract check."""
-    if float(export_info["zero_priv_leakage_diff"]) != 0.0:
-        raise RuntimeError(f"Non-zero privileged leakage: {export_info['zero_priv_leakage_diff']}")
-    if float(export_info["numpy_vs_pytorch_max_err"]) >= 1e-6:
-        raise RuntimeError(f"NumPy parity error >= 1e-6: {export_info['numpy_vs_pytorch_max_err']:.3e}")
+    """Enforce zero privileged leakage, finite <1e-6 NumPy parity, no_tactile zero-leakage, and deploy contract check."""
+    priv_diff = float(export_info["zero_priv_leakage_diff"])
+    if not (math.isfinite(priv_diff) and priv_diff == 0.0):
+        raise RuntimeError(f"Invalid or non-zero privileged leakage: {priv_diff!r}")
+    parity_err = float(export_info["numpy_vs_pytorch_max_err"])
+    if not (math.isfinite(parity_err) and parity_err < 1e-6):
+        raise RuntimeError(f"Invalid or >= 1e-6 NumPy parity error: {parity_err!r}")
     cfg = json.loads((bundle_dir / "deploy_config.json").read_text())
     contract = tactile_contract_check(
         cfg,
@@ -737,17 +762,19 @@ def run_smoke(args: argparse.Namespace) -> None:
     policy_obs_dim, critic_obs_dim = obs_dims_for_modality(obs_modality)
     set_random_seed(args.seed)
 
-    raw_vec = NewtonSim2RealVecEnv(
-        4,
-        args.scene_meta,
-        seed=args.seed,
-        episode_seconds=12.0,
-        goal_turns=args.goal_turns,
-        dr_level=0.5,
-        obs_modality=obs_modality,
-    )
-    vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
+    raw_vec: NewtonSim2RealVecEnv | None = None
+    vecnorm: VecNormalize | None = None
     try:
+        raw_vec = NewtonSim2RealVecEnv(
+            4,
+            args.scene_meta,
+            seed=args.seed,
+            episode_seconds=12.0,
+            goal_turns=args.goal_turns,
+            dr_level=0.5,
+            obs_modality=obs_modality,
+        )
+        vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
         model = PPO(
             AsymmetricActorCriticPolicy,
             vecnorm,
@@ -774,17 +801,19 @@ def run_smoke(args: argparse.Namespace) -> None:
         vecnorm.save(str(vn_p))
 
         # Reload & continue updating on target device
-        raw_vec2 = NewtonSim2RealVecEnv(
-            4,
-            args.scene_meta,
-            seed=args.seed + 1,
-            episode_seconds=12.0,
-            goal_turns=args.goal_turns,
-            dr_level=1.0,
-            obs_modality=obs_modality,
-        )
-        vecnorm2 = VecNormalize.load(str(vn_p), raw_vec2)
+        raw_vec2: NewtonSim2RealVecEnv | None = None
+        vecnorm2: VecNormalize | None = None
         try:
+            raw_vec2 = NewtonSim2RealVecEnv(
+                4,
+                args.scene_meta,
+                seed=args.seed + 1,
+                episode_seconds=12.0,
+                goal_turns=args.goal_turns,
+                dr_level=1.0,
+                obs_modality=obs_modality,
+            )
+            vecnorm2 = VecNormalize.load(str(vn_p), raw_vec2)
             model2 = PPO.load(str(ckpt), env=vecnorm2, device=device)
             model2.learn(total_timesteps=256, reset_num_timesteps=False, progress_bar=False)
             leak2 = verify_zero_privilege_leakage(model2)
@@ -798,7 +827,10 @@ def run_smoke(args: argparse.Namespace) -> None:
                 export_info=export_info,
             )
         finally:
-            vecnorm2.close()
+            if vecnorm2 is not None:
+                vecnorm2.close()
+            elif raw_vec2 is not None:
+                raw_vec2.close()
 
         summary = {
             "mode": "smoke",
@@ -817,7 +849,10 @@ def run_smoke(args: argparse.Namespace) -> None:
         print(json.dumps(summary, indent=2), flush=True)
         print(f"SIM2REAL ASYMMETRIC PPO {device.upper()} SMOKE PASSED!", flush=True)
     finally:
-        vecnorm.close()
+        if vecnorm is not None:
+            vecnorm.close()
+        elif raw_vec is not None:
+            raw_vec.close()
 
 
 def run_train(args: argparse.Namespace) -> None:
@@ -837,33 +872,36 @@ def run_train(args: argparse.Namespace) -> None:
     max_steps = int(round(args.episode_seconds / 0.02))
 
     init_dr = 1.0 if args.polish else 0.30
-    raw_vec = NewtonSim2RealVecEnv(
-        n_envs,
-        args.scene_meta,
-        seed=args.seed,
-        episode_seconds=args.episode_seconds,
-        goal_turns=args.goal_turns,
-        dr_level=init_dr,
-        polish=args.polish,
-        obs_modality=obs_modality,
-    )
-    if args.init_vecnorm is not None:
-        vecnorm = VecNormalize.load(str(args.init_vecnorm), raw_vec)
-        vecnorm.training = True
-        vecnorm.norm_reward = True
-    else:
-        vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
-    eval_workers = spawn_workers_parallel(
-        min(12, n_envs),
-        args.scene_meta,
-        episode_seconds=args.episode_seconds,
-        goal_turns=args.goal_turns,
-        dr_level=0.0,
-        polish=args.polish,
-        obs_modality=obs_modality,
-    )
+    raw_vec: NewtonSim2RealVecEnv | None = None
+    vecnorm: VecNormalize | None = None
+    eval_workers: list[BinarySim2RealClient] = []
 
     try:
+        raw_vec = NewtonSim2RealVecEnv(
+            n_envs,
+            args.scene_meta,
+            seed=args.seed,
+            episode_seconds=args.episode_seconds,
+            goal_turns=args.goal_turns,
+            dr_level=init_dr,
+            polish=args.polish,
+            obs_modality=obs_modality,
+        )
+        if args.init_vecnorm is not None:
+            vecnorm = VecNormalize.load(str(args.init_vecnorm), raw_vec)
+            vecnorm.training = True
+            vecnorm.norm_reward = True
+        else:
+            vecnorm = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
+        eval_workers = spawn_workers_parallel(
+            min(12, n_envs),
+            args.scene_meta,
+            episode_seconds=args.episode_seconds,
+            goal_turns=args.goal_turns,
+            dr_level=0.0,
+            polish=args.polish,
+            obs_modality=obs_modality,
+        )
         base_lr = 1.2e-4 if args.polish else 3e-4
 
         def lr_schedule(progress_remaining: float) -> float:
@@ -992,7 +1030,10 @@ def run_train(args: argparse.Namespace) -> None:
     finally:
         for w in eval_workers:
             w.close()
-        vecnorm.close()
+        if vecnorm is not None:
+            vecnorm.close()
+        elif raw_vec is not None:
+            raw_vec.close()
 
 
 def main() -> None:

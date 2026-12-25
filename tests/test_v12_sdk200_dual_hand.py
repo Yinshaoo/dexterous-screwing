@@ -14,6 +14,7 @@ import numpy as np
 
 from a32_knob_sim2real.asym_ppo import (
     AsymmetricActorCriticPolicy,
+    AsymmetricMlpExtractor,
     export_deploy_actor,
     verify_zero_privilege_leakage,
 )
@@ -33,10 +34,13 @@ from a32_knob_sim2real.hand_v12 import (
 )
 from a32_knob_sim2real.render_sim2real_video import camera_presets_for_side, resolve_hand_base_link
 from a32_knob_sim2real.train_sim2real_ppo import (
+    BinarySim2RealClient,
+    _audit_exported_bundle_contract,
     _verify_dual_bundle_modality_isolation,
     compute_eval_score,
     resolve_torch_device,
     should_promote_to_dual_bundle,
+    spawn_workers_parallel,
     write_deploy_config,
 )
 from a32_knob_sim2real.tactile_proxy import (
@@ -784,6 +788,239 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0, msg=name)
             self.assertIn("Invalid OBS_MODALITY", res.stderr, msg=name)
+
+    def test_p1_1_failed_dual_bundle_update_leaves_live_files_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            l_ok = troot / "l_ok"
+            r_ok = troot / "r_ok"
+            self._export_cpu_ppo_bundle(l_ok, hand_side="left", obs_modality=MODALITY_NO_TACTILE, seed=501)
+            self._export_cpu_ppo_bundle(r_ok, hand_side="right", obs_modality=MODALITY_NO_TACTILE, seed=502)
+
+            dual = troot / "live_dual"
+            update_dual_hand_bundle(dual, side="left", bundle_dir=l_ok, obs_modality=MODALITY_NO_TACTILE, source_run="/runs/l1")
+            update_dual_hand_bundle(dual, side="right", bundle_dir=r_ok, obs_modality=MODALITY_NO_TACTILE, source_run="/runs/r1")
+            validate_dual_hand_bundle(dual, require_both_ready=True, expected_obs_modality=MODALITY_NO_TACTILE)
+
+            # Snapshot live bytes on disk before triggering failing updates
+            watched = [
+                dual / "dual_hand_manifest.json",
+                dual / "left" / "actor_policy_weights.npz",
+                dual / "left" / "deploy_config.json",
+                dual / "right" / "actor_policy_weights.npz",
+                dual / "right" / "deploy_config.json",
+            ]
+            before_bytes = {p: p.read_bytes() for p in watched}
+
+            # (a) with_tactile source into live no_tactile dual bundle
+            l_wt = troot / "l_wt"
+            self._export_cpu_ppo_bundle(l_wt, hand_side="left", obs_modality=MODALITY_WITH_TACTILE, seed=503)
+            with self.assertRaises(ValueError):
+                update_dual_hand_bundle(dual, side="left", bundle_dir=l_wt, obs_modality=MODALITY_NO_TACTILE)
+
+            # (b) wrong hand_side (right config assigned to left)
+            with self.assertRaises(ChiralityViolationError):
+                update_dual_hand_bundle(dual, side="left", bundle_dir=r_ok, obs_modality=MODALITY_NO_TACTILE)
+
+            # (c) wrong screw_direction (ccw_loosen)
+            r_ccw = troot / "r_ccw"
+            shutil.copytree(r_ok, r_ccw)
+            rcfg = json.loads((r_ccw / "deploy_config.json").read_text())
+            rcfg["screw_direction"] = "ccw_loosen"
+            (r_ccw / "deploy_config.json").write_text(json.dumps(rcfg))
+            with self.assertRaises(ChiralityViolationError):
+                update_dual_hand_bundle(dual, side="right", bundle_dir=r_ccw, obs_modality=MODALITY_NO_TACTILE)
+
+            # (d) chiral weight copy (left weights relabeled as right)
+            r_dup = troot / "r_dup"
+            shutil.copytree(l_ok, r_dup)
+            dcfg = json.loads((r_dup / "deploy_config.json").read_text())
+            dcfg["hand_side"] = "right"
+            (r_dup / "deploy_config.json").write_text(json.dumps(dcfg))
+            with self.assertRaises(ChiralityViolationError):
+                update_dual_hand_bundle(dual, side="right", bundle_dir=r_dup, obs_modality=MODALITY_NO_TACTILE)
+
+            # Live disk files MUST be bit-identical and manifest validation MUST still pass!
+            for p, orig in before_bytes.items():
+                self.assertEqual(p.read_bytes(), orig, msg=f"Live file corrupted on failed update: {p}")
+            validate_dual_hand_bundle(dual, require_both_ready=True, expected_obs_modality=MODALITY_NO_TACTILE)
+
+    def test_p1_2_nan_weights_and_outputs_rejected_in_export_and_audit(self) -> None:
+        import gymnasium as gym
+        import torch
+        from stable_baselines3 import PPO
+        from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+
+        policy_dim, critic_dim = obs_dims_for_modality(MODALITY_WITH_TACTILE)
+
+        class _ZeroEnv(gym.Env):
+            def __init__(self):
+                self.observation_space = gym.spaces.Box(-20.0, 20.0, shape=(critic_dim,), dtype=np.float32)
+                self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
+
+            def reset(self, *, seed=None, options=None):
+                return np.zeros(critic_dim, dtype=np.float32), {}
+
+            def step(self, action):
+                return np.zeros(critic_dim, dtype=np.float32), 0.0, True, False, {}
+
+        vn = VecNormalize(DummyVecEnv([_ZeroEnv]), norm_obs=True, norm_reward=False, clip_obs=10.0)
+        model = PPO(
+            AsymmetricActorCriticPolicy,
+            vn,
+            n_steps=16,
+            batch_size=16,
+            policy_kwargs={"policy_dim": policy_dim, "pi_arch": (256, 256), "vf_arch": (256, 256)},
+            device="cpu",
+            seed=601,
+            verbose=0,
+        )
+        with torch.no_grad():
+            model.policy.action_net.bias[0] = float("nan")
+
+        with self.assertRaises((ValueError, RuntimeError)):
+            verify_zero_privilege_leakage(model)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises((ValueError, RuntimeError)):
+                export_deploy_actor(model, vn, Path(tmp) / "nan_out", export_onnx=False, obs_modality=MODALITY_WITH_TACTILE)
+
+            # Also test NaN in VecNormalize obs_rms (model weights finite, so verify_zero_privilege_leakage passes
+            # and export_deploy_actor's finiteness + PureNumpyActor guards must catch the NaN!).
+            with torch.no_grad():
+                model.policy.action_net.bias[0] = 0.0
+            vn.obs_rms.mean[0] = float("nan")
+            with self.assertRaises((ValueError, RuntimeError)):
+                export_deploy_actor(model, vn, Path(tmp) / "nan_vn_out", export_onnx=False, obs_modality=MODALITY_WITH_TACTILE)
+            vn.obs_rms.mean[0] = 0.0
+
+            # _audit_exported_bundle_contract must also reject NaN metrics explicitly
+            bdir = Path(tmp) / "ok_bundle"
+            self._export_cpu_ppo_bundle(bdir, hand_side="left", obs_modality=MODALITY_WITH_TACTILE, seed=602)
+            with self.assertRaises(RuntimeError):
+                _audit_exported_bundle_contract(
+                    bdir,
+                    obs_modality=MODALITY_WITH_TACTILE,
+                    hand_side="left",
+                    export_info={"zero_priv_leakage_diff": 0.0, "numpy_vs_pytorch_max_err": float("nan"), "policy_obs_dim": 233},
+                )
+            with self.assertRaises(RuntimeError):
+                _audit_exported_bundle_contract(
+                    bdir,
+                    obs_modality=MODALITY_WITH_TACTILE,
+                    hand_side="left",
+                    export_info={"zero_priv_leakage_diff": float("nan"), "numpy_vs_pytorch_max_err": 1e-8, "policy_obs_dim": 233},
+                )
+
+    def test_p1_3_worker_close_and_spawn_failure_reap_and_close_fds(self) -> None:
+        import struct
+        import subprocess
+        import sys
+        from unittest import mock
+
+        spawned_procs: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        def _fake_popen(_cmd, **kwargs):
+            # First worker emits valid 240D handshake and waits for b'C'; second emits bad magic and exits.
+            idx = len(spawned_procs)
+            if idx == 0:
+                code = (
+                    "import struct, sys; "
+                    "sys.stdout.buffer.write(struct.pack('<BII', 0xAA, 240, 13)); sys.stdout.buffer.flush(); "
+                    "sys.stdin.buffer.read(1)"
+                )
+            else:
+                code = (
+                    "import struct, sys; "
+                    "sys.stdout.buffer.write(struct.pack('<BII', 0x00, 0, 0)); sys.stdout.buffer.flush()"
+                )
+            p = real_popen(
+                [sys.executable, "-u", "-c", code],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            spawned_procs.append(p)
+            return p
+
+        with mock.patch("a32_knob_sim2real.train_sim2real_ppo.subprocess.Popen", side_effect=_fake_popen):
+            with self.assertRaises(RuntimeError):
+                spawn_workers_parallel(2, Path("/nonexistent/scene_meta.json"), obs_modality=MODALITY_NO_TACTILE)
+
+        self.assertEqual(len(spawned_procs), 2)
+        for p in spawned_procs:
+            self.assertIsNotNone(p.poll(), "Orphan subprocess was not reaped after spawn/handshake failure")
+            assert p.stdin is not None and p.stdout is not None
+            self.assertTrue(p.stdin.closed, "Worker stdin pipe FD leaked")
+            self.assertTrue(p.stdout.closed, "Worker stdout pipe FD leaked")
+
+    def test_p2_legacy_forbidden_scan_actor_finiteness_and_bool_guards(self) -> None:
+        # P2-2: bool rejected for policy_dim / feature_dim
+        with self.assertRaises(ValueError):
+            AsymmetricMlpExtractor(240, policy_dim=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            AsymmetricMlpExtractor(True, policy_dim=197)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            bdir = troot / "legacy_bundle"
+            self._export_cpu_ppo_bundle(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, seed=701)
+
+            # P2-1: Legacy config omitting "modality" MUST still fail forbidden-key scan
+            cfg_p = bdir / "deploy_config.json"
+            legacy_cfg = {
+                "hand_model": A3_HAND_MODEL_V12,
+                "hand_side": "left",
+                "sdk_version": "2.0.0",
+                "screw_direction": "cw_tighten",
+                "gait_knots_12": np.zeros((4, 12)).tolist(),
+                "start_qpos_rad": np.zeros(20).tolist(),
+                "urdf_lower_20": np.zeros(20).tolist(),
+                "urdf_upper_20": np.ones(20).tolist(),
+                "policy_lower_12": np.zeros(12).tolist(),
+                "policy_upper_12": np.ones(12).tolist(),
+                "uses_iq_feed_0x212": True,
+            }
+            cfg_p.write_text(json.dumps(legacy_cfg))
+            with self.assertRaises(TactileContractError):
+                Sim2RealKnobController(bdir)
+
+            legacy_cfg.pop("uses_iq_feed_0x212")
+            legacy_cfg["legacy_note"] = "feeds setTouchIqFeed CAN 0x212"
+            cfg_p.write_text(json.dumps(legacy_cfg))
+            with self.assertRaises(TactileContractError):
+                Sim2RealKnobController(bdir)
+
+            # P2-2: PureNumpyActor rejects NaN weights, negative obs_var, bool dims, and non-finite inputs
+            npz_p = bdir / "actor_policy_weights.npz"
+            with np.load(npz_p) as d:
+                base_w = {k: d[k].copy() for k in d.files}
+
+            bad_nan = troot / "bad_nan.npz"
+            w_nan = {**base_w, "w0": base_w["w0"].copy()}
+            w_nan["w0"][0, 0] = np.float32("nan")
+            np.savez(bad_nan, **w_nan)
+            with self.assertRaises(ValueError):
+                PureNumpyActor(bad_nan)
+
+            bad_var = troot / "bad_var.npz"
+            w_var = {**base_w, "obs_var": np.full_like(base_w["obs_var"], -1.0)}
+            np.savez(bad_var, **w_var)
+            with self.assertRaises(ValueError):
+                PureNumpyActor(bad_var)
+
+            bad_bool = troot / "bad_bool.npz"
+            w_bool = {**base_w, "policy_obs_dim": np.array(True, dtype=np.bool_)}
+            np.savez(bad_bool, **w_bool)
+            with self.assertRaises(ValueError):
+                PureNumpyActor(bad_bool)
+
+            good_actor = PureNumpyActor(npz_p)
+            nan_obs = np.zeros(197, dtype=np.float32)
+            nan_obs[5] = float("nan")
+            with self.assertRaises(ValueError):
+                good_actor(nan_obs)
 
 
 if __name__ == "__main__":
