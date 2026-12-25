@@ -18,11 +18,11 @@ from scipy.optimize import least_squares
 
 from a32_knob_sim2real.env_sim2real import A32KnobSim2RealEnv
 from a32_knob_sim2real.gait_math import BASE_FREQ_HZ, BLEND_STEPS, eval_gait_knots
-from robot_sim.scenes.screwdriver.grasp import _pad_frames
-from robot_sim.scenes.screwdriver.scene import platform_hand
+from a32_knob_sim2real.hand_v12 import DEFAULT_DATA_ROOT, load_hand_from_scene_meta, pad_frames
+from a32_knob_sim2real.sdk_v2 import SDK2_SAFE_LOWER_RAD_20, SDK2_SAFE_UPPER_RAD_20
 
 
-DEFAULT_SCENE_META = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/scene/scene_meta.json")
+DEFAULT_SCENE_META = DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12" / "scene_left" / "scene_meta.json"
 
 
 def _finger_ellipse(u: float, *, r_drive_in: float, r_lift_out: float, tang_amp: float, duty: float = 0.66) -> tuple[float, float, float]:
@@ -63,17 +63,17 @@ def solve_gentle_tripod_knots(
     duty: float = 0.66,
 ) -> dict:
     """Solve smooth periodic 12D joint knots q_ref[k] centered at fixed-wrist pad height `grip_z + dz_bias`."""
-    hand = platform_hand()
+    hand = load_hand_from_scene_meta(scene_meta)
     m = mujoco.MjModel.from_xml_path(scene_meta["scene_xml"])
     d = mujoco.MjData(m)
     q_nom = np.asarray(scene_meta["nominal_qpos_rad"], dtype=np.float64)
     q_adrs = np.array([int(m.joint(jn).qposadr[0]) for jn in hand.joints], dtype=int)
     f_bids = np.array([int(m.body(fn).id) for fn in hand.fingers[:3]], dtype=int)
-    pads_local, pad_norms_local = _pad_frames(hand)
+    pads_local, pad_norms_local = pad_frames(hand)
 
     flex_floor = np.asarray(scene_meta["physics"]["natural_flexion_floor_rad"], dtype=np.float64)
-    lo12 = np.maximum(hand.limits[:12, 0], flex_floor)
-    hi12 = hand.limits[:12, 1].copy()
+    lo12 = np.maximum(np.maximum(hand.limits[:12, 0], SDK2_SAFE_LOWER_RAD_20[:12]), flex_floor)
+    hi12 = np.minimum(hand.limits[:12, 1], SDK2_SAFE_UPPER_RAD_20[:12]).copy()
 
     d.qpos[:] = 0.0
     d.qpos[q_adrs] = q_nom

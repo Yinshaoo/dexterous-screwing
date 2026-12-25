@@ -26,7 +26,7 @@ def main() -> None:
         raise RuntimeError("Must run inside Slurm job on TenseiNode1")
 
     t0 = time.monotonic()
-    scene_dir = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/scene")
+    scene_dir = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/scene")
     meta = build_all20_from_existing(scene_dir)
     env = A32MultiKnobEnv(meta)
     c = env.contract_summary()

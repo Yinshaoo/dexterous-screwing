@@ -12,7 +12,7 @@
 
 *Pure finger-contact manipulation — zero tool/knob actuators, zero external torque injection, zero weld constraints, and strictly `0.0°` wrist yaw.*
 
-[Watch Full-HD 1.0x MP4 & Deploy Bundle (`v0.4.0`)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.4.0) · [Sim-to-Real Deploy Guide](a32_knob_sim2real/README.md) · [Benchmark Summary](#benchmark-summary) · [Quick Start](#quick-start)
+[Watch Full-HD 1.0x MP4 & Deploy Bundle (`v0.4.0`)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.4.0) · [Sim-to-Real Deploy Guide](a32_knob_sim2real/README.md) · [Benchmark Summary](#benchmark-summary) · [Quick Start](#quick-start) · [Repo Map](docs/repo-map.md) · [Dev Workflow](docs/development-workflow.md)
 
 </div>
 
@@ -139,8 +139,14 @@ dexterous-screwing/
 ├── a32_multi_knob/         # 4x5 (20-knob) 3-finger cooperative residual PPO, all-20 sequential demo & streaming renderer
 ├── a32_knob_board/         # Single 25 mm 6-lobe star knob high-speed 12D PPO & dual-view renderer
 ├── a32_ph2_screwdriver/    # Free 6-DoF PH2 screwdriver 55-cycle reference, 132D residual PPO & comparison renderer
-├── docs/                   # Experiment reports, physics contracts & compact README preview media
+├── docs/                   # Experiment reports, repo-map, dev workflow & compact README preview media
+│   ├── repo-map.md         # Single-page index of packages, entrypoints & platform dependency pin
+│   ├── development-workflow.md  # Context management, artifact hygiene & dual-track async review rules
 │   └── media/              # Auto-playing inline GIF teasers & final-state showcase image
+├── scripts/
+│   └── repo_guard.py       # Public-safe hygiene check (secrets, forbidden files, links & syntax)
+├── tests/
+│   └── test_v12_sdk200_dual_hand.py  # CPU tests for A3.2_v1.2 symmetry, SDK 2.0.0 & chirality guard
 ├── pyproject.toml
 └── README.md
 ```

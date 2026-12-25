@@ -8,12 +8,14 @@ import math
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from a32_knob_sim2real.env_sim2real import A32KnobSim2RealEnv
 from a32_knob_sim2real.gait_math import BASE_FREQ_HZ, BLEND_STEPS, eval_gait_knots
+from a32_knob_sim2real.hand_v12 import DEFAULT_DATA_ROOT
 
 
-DEFAULT_SCENE_DIR = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/scene")
+DEFAULT_SCENE_DIR = DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12" / "scene_left"
 
 
 def main() -> None:
@@ -60,7 +62,9 @@ def main() -> None:
         "slew_scale": 0.85,
     }
     obs_nom = env.reset(init_q_override=env.start_q, init_yaw_rad=0.0, dr_level=0.0)
+    knob_center = env.data.xpos[env.knob_body] + np.array([0.0, 0.0, float(env.physics["dimensions_m"]["head_height"]) * 0.5])
     pad_nom = obs_nom["pad_rel_knob_m"].mean(axis=0).copy()
+    pad_nom_world = knob_center + pad_nom
     obs_dr = env.reset(init_q_override=env.start_q, init_yaw_rad=1.234, explicit_dr=explicit)
     pos_dr_0 = env.data.xpos[env.base_body].copy()
     pad_dr_0 = obs_dr["pad_rel_knob_m"].mean(axis=0).copy()
@@ -69,16 +73,22 @@ def main() -> None:
         obs_after = env.step(env.start_q)
     pos_dr_25 = env.data.xpos[env.base_body].copy()
     delta_mm = (pad_dr_0 - pad_nom) * 1000.0
+    p_pivot = np.array([0.0, 0.0, float(meta.get("grip_z_m", 0.050))], dtype=np.float64)
+    r_err = Rotation.from_euler("xyz", np.deg2rad(explicit["mount_rpy_deg"]))
+    expected_world = p_pivot + r_err.apply(pad_nom_world - p_pivot) + np.asarray(explicit["offset_xyz_mm"], dtype=np.float64) * 1e-3
+    expected_delta_mm = (expected_world - pad_nom_world) * 1000.0
     report["dr_runtime_verification"] = {
         "requested_offset_mm": explicit["offset_xyz_mm"],
+        "expected_tcp_shift_mm": np.round(expected_delta_mm, 3).tolist(),
         "measured_tcp_shift_mm": np.round(delta_mm, 3).tolist(),
+        "tcp_shift_error_mm": round(float(np.linalg.norm(delta_mm - expected_delta_mm)), 4),
         "base_locked_after_25_steps_m": float(np.linalg.norm(pos_dr_25 - pos_dr_0)),
         "init_contacts_at_3p5mm_offset": init_contacts_dr,
         "measured_thread_friction_nm": float(env.native.dof_frictionloss[env.screw_dof[1]]),
         "measured_act0_kp": float(env.native.actuator_gainprm[env.hand_act_ids[0], 0]),
         "measured_act0_forcerange": env.native.actuator_forcerange[env.hand_act_ids[0]].tolist(),
         "pass": bool(
-            np.allclose(delta_mm, explicit["offset_xyz_mm"], atol=0.35)
+            np.allclose(delta_mm, expected_delta_mm, atol=0.05)
             and np.linalg.norm(pos_dr_25 - pos_dr_0) < 1e-7
             and init_contacts_dr == 0
             and abs(float(env.native.dof_frictionloss[env.screw_dof[1]]) - 0.012) < 1e-6

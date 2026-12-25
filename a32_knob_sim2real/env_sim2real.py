@@ -1,7 +1,7 @@
 """Native Newton 1.9 SolverMuJoCo fixed-wrist Sim-to-Real environment for A3.2 + 25 mm 6-Lobe Star Knob.
 
 Strict hardware-aligned physical contracts verified at startup and every step:
-  - Exact 20 actuators (`nu == 20`): ONLY the 20 A3.2 left-hand joints! ZERO wrist joints, ZERO wrist actuators!
+  - Exact 20 actuators (`nu == 20`): ONLY the 20 A3.2 hand joints (left or right)! ZERO wrist joints, ZERO wrist actuators!
   - Knob screw has NO actuators and NO external forces (`qfrc_applied == 0`, `xfrc_applied == 0`).
   - Zero contact gap (`rigid_gap = 0.0`), native MuJoCo elliptic contacts, hand self-collision enabled.
   - Per-finger 3D contact force vector & Euclidean norm `||F_i||_2` (stricter than normal-only force for <= 4 N!).
@@ -26,9 +26,13 @@ import newton
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from robot_sim.scenes.screwdriver.grasp import _pad_frames
-from robot_sim.scenes.screwdriver.scene import Hand, platform_hand, quat
-from robot_sim.scenes.screwdriver.simulation import named_index
+from a32_knob_sim2real.hand_v12 import (
+    HandAsset,
+    load_hand_from_scene_meta,
+    named_index,
+    pad_frames,
+    quat,
+)
 
 
 ACTIVE_DISTAL_LINKS = (
@@ -46,10 +50,10 @@ class A32KnobSim2RealEnv:
         self,
         scene_meta: dict,
         *,
-        hand: Hand | None = None,
+        hand: HandAsset | None = None,
     ):
         self.meta = scene_meta
-        self.hand = hand or platform_hand()
+        self.hand = hand or load_hand_from_scene_meta(scene_meta)
         self.physics = scene_meta["physics"]
         self.belly_zones = scene_meta["belly_pad_zones"]
         self.pitch = float(self.physics["dimensions_m"]["pitch"])
@@ -106,7 +110,7 @@ class A32KnobSim2RealEnv:
         self.native, self.data = self.solver.mj_model, self.solver.mj_data
         self.initial_state_q = self.state_in.joint_q.numpy().copy()
         self.initial_targets = self.model.joint_target_q.numpy().copy()
-        self.pads_local, self.pad_normals_local = _pad_frames(self.hand)
+        self.pads_local, self.pad_normals_local = pad_frames(self.hand)
         self._resolve_and_verify()
         self._snapshot_nominal_model()
         self.dr_info: dict = {}

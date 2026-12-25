@@ -23,7 +23,7 @@ from robot_sim.scenes.screwdriver.grasp import _pad_frames
 from robot_sim.scenes.screwdriver.scene import Hand, _hand_mjcf, fmt, platform_hand, quat
 
 
-ASSET_DIR = Path("/data/shared/yinsh/lyn-bolt-nut/assets/ph2_a32_stock")
+ASSET_DIR = Path("/data/shared/yinsh/dexterous-screwing/assets/ph2_a32_stock")
 WRIST_JOINTS = ("wrist_x", "wrist_y", "wrist_z", "wrist_pitch", "wrist_roll")
 
 # Explicit simulation assumptions (NOT hardware calibration)

@@ -28,9 +28,9 @@ from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import VecEnv, VecNormalize
 
 
-REPO_ROOT = Path("/home/yinsh/code/lyn-bolt-nut")
-WORKER_PY = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/env-ae4adf9-mjcf/bin/python")
-DEFAULT_SCENE_META = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/scene/train_scene_meta.json")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKER_PY = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/env-ae4adf9-mjcf/bin/python")
+DEFAULT_SCENE_META = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/scene/train_scene_meta.json")
 OBS_DIM = 104
 ACT_DIM = 13
 
@@ -44,8 +44,8 @@ def sha256_file(path: Path) -> str:
 
 def _worker_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["PYTHONPATH"] = f"/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/src:{REPO_ROOT}"
-    env["WARP_CACHE_PATH"] = "/data/shared/yinsh/lyn-bolt-nut/platform-migration/warp-cache"
+    env["PYTHONPATH"] = f"/data/shared/yinsh/dexterous-screwing/platform-migration/platform-ae4adf9/src:{REPO_ROOT}"
+    env["WARP_CACHE_PATH"] = "/data/shared/yinsh/dexterous-screwing/platform-migration/warp-cache"
     env["OMP_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
@@ -580,7 +580,9 @@ def run_train(args: argparse.Namespace) -> None:
     (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
     with tarfile.open(out / "source.tar.gz", "w:gz") as tar:
         for p in ("a32_multi_knob", "AGENTS.md"):
-            tar.add(REPO_ROOT / p, arcname=p, filter=lambda ti: None if "__pycache__" in ti.name else ti)
+            src = REPO_ROOT / p
+            if src.exists():
+                tar.add(src, arcname=p, filter=lambda ti: None if "__pycache__" in ti.name else ti)
     (out / "source.sha256").write_text(sha256_file(out / "source.tar.gz") + "\n")
     deps = sorted(f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions())
     (out / "requirements.lock.txt").write_text("\n".join(deps) + "\n")

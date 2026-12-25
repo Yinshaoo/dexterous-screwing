@@ -252,6 +252,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--scene-meta", type=Path, required=True)
     p.add_argument("--bundle-dir", type=Path, required=True)
+    p.add_argument("--hand-side", choices=("left", "right"), default=None, help="Override hand side (defaults to scene_meta.hand_side)")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--goal-turns", type=float, default=9.0)
     p.add_argument("--episode-seconds", type=float, default=20.0)
@@ -260,8 +261,9 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     meta = json.loads(args.scene_meta.read_text())
+    hand_side = args.hand_side or str(meta.get("hand_side", "left"))
     env = A32KnobSim2RealEnv(meta)
-    ctrl = Sim2RealKnobController(args.bundle_dir, startup_ramp_s=0.0)
+    ctrl = Sim2RealKnobController(args.bundle_dir, hand_side=hand_side, startup_ramp_s=0.0)
 
     # 1. 24 held-out 360-deg nominal episodes (DR=0.0) + save episode 0 trace for bit-exact replay & video!
     nom_rows = []
@@ -342,7 +344,11 @@ def main() -> None:
     ], indent=2) + "\n")
 
     cert = {
-        "bundle_dir": str(args.bundle_dir),
+        "bundle_dir": str(ctrl.bundle_dir),
+        "hand_model": ctrl.hand_model,
+        "hand_side": ctrl.hand_side,
+        "sdk_version": ctrl.sdk_version,
+        "screw_direction": ctrl.screw_direction,
         "goal_turns": args.goal_turns,
         "zero_privileged_obs_verified": True,
         "fixed_wrist_verified": True,

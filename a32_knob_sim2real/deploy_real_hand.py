@@ -1,15 +1,23 @@
 """Standalone zero-dependency Real-Hardware Deployment SDK for A3.2 Fixed-Wrist Single-Knob Screwing.
 
 Requires ONLY Python 3 + NumPy (NO Newton, NO MuJoCo, NO PyTorch, NO SB3!).
-Runs 197D pure-proprioception MLP inference in < 0.08 ms per 50 Hz step on any Linux/Jetson/x86 host.
+Runs 197D pure-proprioception MLP inference in < 0.3 ms per 50 Hz step on any Linux/Jetson/x86 host.
+
+Supports BOTH `A3.2_v1.2` (left and right hands, wrist-flange origin, 24 convex hulls) and legacy
+`tsensei_v3_2_20d_1204` deploy bundles, with native **A3 C++ Control SDK 2.0.0** (`setJointAnglesDeg`)
+degree conversion and strict rotary limit clamping (`ThumbRoll <= 119.75 deg`, `ThumbFlex <= 99.69 deg`,
+4-finger yaw `+/-20.0 deg`).
 
 Hardware Interface:
   - Inputs at 50 Hz (`dt = 0.02 s`):
-      * `q20_meas_rad`: 20D measured joint angles in exact `tsensei_v3_2_20d_1204` left-hand joint order
-      * `qd20_meas_rad_s`: 20D measured joint velocities (or pass `None` to compute filtered finite differences!)
+      * `q20_meas_rad`: 20D measured joint angles in exact `a3::Joint` (`A32_JOINT_ORDER`) order
+      * `qd20_meas_rad_s`: 20D measured joint velocities (or pass `None` for filtered finite differences)
+      * Or call `step_sdk2_deg(q20_meas_deg, qd20_meas_deg_s)` directly in SDK 2.0.0 degree units!
   - Output at 50 Hz:
-      * `q20_cmd_rad`: 20D safe position target command (slew-rate clamped, URDF-limit clamped, smooth blend-in)
-      * `telemetry`: dict with gait phase, cadence Hz, joint tracking deflection `err_norm_rad`, and `stall_detected`!
+      * `q20_cmd_rad` (or `q20_cmd_deg` via `step_sdk2_deg`): 20D safe position target command
+        (slew-rate clamped, URDF + SDK 2.0.0 rotary-limit clamped, smooth cosine blend-in)
+      * `telemetry`: dict with hand side, SDK 2.0.0 status, gait phase, cadence Hz, tracking deflection,
+        and pure-proprioceptive `stall_detected`.
 """
 
 from __future__ import annotations
@@ -30,30 +38,22 @@ from a32_knob_sim2real.gait_math import (
     ProprioceptionHistory,
     compute_residual_target_20,
 )
-
-
-A32_LEFT_JOINT_ORDER = (
-    "thumb_base_rotation_axis1_joint",
-    "thumb_base_rotation_axis2_joint",
-    "thumb_mcp_flexion_extension_joint",
-    "thumb_ip_flexion_extension_joint",
-    "index_mcp_flexion_extension_joint",
-    "index_mcp_abduction_adduction_joint",
-    "index_pip_flexion_extension_joint",
-    "index_dip_flexion_extension_joint",
-    "middle_mcp_flexion_extension_joint",
-    "middle_mcp_abduction_adduction_joint",
-    "middle_pip_flexion_extension_joint",
-    "middle_dip_flexion_extension_joint",
-    "ring_mcp_flexion_extension_joint",
-    "ring_mcp_abduction_adduction_joint",
-    "ring_pip_flexion_extension_joint",
-    "ring_dip_flexion_extension_joint",
-    "little_mcp_flexion_extension_joint",
-    "little_mcp_abduction_adduction_joint",
-    "little_pip_flexion_extension_joint",
-    "little_dip_flexion_extension_joint",
+from a32_knob_sim2real.sdk_v2 import (
+    A3_HAND_MODEL_LEGACY,
+    A3_SDK_VERSION,
+    A32_URDF_JOINT_ORDER,
+    RIGHT_HAND_SDK2_LINKAGE_NOTE,
+    VALID_HAND_SIDES,
+    clamp_rad_for_sdk2,
+    rad_to_sdk2_deg,
+    sdk2_deg_to_rad,
+    validate_dual_hand_bundle,
 )
+
+
+A32_JOINT_ORDER = A32_URDF_JOINT_ORDER
+# Backwards-compatible alias kept for existing callers.
+A32_LEFT_JOINT_ORDER = A32_URDF_JOINT_ORDER
 
 
 def _layer_norm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> np.ndarray:
@@ -88,21 +88,57 @@ class PureNumpyActor:
         return np.clip(act, -1.0, 1.0).astype(np.float32)
 
 
+def resolve_side_bundle_dir(bundle_dir: Path | str, hand_side: str | None = None) -> Path:
+    """Resolve either a single-side bundle directory OR a dual-hand (`left/` + `right/`) root."""
+    bdir = Path(bundle_dir)
+    if (bdir / "dual_hand_manifest.json").is_file():
+        manifest = validate_dual_hand_bundle(bdir, require_both_ready=False)
+        side = hand_side or "left"
+        if side not in VALID_HAND_SIDES:
+            raise ValueError(f"Invalid hand_side={side!r}; expected one of {VALID_HAND_SIDES}")
+        entry = manifest["sides"][side]
+        if entry["status"] != "ready":
+            raise RuntimeError(
+                f"Dual-hand bundle {bdir} side '{side}' has status={entry['status']!r} "
+                f"({entry.get('note', 'not trained yet')})."
+            )
+        return bdir / entry["subdir"]
+    if hand_side is not None and (bdir / "deploy_config.json").is_file():
+        cfg = json.loads((bdir / "deploy_config.json").read_text())
+        cfg_side = cfg.get("hand_side", "left")
+        if cfg_side != hand_side:
+            raise ValueError(f"Bundle {bdir} is for hand_side={cfg_side!r}, cannot load as {hand_side!r}")
+    return bdir
+
+
 class Sim2RealKnobController:
-    """Hardware-ready 50 Hz Pure-Proprioception Controller with safety guardrails & bottom-out stall detection."""
+    """Hardware-ready 50 Hz Pure-Proprioception Controller with SDK 2.0.0 safety guardrails & stall detection."""
 
     def __init__(
         self,
         bundle_dir: Path | str,
         *,
+        hand_side: str | None = None,
         dt: float = CONTROL_DT,
         slew_rate_rad_s: float = 4.5,
         startup_ramp_s: float = 0.0,
         stall_err_thresh_rad: float = 0.16,
         stall_hold_s: float = 1.2,
+        enforce_sdk2_limits: bool = True,
     ):
-        bdir = Path(bundle_dir)
+        bdir = resolve_side_bundle_dir(bundle_dir, hand_side=hand_side)
+        self.bundle_dir = bdir
         self.cfg = json.loads((bdir / "deploy_config.json").read_text())
+        self.hand_side = str(self.cfg.get("hand_side", "left"))
+        self.hand_model = str(self.cfg.get("hand_model", A3_HAND_MODEL_LEGACY))
+        self.sdk_version = str(self.cfg.get("sdk_version", A3_SDK_VERSION))
+        self.screw_direction = str(self.cfg.get("screw_direction", "cw_tighten"))
+        self.enforce_sdk2_limits = bool(enforce_sdk2_limits)
+        if self.hand_side == "right":
+            self.hardware_linkage_note = self.cfg.get("right_hand_linkage_note", RIGHT_HAND_SDK2_LINKAGE_NOTE)
+        else:
+            self.hardware_linkage_note = ""
+
         self.actor = PureNumpyActor(bdir / "actor_policy_weights.npz")
         self.knots12 = np.asarray(self.cfg["gait_knots_12"], dtype=np.float64)
         self.q_start20 = np.asarray(self.cfg["start_qpos_rad"], dtype=np.float64)
@@ -121,6 +157,11 @@ class Sim2RealKnobController:
         self.hist = ProprioceptionHistory(self.lower12, self.upper12)
         self.reset(self.q_start20)
 
+    def _clamp_target20(self, q_des: np.ndarray) -> np.ndarray:
+        if self.enforce_sdk2_limits:
+            return clamp_rad_for_sdk2(q_des, urdf_lo20=self.urdf_lo20, urdf_hi20=self.urdf_hi20)
+        return np.clip(q_des, self.urdf_lo20, self.urdf_hi20)
+
     def reset(self, q20_current_rad: np.ndarray | None = None) -> None:
         q0 = self.q_start20.copy() if q20_current_rad is None else np.asarray(q20_current_rad, dtype=np.float64).copy()
         if q0.shape != (20,) or not np.isfinite(q0).all():
@@ -128,7 +169,7 @@ class Sim2RealKnobController:
         self._q_init_hw = q0.copy()
         self._q_prev_meas = q0.copy()
         self._qd_filt = np.zeros(20, dtype=np.float64)
-        self.q_cmd20 = q0.copy()
+        self.q_cmd20 = self._clamp_target20(q0)
         self.prev_act13 = np.zeros(ACT_DIM, dtype=np.float64)
         self.res12 = np.zeros(12, dtype=np.float64)
         self.phi = 0.0
@@ -140,6 +181,10 @@ class Sim2RealKnobController:
         self.stall_detected = False
         self.hist.reset(q0[:12], self.q_cmd20[:12])
 
+    def reset_sdk2_deg(self, q20_current_deg: np.ndarray | None = None) -> None:
+        """Reset controller from SDK 2.0.0 joint angles in degrees."""
+        self.reset(None if q20_current_deg is None else sdk2_deg_to_rad(q20_current_deg))
+
     def step(
         self,
         q20_meas_rad: np.ndarray,
@@ -147,7 +192,7 @@ class Sim2RealKnobController:
         *,
         apply_slew_clamp: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Run one 50 Hz control tick using STRICTLY real proprioceptive measurements."""
+        """Run one 50 Hz control tick using STRICTLY real proprioceptive measurements (radians)."""
         q_meas = np.asarray(q20_meas_rad, dtype=np.float64).reshape(20)
         if not np.isfinite(q_meas).all():
             raise RuntimeError("WATCHDOG: non-finite joint encoder reading!")
@@ -165,11 +210,10 @@ class Sim2RealKnobController:
         # Optional smooth hardware startup ramp from arbitrary initial posture -> safe wide q_start20
         if self.step_idx < self.startup_ramp_steps:
             alpha = 0.5 - 0.5 * math.cos(math.pi * (self.step_idx + 1) / self.startup_ramp_steps)
-            q_des = (1.0 - alpha) * self._q_init_hw + alpha * self.q_start20
-            q_des = np.clip(q_des, self.urdf_lo20, self.urdf_hi20)
+            q_des = self._clamp_target20((1.0 - alpha) * self._q_init_hw + alpha * self.q_start20)
             if apply_slew_clamp:
                 dq_max = self.slew_rate * self.dt
-                self.q_cmd20 = self.q_cmd20 + np.clip(q_des - self.q_cmd20, -dq_max, dq_max)
+                self.q_cmd20 = self._clamp_target20(self.q_cmd20 + np.clip(q_des - self.q_cmd20, -dq_max, dq_max))
             else:
                 self.q_cmd20 = q_des
             self.step_idx += 1
@@ -177,6 +221,8 @@ class Sim2RealKnobController:
                 self.hist.reset(q_meas[:12], self.q_cmd20[:12])
             return self.q_cmd20.copy(), {
                 "mode": "startup_ramp",
+                "hand_side": self.hand_side,
+                "sdk_version": A3_SDK_VERSION,
                 "step": self.step_idx,
                 "phi": 0.0,
                 "freq_hz": 0.0,
@@ -209,10 +255,10 @@ class Sim2RealKnobController:
             dt=self.dt,
             blend_steps=BLEND_STEPS,
         )
-        q_des = np.clip(q_des, self.urdf_lo20, self.urdf_hi20)
+        q_des = self._clamp_target20(q_des)
         if apply_slew_clamp:
             dq_max = self.slew_rate * self.dt
-            q_out = self.q_cmd20 + np.clip(q_des - self.q_cmd20, -dq_max, dq_max)
+            q_out = self._clamp_target20(self.q_cmd20 + np.clip(q_des - self.q_cmd20, -dq_max, dq_max))
         else:
             q_out = q_des
 
@@ -232,6 +278,8 @@ class Sim2RealKnobController:
         self.policy_step_idx += 1
         return q_out.copy(), {
             "mode": "screwing",
+            "hand_side": self.hand_side,
+            "sdk_version": A3_SDK_VERSION,
             "step": self.step_idx,
             "policy_step": self.policy_step_idx,
             "phi": round(self.phi, 4),
@@ -242,6 +290,24 @@ class Sim2RealKnobController:
             "action13": act13.astype(np.float32),
         }
 
+    def step_sdk2_deg(
+        self,
+        q20_meas_deg: np.ndarray,
+        qd20_meas_deg_s: np.ndarray | None = None,
+        *,
+        apply_slew_clamp: bool = True,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Run one 50 Hz tick in native A3 C++ SDK 2.0.0 degree units (`setJointAnglesDeg` ready)."""
+        q_rad = sdk2_deg_to_rad(q20_meas_deg)
+        qd_rad_s = None if qd20_meas_deg_s is None else sdk2_deg_to_rad(qd20_meas_deg_s)
+        q_cmd_rad, tel = self.step(q_rad, qd_rad_s, apply_slew_clamp=apply_slew_clamp)
+        q_cmd_deg = rad_to_sdk2_deg(q_cmd_rad, strict=True)
+        return q_cmd_deg, tel
+
     def safe_release_target(self) -> np.ndarray:
-        """Return wide safe pre-approach open posture for clean withdrawal after screwing finishes."""
-        return self.q_start20.copy()
+        """Return wide safe pre-approach open posture (rad) for clean withdrawal after screwing finishes."""
+        return self._clamp_target20(self.q_start20.copy())
+
+    def safe_release_target_sdk2_deg(self) -> np.ndarray:
+        """Return wide safe pre-approach open posture in SDK 2.0.0 degrees (`float32[20]`)."""
+        return rad_to_sdk2_deg(self.safe_release_target(), strict=True)

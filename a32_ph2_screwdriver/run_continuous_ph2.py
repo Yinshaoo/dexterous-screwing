@@ -262,7 +262,7 @@ def main() -> None:
     parser.add_argument("--half-stroke-deg", type=float, default=18.0)
     parser.add_argument("--drive-steps", type=int, default=20)
     parser.add_argument("--reset-steps", type=int, default=14)
-    parser.add_argument("--output", type=Path, default=Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-continuous"))
+    parser.add_argument("--output", type=Path, default=Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-continuous"))
     args = parser.parse_args()
 
     out_dir = args.output

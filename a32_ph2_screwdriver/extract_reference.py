@@ -8,8 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
-SOURCE_DIR = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-continuous-55c")
-OUT_DIR = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl")
+SOURCE_DIR = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-continuous-55c")
+OUT_DIR = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl")
 
 PHASE_TO_ID = {
     "drive": 0,

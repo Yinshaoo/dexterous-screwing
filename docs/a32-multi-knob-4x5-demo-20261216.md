@@ -25,7 +25,7 @@
 - **三指 CW 切向力矩占比（拇指 / 食指 / 中指）**：**`31.4% / 34.0% / 34.6%`**（全部 24 角度最弱单指 `≥ 26.0%`）
 - 指腹接触纯度：**`96.0%`**，切向力矩支持率：**`92.5%`**
 - 邻域螺母碰撞力：**`0.00 N`**，最大螺旋误差：`0.25 mm`，手腕偏航：`0.000°`
-- 报告：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/demo-31118/audit_24angle/independent_24angle_audit.json`
+- 报告：`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/demo-31118/audit_24angle/independent_24angle_audit.json`
 
 ### 3.2 4×5 二十螺母木板单次连续 4 颗顺序演示与开环复现（Slurm `31118`）
 在单次不间断 39.10 秒仿真中依次拧紧 4 颗螺母（初相 `[15°, 128°, 245°, 310°]`）：
@@ -59,10 +59,10 @@
 
 ## 5. 关键产物
 - **全 20 颗 1.0x 原速双视角终版视频**（Slurm `31168`，`1280×720 @ 25 fps`，`174.52 s`，`129 MB`，SHA256 `640b670efe993fff193ae2dbf925abcbd3467c8428886c3621181263449f6327`）：
-  - `/data/shared/yinsh/lyn-bolt-nut/platform-migration/latest-videos/00_a32_multi_knob_4x5_all20_102rpm_1x.mp4`
-  - 原路径：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/demo-all20-31167/video/a32-multi-knob-4x5-all20-1x.mp4`
+  - `/data/shared/yinsh/dexterous-screwing/platform-migration/latest-videos/00_a32_multi_knob_4x5_all20_102rpm_1x.mp4`
+  - 原路径：`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/demo-all20-31167/video/a32-multi-knob-4x5-all20-1x.mp4`
 - **4 颗均衡版 1.0x 双视角视频**（Slurm `31130`，`39.16 s`，`31 MB`，SHA256 `e99eeb434b5a497ace0f8d0905ce56f42cbc30cd5bb607fada0007d2bf2f0b02`）：
-  - `/data/shared/yinsh/lyn-bolt-nut/platform-migration/latest-videos/00_a32_multi_knob_4x5_3finger_coop_1x.mp4`
-- 演示审计报告：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/demo-all20-31167/demo_all20_report.json`
-- 最优高速权重：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/ppo-fast-31149/best_all20_policy.zip` & `best_all20_vecnorm.pkl`
-- 静态 4×5 场景审计图：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/scene/board_4x5_audit.png`
+  - `/data/shared/yinsh/dexterous-screwing/platform-migration/latest-videos/00_a32_multi_knob_4x5_3finger_coop_1x.mp4`
+- 演示审计报告：`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/demo-all20-31167/demo_all20_report.json`
+- 最优高速权重：`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/ppo-fast-31149/best_all20_policy.zip` & `best_all20_vecnorm.pkl`
+- 静态 4×5 场景审计图：`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/scene/board_4x5_audit.png`

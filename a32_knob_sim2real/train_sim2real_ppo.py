@@ -30,11 +30,21 @@ from a32_knob_sim2real.asym_ppo import (
     verify_zero_privilege_leakage,
 )
 from a32_knob_sim2real.gait_math import ACT_DIM, CRITIC_OBS_DIM, POLICY_OBS_DIM
+from a32_knob_sim2real.hand_v12 import load_hand_from_scene_meta
+from a32_knob_sim2real.sdk_v2 import (
+    A3_SDK_INTERFACE_RELEASE,
+    A3_SDK_VERSION,
+    RIGHT_HAND_SDK2_LINKAGE_NOTE,
+    SDK2_SAFE_LOWER_RAD_20,
+    SDK2_SAFE_UPPER_RAD_20,
+    update_dual_hand_bundle,
+)
 
 
-REPO_ROOT = Path("/home/yinsh/code/lyn-bolt-nut")
-WORKER_PY = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/env-ae4adf9-mjcf/bin/python")
-DEFAULT_SCENE_META = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/scene/scene_meta.json")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data/shared/yinsh/dexterous-screwing"))
+WORKER_PY = DATA_ROOT / "platform-migration" / "env-ae4adf9-mjcf" / "bin" / "python"
+DEFAULT_SCENE_META = DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12" / "scene_left" / "scene_meta.json"
 
 EVAL_NOM_12_YAWS = [float((i * 30.0 + 7.5) % 360.0) for i in range(12)]
 AUDIT_NOM_24_YAWS = [float((i * 15.0 + 3.7) % 360.0) for i in range(24)]
@@ -46,8 +56,9 @@ def sha256_file(path: Path) -> str:
 
 def _worker_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["PYTHONPATH"] = f"/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/src:{REPO_ROOT}"
-    env["WARP_CACHE_PATH"] = "/data/shared/yinsh/lyn-bolt-nut/platform-migration/warp-cache"
+    env["DATA_ROOT"] = str(DATA_ROOT)
+    env["PYTHONPATH"] = f"{DATA_ROOT / 'platform-migration' / 'platform-ae4adf9' / 'src'}:{REPO_ROOT}"
+    env["WARP_CACHE_PATH"] = str(DATA_ROOT / "platform-migration" / "warp-cache")
     env["OMP_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
@@ -338,15 +349,26 @@ def evaluate_suite_parallel(
 
 
 def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal_turns: float) -> Path:
-    cap_path = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/assets/hand_capabilities/tsensei_v3_2_20d_1204.json")
-    cap = json.loads(cap_path.read_text())
-    pos_lim = np.asarray(cap["sides"]["left"]["limits"]["position_rad"], dtype=np.float64)
-    assert pos_lim.shape == (20, 2)
+    if "hand_urdf_lower_20" in scene_meta and "hand_urdf_upper_20" in scene_meta:
+        urdf_lo = np.asarray(scene_meta["hand_urdf_lower_20"], dtype=np.float64)
+        urdf_hi = np.asarray(scene_meta["hand_urdf_upper_20"], dtype=np.float64)
+    else:
+        hand = load_hand_from_scene_meta(scene_meta)
+        urdf_lo = hand.limits[:, 0].astype(np.float64)
+        urdf_hi = hand.limits[:, 1].astype(np.float64)
+    assert urdf_lo.shape == (20,) and urdf_hi.shape == (20,)
+    sdk_lo = np.maximum(urdf_lo, SDK2_SAFE_LOWER_RAD_20)
+    sdk_hi = np.minimum(urdf_hi, SDK2_SAFE_UPPER_RAD_20)
     flex_floor = np.asarray(scene_meta["physics"]["natural_flexion_floor_rad"], dtype=np.float64)
-    lower12 = np.maximum(pos_lim[:12, 0], flex_floor)
-    upper12 = pos_lim[:12, 1].copy()
+    lower12 = np.maximum(sdk_lo[:12], flex_floor)
+    upper12 = sdk_hi[:12].copy()
+    hand_side = str(scene_meta.get("hand_side", "left"))
     cfg = {
         "hand_model": scene_meta["hand_model"],
+        "hand_side": hand_side,
+        "sdk_version": A3_SDK_VERSION,
+        "sdk_interface_release": A3_SDK_INTERFACE_RELEASE,
+        "screw_direction": str(scene_meta.get("screw_direction", "cw_tighten")),
         "fixed_wrist": True,
         "control_hz": 50.0,
         "goal_turns_nominal": float(goal_turns),
@@ -355,8 +377,10 @@ def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal
         "hand_euler_xyz_deg": scene_meta["hand_euler_xyz_deg"],
         "start_qpos_rad": scene_meta["start_qpos_rad"],
         "nominal_qpos_rad": scene_meta["nominal_qpos_rad"],
-        "urdf_lower_20": pos_lim[:, 0].tolist(),
-        "urdf_upper_20": pos_lim[:, 1].tolist(),
+        "urdf_lower_20": urdf_lo.tolist(),
+        "urdf_upper_20": urdf_hi.tolist(),
+        "sdk2_lower_20": sdk_lo.tolist(),
+        "sdk2_upper_20": sdk_hi.tolist(),
         "policy_lower_12": lower12.tolist(),
         "policy_upper_12": upper12.tolist(),
         "gait_knots_12": gait_ref["knots_12"],
@@ -368,6 +392,8 @@ def write_deploy_config(scene_meta: dict, gait_ref: dict, out_dir: Path, *, goal
             "note": "Simulation assumptions randomized +-25% in DR; tune real A3.2 hand impedance to keep fingertip force <= 4.0 N.",
         },
     }
+    if hand_side == "right":
+        cfg["right_hand_linkage_note"] = RIGHT_HAND_SDK2_LINKAGE_NOTE
     p = out_dir / "deploy_config.json"
     p.write_text(json.dumps(cfg, indent=2) + "\n")
     return p
@@ -718,6 +744,18 @@ def run_train(args: argparse.Namespace) -> None:
             vecnorm.save(str(out_dir / "best_vecnorm.pkl"))
             export_deploy_actor(model, vecnorm, out_dir / "deploy_bundle")
             write_deploy_config(meta, gait_ref, out_dir / "deploy_bundle", goal_turns=args.goal_turns)
+        if args.dual_bundle_root is not None:
+            side = str(meta.get("hand_side", "left"))
+            droot = Path(args.dual_bundle_root)
+            update_dual_hand_bundle(
+                droot,
+                side=side,
+                bundle_dir=out_dir / "deploy_bundle",
+                hand_model=str(meta.get("hand_model", "A3.2_v1.2")),
+                screw_direction=str(meta.get("screw_direction", "cw_tighten")),
+                source_run=str(out_dir),
+            )
+            print(f"Updated dual-hand bundle manifest at {droot / 'dual_hand_manifest.json'}", flush=True)
         print("TRAINING COMPLETE!", flush=True)
     finally:
         for w in eval_workers:
@@ -740,6 +778,7 @@ def main() -> None:
     p.add_argument("--polish", action="store_true")
     p.add_argument("--init-model", type=Path, default=None)
     p.add_argument("--init-vecnorm", type=Path, default=None)
+    p.add_argument("--dual-bundle-root", type=Path, default=None)
     args = p.parse_args()
     if args.mode == "smoke":
         run_smoke(args)

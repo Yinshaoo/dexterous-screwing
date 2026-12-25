@@ -68,7 +68,37 @@ def _draw_force_panel(
     draw.line([(red_x, y0 + 23), (red_x, y0 + 80)], fill=(255, 76, 76), width=2)
 
 
-def _init_render_worker(scene_xml: str, view_w: int, view_h: int) -> None:
+def resolve_hand_base_link(meta: dict) -> str:
+    """Resolve the fixed root body name (`palm_link` for A3.2_v1.2, `base_link` for legacy 1204)."""
+    return str(meta.get("hand_base_link", "base_link"))
+
+
+def camera_presets_for_side(hand_side: str) -> tuple[dict, dict]:
+    """Return `(cam_left_cfg, cam_right_cfg)` mirrored across the XZ plane for right-hand scenes."""
+    y_sign = 1.0 if hand_side != "right" else -1.0
+    az_sign = 1.0 if hand_side != "right" else -1.0
+    cam_left = {
+        "lookat": [0.000, 0.005 * y_sign, 0.062],
+        "distance": 0.255,
+        "azimuth": 142.0 * az_sign,
+        "elevation": -26.0,
+    }
+    cam_right = {
+        "lookat": [0.000, 0.002 * y_sign, 0.047],
+        "distance": 0.162,
+        "azimuth": 92.0 * az_sign,
+        "elevation": -30.0,
+    }
+    return cam_left, cam_right
+
+
+def _init_render_worker(
+    scene_xml: str,
+    view_w: int,
+    view_h: int,
+    hand_base_link: str = "base_link",
+    hand_side: str = "left",
+) -> None:
     m = mujoco.MjModel.from_xml_path(scene_xml)
     m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), 1280)
     m.vis.global_.offheight = max(int(m.vis.global_.offheight), 720)
@@ -80,25 +110,26 @@ def _init_render_worker(scene_xml: str, view_w: int, view_h: int) -> None:
     d = mujoco.MjData(m)
     renderer = mujoco.Renderer(m, height=view_h, width=view_w)
 
+    cfg_l, cfg_r = camera_presets_for_side(hand_side)
     cam_left = mujoco.MjvCamera()
     cam_left.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam_left.lookat[:] = [0.000, 0.005, 0.062]
-    cam_left.distance = 0.255
-    cam_left.azimuth = 142.0
-    cam_left.elevation = -26.0
+    cam_left.lookat[:] = cfg_l["lookat"]
+    cam_left.distance = cfg_l["distance"]
+    cam_left.azimuth = cfg_l["azimuth"]
+    cam_left.elevation = cfg_l["elevation"]
 
     cam_right = mujoco.MjvCamera()
     cam_right.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam_right.lookat[:] = [0.000, 0.002, 0.047]
-    cam_right.distance = 0.162
-    cam_right.azimuth = 92.0
-    cam_right.elevation = -30.0
+    cam_right.lookat[:] = cfg_r["lookat"]
+    cam_right.distance = cfg_r["distance"]
+    cam_right.azimuth = cfg_r["azimuth"]
+    cam_right.elevation = cfg_r["elevation"]
 
     _WORKER_STATE.clear()
     _WORKER_STATE.update({
         "m": m,
         "d": d,
-        "base_id": m.body("base_link").id,
+        "base_id": m.body(hand_base_link).id,
         "renderer": renderer,
         "cam_left": cam_left,
         "cam_right": cam_right,
@@ -220,10 +251,12 @@ def render_sim2real_video(
     # Stream in bounded batches to keep peak RAM < 2.5 GB!
     batch_sz = max(workers * 8, 64)
     saved_kf = []
+    hand_base_link = resolve_hand_base_link(meta)
+    hand_side = str(meta.get("hand_side", "left"))
     with ProcessPoolExecutor(
         max_workers=workers,
         initializer=_init_render_worker,
-        initargs=(meta["scene_xml"], VIEW_W, VIEW_H),
+        initargs=(meta["scene_xml"], VIEW_W, VIEW_H, hand_base_link, hand_side),
     ) as pool:
         with imageio.get_writer(str(out_mp4), fps=fps, codec="libx264", quality=8, macro_block_size=16) as writer:
             for start in range(0, len(tasks), batch_sz):

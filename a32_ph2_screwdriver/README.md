@@ -5,7 +5,7 @@
 ## 核心设计原则
 - **真实接触物理**：螺丝刀为自由 6DoF 刚体，0 激活 weld，0 工具/螺丝执行器；保留原始 A3.2 URDF 网格、惯量、自碰撞与机械限位；手腕仅允许 1-DoF 纯轴向 `Z` 随动（严禁腕部偏航 `wrist_yaw`，静态 XY 安装误差完全由手指自适配）。
 - **周期参考 + 全回合残差控制**：从已验证的 55 周期参考轨迹（`24846`, `+4.05` 圈）提取 79 步标准周期参考；残差 PPO 从 `initial_seat` 第 0 步即介入控制（132D 非特权本体 + 掌心系三轴指尖触觉观测，20D 平滑手指关节残差 `±0.28 rad`），同时严格排除落座期转角不计入进度奖励，失败触发正向进度全额撤回。
-- **双环境隔离通信**：Newton 物理工作进程运行于 `/data/shared/yinsh/lyn-bolt-nut/platform-migration/env-ae4adf9-mjcf/bin/python`（Python 3.12 + Newton 1.9 + MuJoCo 4.1），SB3 PPO 学习器与 OSMesa 渲染运行于 `/data/shared/yinsh/lyn-bolt-nut/envs/rl/bin/python`（Python 3.10 + PyTorch 2.5.1 + SB3 2.7.0），全部计算在 `TenseiNode1` 经 Slurm 调度执行。
+- **双环境隔离通信**：Newton 物理工作进程运行于 `/data/shared/yinsh/dexterous-screwing/platform-migration/env-ae4adf9-mjcf/bin/python`（Python 3.12 + Newton 1.9 + MuJoCo 4.1），SB3 PPO 学习器与 OSMesa 渲染运行于 `/data/shared/yinsh/dexterous-screwing/envs/rl/bin/python`（Python 3.10 + PyTorch 2.5.1 + SB3 2.7.0），全部计算经 Slurm 调度执行。
 
 ## 目录结构
 
@@ -26,36 +26,36 @@
 | `run_residual_rl.sbatch` | 残差 PPO 基线、smoke、多核训练与独立审计 Slurm 提交脚本 |
 | `render_residual_videos.sbatch` | 残差对照视频与 50 s 扰动耐力视频一键 1.0x 渲染脚本 |
 
-## 复现命令（TenseiNode1 / Slurm）
+## 复现命令（Slurm）
 
 ```bash
-cd /home/yinsh/code/lyn-bolt-nut
+cd /path/to/dexterous-screwing
 
 # 1. PPO 更新与保存/恢复 smoke 校验（必跑前置）
 sbatch --cpus-per-task=16 --mem=48G --time=00:06:00 a32_ph2_screwdriver/run_residual_rl.sbatch \
-  --mode smoke --out-dir /data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust \
+  --mode smoke --out-dir /data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust \
   --n-envs 8 --horizon 750 --residual-max 0.28 --init-log-std -1.5
 
 # 2. 32 核并行强鲁棒残差 PPO 训练（支持 --resume-model / --resume-vecnorm 分段续训）
 sbatch --cpus-per-task=32 --mem=80G --time=00:40:00 a32_ph2_screwdriver/run_residual_rl.sbatch \
-  --mode train --out-dir /data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train \
+  --mode train --out-dir /data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train \
   --dr-stages "0.0:0.85,0.25:1.15,0.65:1.45" --n-envs 32 --horizon 750 --total-timesteps 393216 \
   --eval-every 65536 --n-steps 256 --batch-size 512 --n-epochs 8 --lr-start 3e-4 --lr-end 3e-5 \
   --init-log-std -1.75 --residual-max 0.28 --obs-noise 1.0 --sustained-load 1.0 --seed 2026
 
 # 3. 16 核 5 套件留出评估 + 50 s 耐力 + 开环精确回放 + 负对照审计
 sbatch --cpus-per-task=16 --mem=48G --time=00:18:00 a32_ph2_screwdriver/run_residual_rl.sbatch \
-  --mode eval --out-dir /data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train \
+  --mode eval --out-dir /data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train \
   --n-envs 16 --horizon 750 --residual-max 0.28
 
 # 4. 1.0x 原速左右对照与 50 s 扰动耐力视频渲染
 sbatch a32_ph2_screwdriver/render_residual_videos.sbatch \
-  /data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval
+  /data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/final_eval
 ```
 
 ## 完整实验报告与最新产物
 - 参考步态报告：[docs/a32-ph2-continuous-20261209.md](../docs/a32-ph2-continuous-20261209.md)
 - 残差 PPO 报告（含 `Base vs v2 vs v3_robust` 完整对比与哈希）：[docs/a32-ph2-residual-rl-20261210.md](../docs/a32-ph2-residual-rl-20261210.md)
-- 当前最优权重：`/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/best_model.zip` 与 `best_vecnorm.pkl`
+- 当前最优权重：`/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/run_v3_robust/final_train/best_model.zip` 与 `best_vecnorm.pkl`
 
 > 仿真假设边界：手指 PD（`kp=6.0, kd=0.25`）、力矩上限（`0.6 Nm`）、速度上限（`2.8 rad/s`）、摩擦、工具质量与预啮合理想螺旋约束均为本任务显式仿真假设，不宣称硬件参数标定、真实螺纹牙面起扣或真机力矩已验证。

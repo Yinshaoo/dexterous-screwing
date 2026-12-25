@@ -28,7 +28,7 @@ from robot_sim.scenes.screwdriver.grasp import _pad_frames
 from robot_sim.scenes.screwdriver.scene import platform_hand
 
 
-DEFAULT_TRAIN_META = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-multi-knob/scene/train_scene_meta.json")
+DEFAULT_TRAIN_META = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-multi-knob/scene/train_scene_meta.json")
 
 
 def _finger_ellipse(u: float, *, r_drive_in: float, r_lift_out: float, tang_amp: float, duty: float = 0.66) -> tuple[float, float, float]:

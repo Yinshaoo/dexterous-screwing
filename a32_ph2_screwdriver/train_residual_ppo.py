@@ -1,7 +1,7 @@
 """Vectorized Residual PPO training, smoke verification, and independent audit for A3.2 + PH2 Screwdriver.
 
 Architecture:
-  - Learner runs under /data/shared/yinsh/lyn-bolt-nut/envs/rl/bin/python (PyTorch + SB3 2.7 + Gymnasium).
+  - Learner runs under /data/shared/yinsh/dexterous-screwing/envs/rl/bin/python (PyTorch + SB3 2.7 + Gymnasium).
   - Parallel Newton/MuJoCo physics workers run under env-ae4adf9-mjcf (Python 3.12 + Newton 1.9 + MuJoCo 4.1)
     via line-delimited JSON RPC over stdin/stdout (100% isolated envs, true multi-core CPU parallelism).
   - Zero-initialized final actor layer (`action_net`) guarantees Step-0 behavior matches the verified
@@ -33,12 +33,12 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.vec_env import VecEnv, VecNormalize
 
 
-REPO_ROOT = Path("/home/yinsh/code/lyn-bolt-nut")
-WORKER_PY = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/env-ae4adf9-mjcf/bin/python")
-DEFAULT_SCENE = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-continuous-55c/a32_ph2_scene.xml")
-DEFAULT_SCENE_META = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-continuous-55c/scene_meta.json")
-DEFAULT_REF = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl/reference_cycle.npz")
-DEFAULT_OUT = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-residual-rl")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKER_PY = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/env-ae4adf9-mjcf/bin/python")
+DEFAULT_SCENE = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-continuous-55c/a32_ph2_scene.xml")
+DEFAULT_SCENE_META = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-continuous-55c/scene_meta.json")
+DEFAULT_REF = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl/reference_cycle.npz")
+DEFAULT_OUT = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-residual-rl")
 
 OBS_DIM = 132
 ACT_DIM = 20
@@ -56,8 +56,8 @@ def sha256_file(path: Path) -> str:
 
 def _worker_env() -> dict[str, str]:
     env = os.environ.copy()
-    env["PYTHONPATH"] = f"/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/src:{REPO_ROOT}"
-    env["WARP_CACHE_PATH"] = "/data/shared/yinsh/lyn-bolt-nut/platform-migration/warp-cache"
+    env["PYTHONPATH"] = f"/data/shared/yinsh/dexterous-screwing/platform-migration/platform-ae4adf9/src:{REPO_ROOT}"
+    env["WARP_CACHE_PATH"] = "/data/shared/yinsh/dexterous-screwing/platform-migration/warp-cache"
     env["OMP_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"

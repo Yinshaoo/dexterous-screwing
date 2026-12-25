@@ -14,7 +14,7 @@ from a32_ph2_screwdriver.scene_ph2 import build_ph2_scene, fit_overhead_grasp
 
 
 def main() -> None:
-    out_dir = Path("/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-ph2-verify")
+    out_dir = Path("/data/shared/yinsh/dexterous-screwing/platform-migration/a32-ph2-verify")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Fit zero-penetration overhead grasp

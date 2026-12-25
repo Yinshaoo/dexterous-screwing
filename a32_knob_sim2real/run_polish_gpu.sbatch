@@ -5,26 +5,32 @@
 #SBATCH --cpus-per-task=20
 #SBATCH --mem=48G
 #SBATCH --time=01:30:00
-#SBATCH --output=/data/shared/yinsh/lyn-bolt-nut/logs/a32-s2r-pol-%j.out
+#SBATCH --output=/data/shared/yinsh/dexterous-screwing/logs/a32-s2r-pol-%j.out
 
 set -euo pipefail
-export PYTHONPATH="/data/shared/yinsh/lyn-bolt-nut/platform-migration/platform-ae4adf9/src:/home/yinsh/code/lyn-bolt-nut"
-export WARP_CACHE_PATH="/data/shared/yinsh/lyn-bolt-nut/platform-migration/warp-cache"
+REPO_ROOT="${REPO_ROOT:-/home/yinsh/code/dexterous-screwing}"
+DATA_ROOT="${DATA_ROOT:-/data/shared/yinsh/dexterous-screwing}"
+export DATA_ROOT
+export PYTHONPATH="${DATA_ROOT}/platform-migration/platform-ae4adf9/src:${REPO_ROOT}"
+export WARP_CACHE_PATH="${DATA_ROOT}/platform-migration/warp-cache"
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
-RL_PY="/data/shared/yinsh/lyn-bolt-nut/envs/rl/bin/python"
-SCENE_META="/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/scene/scene_meta.json"
-INIT_DIR="${INIT_DIR:-/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/ppo-sim2real-31228}"
-OUT_DIR="/data/shared/yinsh/lyn-bolt-nut/platform-migration/a32-knob-sim2real/ppo-polish-${SLURM_JOB_ID}"
+RL_PY="${DATA_ROOT}/envs/rl/bin/python"
+HAND_SIDE="${HAND_SIDE:-left}"
+SCENE_META="${SCENE_META:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/scene_${HAND_SIDE}/scene_meta.json}"
+INIT_DIR="${INIT_DIR:?Set INIT_DIR to Stage-1 checkpoint directory containing latest_model.zip and latest_vecnorm.pkl}"
+OUT_DIR="${OUT_DIR:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/ppo-polish-${HAND_SIDE}-${SLURM_JOB_ID}}"
+DUAL_BUNDLE_ROOT="${DUAL_BUNDLE_ROOT:-${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/dual_deploy_bundle}"
 
 "$RL_PY" -u -m a32_knob_sim2real.train_sim2real_ppo \
   --mode train \
   --polish \
-  --init-model "$INIT_DIR/latest_model.zip" \
-  --init-vecnorm "$INIT_DIR/latest_vecnorm.pkl" \
-  --scene-meta "$SCENE_META" \
-  --out-dir "$OUT_DIR" \
+  --init-model "${INIT_DIR}/latest_model.zip" \
+  --init-vecnorm "${INIT_DIR}/latest_vecnorm.pkl" \
+  --scene-meta "${SCENE_META}" \
+  --out-dir "${OUT_DIR}" \
+  --dual-bundle-root "${DUAL_BUNDLE_ROOT}" \
   --n-envs 16 \
   --n-steps 256 \
   --total-timesteps 720000 \

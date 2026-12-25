@@ -22,6 +22,8 @@ import sys
 
 import numpy as np
 
+from a32_knob_sim2real.sdk_v2 import SDK2_SAFE_LOWER_RAD_20, SDK2_SAFE_UPPER_RAD_20
+
 from a32_knob_sim2real.gait_math import (
     ACT_DIM,
     BASE_FREQ_HZ,
@@ -64,8 +66,8 @@ class A32Sim2RealRLCore:
         self.q_start20 = self.sim.start_q.copy()
         self.q_rl_curled8 = self.q_start20[12:].copy()
         flex_floor = np.asarray(self.meta["physics"]["natural_flexion_floor_rad"], dtype=np.float64)
-        self.lower12 = np.maximum(self.sim.hand.limits[:12, 0], flex_floor)
-        self.upper12 = self.sim.hand.limits[:12, 1].copy()
+        self.lower12 = np.maximum(np.maximum(self.sim.hand.limits[:12, 0], SDK2_SAFE_LOWER_RAD_20[:12]), flex_floor)
+        self.upper12 = np.minimum(self.sim.hand.limits[:12, 1], SDK2_SAFE_UPPER_RAD_20[:12]).copy()
 
         self.hist = ProprioceptionHistory(self.lower12, self.upper12)
         self.rng = np.random.default_rng(0)
