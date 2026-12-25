@@ -1,3 +1,10 @@
-"""CPU-only feasibility audit, Newton/MuJoCo scene builder, and verification suite for Demo 1 (PH2 screwdriver pickup + in-hand reorientation)."""
+"""Demo 1 (`A3.2_v1.2` + `SDK 2.0.0`): PH2 screwdriver flat pickup -> fixed-wrist in-hand reorientation."""
 
-__all__ = ["audit_feasibility", "scene_reorient", "verify_reorient"]
+__all__ = [
+    "audit_feasibility",
+    "env_reorient",
+    "rl_worker_reorient",
+    "scene_reorient",
+    "train_reorient_ppo",
+    "verify_reorient",
+]
