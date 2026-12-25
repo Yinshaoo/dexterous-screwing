@@ -79,11 +79,11 @@ Directly measuring `A3.2_v1.2` `hand.urdf` joint origins in the `palm_link` wris
   │  LED 0 (R/G) │  LED 1 (R/G) │  LED 2 (R/G) │  LED 3 (R/G) │
   └──────────────┴──────────────┴──────────────┴──────────────┘
           │                                            │
-   Lower-Thumb Row (offset Δx = -28 mm toward wrist, Δz = -10 mm stepped lip):
+   Lower-Thumb Row (offset Δx = -38 mm toward wrist, Δz = -2 mm stepped lip):
           ┌──────────────────────────────┐
           │   [S4] Tactile Push-Button   │   ← Opposed by Thumb (Roll/Flex/MCP/IP)
-          │   PBS-11A Latch / MX Clicky  │
-          │   3.5–4.0 mm axial click     │
+          │   Kailh Box / MX + Flip-Flop │
+          │   3.8 mm downward click      │
           │   LED 4 (R/G)                │
           └──────────────────────────────┘
 ```
@@ -116,9 +116,9 @@ Rather than hacking forces in Python, we model the real internal over-center spr
   - Setting tendon `springlength="0.0090"` (`> L(±15°)`) keeps the tendon in conservative compression throughout the stroke:
     $$\tau_{\text{detent}}(\theta) = -\frac{\partial U}{\partial \theta} = k_{\text{ten}} \big(L_{\text{rest}} - L(\theta)\big) \frac{r_{\text{arm}} r_{\text{anchor}} \sin\theta}{L(\theta)}$$
   - At `θ = -15°`, `τ_detent = -0.0202 Nm` holds the lever crisply against the OFF hard stop; pushing past `θ = 0°` reverses the torque sign and snaps the lever briskly into the `+15°` ON hard stop (`+0.0202 Nm`), with peak resistance `~2.0 N` at a `10 mm` finger contact height!
-- **Tactile Push-Button Snap-Dome Geometry**:
-  - A `slide` joint (`range="-0.0040 0.0"`) with a coaxial return spring (`stiffness`, `springref > 0`) plus a perpendicular `<tendon><spatial>` anchored at `(x_side, 0, z_mid)` creates an authentic negative-slope breakover trough: resistance rises to `F_peak` at `z ≈ -1.0..-1.5 mm`, snaps sharply downward past `z_mid` (producing a crisp `q_err` drop and `qd` spike), and bottoms cleanly at `-4.0 mm`.
-  - For a **momentary tactile clicky button** (e.g., Kailh Box Jade / Cherry MX Blue wired to an MCU flip-flop LED), the coaxial return spring resets `z → 0` upon release while the electrical latch flips state once `z ≤ -3.2 mm` (with hysteresis reset at `z ≥ -1.0 mm`). For a **mechanical latching pushbutton (`PBS-11A`)**, an internal passive bistable latch or slide-switch equivalent (`SK-12D07` / `C&K OS102011`) provides two physical resting depths.
+- **Tactile Push-Button Snap-Dome Geometry (`S4`, Monostable Coaxial Return Spring + Electrical Push-On / Push-Off Flip-Flop Latch)**:
+  - A `slide` joint (`range="-0.0038 0.0"`) combines a **coaxial return spring** (`stiffness="350"`, `springref="0.0024"`) with a perpendicular snap-dome `<tendon><spatial>` anchored at `(0.006, 0, -0.0021)` (`stiffness="12800"`, `springlength="0.00650"`): upward resistance rises from `~1.47 N` at `z = 0` to a crisp **`~2.12 N` tactile breakover peak at `z ≈ -1.0 mm`**, then snaps down into a **`~1.05 N` tactile trough at `z ≈ -3.0 mm`** while staying strictly positive (`> 1.0 N`) everywhere so the plunger self-returns cleanly to `z = 0.0 mm` upon release.
+  - Both `OFF → ON` and `ON → OFF` transitions are actuated **purely by downward thumb pressing** (never upward pulling on a recessed cap!): crossing `z ≤ -3.0 mm` toggles the electrical flip-flop latch (`0 ↔ 1`), and spring return past `z ≥ -0.8 mm` re-arms the switch for the next downward press (matching a real clicky `Kailh Box Jade` / `Cherry MX Blue` + MCU flip-flop LED or push-push `PBS-11A` latch).
 
 ```xml
 <!-- Verified native MJCF passive bistable over-center detent snippet (Newton 1.9 + SolverMuJoCo) -->

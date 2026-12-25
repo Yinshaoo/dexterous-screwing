@@ -8,11 +8,14 @@ Directly reuses:
 
 Strict physical anti-cheat & provenance contracts enforced at build and runtime:
   - 100% FIXED WRIST (`nu == 20`, zero wrist joints, zero switch actuators).
-  - Native MJCF `<tendon><spatial>` conservative over-center bistable detents (`1.5-3.2 N` peak force,
-    strictly `<= 4.0 N`), ZERO hand-switch welds (`neq == 0`), `qfrc_applied == 0`, `xfrc_applied == 0`,
-    and ZERO `qpos` teleporting during `step()`.
+  - Native MJCF `<tendon><spatial>` conservative over-center bistable detents on `S0-S3` (`1.5-3.2 N`
+    peak force, strictly `<= 4.0 N`) and monostable coaxial return spring + transverse snap-dome +
+    hysteresis electrical push-on/push-off flip-flop latch on `S4` (both ON and OFF triggered purely
+    by downward pressing; spring returns plunger up upon release), ZERO hand-switch welds (`neq == 0`),
+    `qfrc_applied == 0`, `xfrc_applied == 0`, and ZERO `qpos` teleporting during `step()`.
   - Hand self-collision and all 24 `A3.2_v1.2` convex collision hulls (including fingernails) kept intact,
-    `rigid_gap = 0.0`, with ONLY the 5 documented co-located knuckle-carrier excludes recorded in `scene_meta.json`.
+    `rigid_gap = 0.0`, with ONLY the 5 documented co-located knuckle-carrier excludes verified directly
+    in compiled `m.exclude_signature` and recorded in `scene_meta.json`.
   - Switch actuator/housing meshes are explicitly flagged as parametric pre-STEP CAD proxy geometry matching
     vendor datasheet envelopes (`NKK M2012` / `C&K 7101`, `KCD11`, `PBS-11A` / `Kailh Box`) on `24.0 mm` pitch
     (`72.0 mm` 4-finger span matching `A3.2_v1.2`'s `72.01 mm` MCP span) — NOT manufacturer-certified STEP yet.
@@ -50,8 +53,6 @@ from a32_knob_sim2real.sdk_v2 import (
     A3_SDK_VERSION,
     A32_URDF_JOINT_ORDER,
     RIGHT_HAND_SDK2_LINKAGE_NOTE,
-    SDK2_SAFE_LOWER_RAD_20,
-    SDK2_SAFE_UPPER_RAD_20,
     VALID_HAND_SIDES,
     clamp_rad_for_sdk2,
     rad_to_sdk2_deg,
@@ -94,6 +95,7 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "joint": "toggle_s0_j",
         "tendon": "toggle_s0_detent",
         "modality": "toggle",
+        "mechanics_mode": "bistable_overcenter",
         "assigned_finger": "index",
         "vendor_reference": "NKK M2012SS1W01 / C&K 7101SYZQE / MTS-102 (pre-STEP CAD proxy)",
         "pos_left_m": [TOP_ROW_X_M, -0.032, PANEL_TOP_Z_M + 0.003],
@@ -104,8 +106,10 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "on_pos": math.radians(15.0),
         "latch_threshold": math.radians(10.0),
         "contact_lever_arm_m": 0.010,
-        "tendon_stiffness": 10500.0,
-        "tendon_springlength": 0.0090,
+        "joint_stiffness": 0.0,
+        "joint_springref": 0.0,
+        "tendon_stiffness": 17000.0,
+        "tendon_springlength": 0.00870,
         "tail_local_m": [0.0, 0.0, -0.008],
         "anchor_local_m": [0.0, 0.0, -0.016],
         "damping": 0.0006,
@@ -120,6 +124,7 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "joint": "toggle_s1_j",
         "tendon": "toggle_s1_detent",
         "modality": "toggle",
+        "mechanics_mode": "bistable_overcenter",
         "assigned_finger": "middle",
         "vendor_reference": "NKK M2012SS1W01 / C&K 7101SYZQE / MTS-102 (pre-STEP CAD proxy)",
         "pos_left_m": [TOP_ROW_X_M, -0.008, PANEL_TOP_Z_M + 0.003],
@@ -130,8 +135,10 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "on_pos": math.radians(15.0),
         "latch_threshold": math.radians(10.0),
         "contact_lever_arm_m": 0.010,
-        "tendon_stiffness": 10500.0,
-        "tendon_springlength": 0.0090,
+        "joint_stiffness": 0.0,
+        "joint_springref": 0.0,
+        "tendon_stiffness": 17000.0,
+        "tendon_springlength": 0.00870,
         "tail_local_m": [0.0, 0.0, -0.008],
         "anchor_local_m": [0.0, 0.0, -0.016],
         "damping": 0.0006,
@@ -146,6 +153,7 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "joint": "toggle_s2_j",
         "tendon": "toggle_s2_detent",
         "modality": "toggle",
+        "mechanics_mode": "bistable_overcenter",
         "assigned_finger": "ring",
         "vendor_reference": "NKK M2012SS1W01 / C&K 7101SYZQE / MTS-102 (pre-STEP CAD proxy)",
         "pos_left_m": [TOP_ROW_X_M, 0.016, PANEL_TOP_Z_M + 0.003],
@@ -156,8 +164,10 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "on_pos": math.radians(15.0),
         "latch_threshold": math.radians(10.0),
         "contact_lever_arm_m": 0.010,
-        "tendon_stiffness": 10500.0,
-        "tendon_springlength": 0.0090,
+        "joint_stiffness": 0.0,
+        "joint_springref": 0.0,
+        "tendon_stiffness": 17000.0,
+        "tendon_springlength": 0.00870,
         "tail_local_m": [0.0, 0.0, -0.008],
         "anchor_local_m": [0.0, 0.0, -0.016],
         "damping": 0.0006,
@@ -172,6 +182,7 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "joint": "rocker_s3_j",
         "tendon": "rocker_s3_detent",
         "modality": "rocker",
+        "mechanics_mode": "bistable_overcenter",
         "assigned_finger": "little",
         "vendor_reference": "KCD11 15x10 mm snap-in mini rocker (pre-STEP CAD proxy)",
         "pos_left_m": [TOP_ROW_X_M, 0.040, PANEL_TOP_Z_M + 0.002],
@@ -182,8 +193,10 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "on_pos": math.radians(12.0),
         "latch_threshold": math.radians(8.0),
         "contact_lever_arm_m": 0.006,
-        "tendon_stiffness": 10000.0,
-        "tendon_springlength": 0.0088,
+        "joint_stiffness": 0.0,
+        "joint_springref": 0.0,
+        "tendon_stiffness": 21000.0,
+        "tendon_springlength": 0.00845,
         "tail_local_m": [0.0, 0.0, -0.008],
         "anchor_local_m": [0.0, 0.0, -0.016],
         "damping": 0.0008,
@@ -198,23 +211,27 @@ SWITCH_SPECS: tuple[dict[str, Any], ...] = (
         "joint": "button_s4_j",
         "tendon": "button_s4_detent",
         "modality": "push_button",
+        "mechanics_mode": "monostable_tactile_flipflop",
         "assigned_finger": "thumb",
-        "vendor_reference": "PBS-11A latching / Kailh Box Jade + cap (pre-STEP bistable snap-dome proxy)",
+        "vendor_reference": "Kailh Box Jade / Cherry MX Blue + MCU flip-flop latch (or PBS-11A push-push proxy)",
         "pos_left_m": [0.112, -0.056, THUMB_PANEL_TOP_Z_M + 0.004],
         "joint_type": "slide",
         "joint_axis": [0.0, 0.0, 1.0],
         "range": [-0.0038, 0.0],
         "off_pos": 0.0,
         "on_pos": -0.0038,
-        "latch_threshold": -0.0030,  # <= -3.0 mm latched ON; >= -0.8 mm latched OFF
+        "latch_threshold": -0.0030,       # downward click <= -3.0 mm toggles electrical flip-flop latch
+        "release_rearm_threshold": -0.0008,  # plunger return >= -0.8 mm re-arms for next downward click
         "contact_lever_arm_m": 1.0,
-        "tendon_stiffness": 5200.0,
-        "tendon_springlength": 0.0100,
+        "joint_stiffness": 350.0,         # coaxial return spring ensures self-return to z = 0.0 mm on release
+        "joint_springref": 0.0024,
+        "tendon_stiffness": 12800.0,      # transverse snap-dome creates crisp ~2.12 N peak -> ~1.05 N trough
+        "tendon_springlength": 0.00650,
         "tail_local_m": [0.0, 0.0, 0.0],
-        "anchor_local_m": [0.008, 0.0, -0.0019],
+        "anchor_local_m": [0.006, 0.0, -0.0021],
         "damping": 0.80,
         "frictionloss": 0.05,
-        "armature": 0.020,
+        "armature": 0.025,
         "mass_kg": 0.005,
         "diaginertia": [2.0e-7, 2.0e-7, 2.0e-7],
     },
@@ -264,11 +281,12 @@ DEFAULT_PHYSICS: dict[str, Any] = {
         ),
     },
     "parameter_status": (
-        "All switch detent stiffnesses/pre-compressions (1.5-3.2 N peak force), damping, Coulomb frictionloss, "
-        "contact friction, hand PD gains (kp=3.2, kd=0.14, effort=0.34 Nm, slew=5.0 rad/s), and hand gravcomp=1.0 "
-        "(switches experience full -9.81 m/s^2 gravity) are explicit simulation assumptions — NOT factory-calibrated "
-        "hardware specs. High-frequency cadence execution requires a real-robot 0.5-5.0 Hz SDK 2.0.0 servo bandwidth "
-        "and rate-limit sweep before claiming hardware speed."
+        "All switch detent stiffnesses/pre-compressions (1.5-3.2 N peak force), S4 coaxial return spring + "
+        "electrical push-on/push-off flip-flop latch hysteresis, damping, Coulomb frictionloss, contact friction, "
+        "hand PD gains (kp=3.2, kd=0.14, effort=0.34 Nm, slew=5.0 rad/s), and hand gravcomp=1.0 (switches experience "
+        "full -9.81 m/s^2 gravity) are explicit simulation assumptions — NOT factory-calibrated hardware specs. "
+        "High-frequency cadence execution requires a real-robot 0.5-5.0 Hz SDK 2.0.0 servo bandwidth and rate-limit "
+        "sweep before claiming hardware speed."
     ),
 }
 
@@ -291,21 +309,28 @@ def switch_pos_for_side(spec: dict[str, Any], hand_side: str) -> np.ndarray:
     return p
 
 
-def switch_binary_state(spec: dict[str, Any], q_val: float) -> int:
-    """Decode latched binary state (`0` = OFF, `1` = ON, `-1` = mid-transition/unlatched)."""
-    if spec["joint_type"] == "hinge":
-        thr = float(spec["latch_threshold"])
-        if q_val >= thr:
+def switch_binary_state(spec: dict[str, Any], q_val: float, *, latched_state: int | None = None) -> int:
+    """Decode binary state (`0` = OFF, `1` = ON, `-1` = mid-transition for bistable hinges).
+
+    For `monostable_tactile_flipflop` (`S4`), returns `latched_state` if supplied, otherwise returns
+    instantaneous contact-closure state (`1` if depressed past `latch_threshold`, `0` if above release threshold,
+    `-1` in hysteresis band).
+    """
+    if spec.get("mechanics_mode") == "monostable_tactile_flipflop":
+        if latched_state is not None:
+            return int(latched_state)
+        on_thr = float(spec["latch_threshold"])
+        off_thr = float(spec.get("release_rearm_threshold", float(spec["off_pos"]) - 0.0008))
+        if q_val <= on_thr:
             return 1
-        if q_val <= -thr:
+        if q_val >= off_thr:
             return 0
         return -1
-    # Slide push-button: 0.0 = OFF, -3.8 mm = ON
-    on_thr = float(spec["latch_threshold"])      # -0.0030 m
-    off_thr = float(spec["off_pos"]) - 0.0008    # -0.0008 m
-    if q_val <= on_thr:
+
+    thr = float(spec["latch_threshold"])
+    if q_val >= thr:
         return 1
-    if q_val >= off_thr:
+    if q_val <= -thr:
         return 0
     return -1
 
@@ -315,7 +340,7 @@ def _append_switch_bank_mjcf(
     hand_side: str,
     physics: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Append desktop panel bezel + 5 articulated pre-STEP proxy switches with passive over-center spatial tendons."""
+    """Append desktop panel bezel + 5 articulated pre-STEP proxy switches with passive over-center/snap-dome tendons."""
     s = side_sign(hand_side)
     world = root.find("worldbody")
     tendon = root.find("tendon")
@@ -327,6 +352,8 @@ def _append_switch_bank_mjcf(
 
     sw_fric = fmt(physics["switch_friction"])
     bz_fric = fmt(physics["bezel_friction"])
+    sw_solref = fmt(physics["switch_solref"])
+    sw_solimp = fmt(physics["switch_solimp"])
 
     # Static panel bezel mounted to desktop worldbody (non-moving rigid fixture).
     panel_body = ET.SubElement(world, "body", name="switch_bank_panel", pos="0 0 0")
@@ -345,7 +372,7 @@ def _append_switch_bank_mjcf(
         solref="0.003 1",
         solimp="0.95 0.99 0.0002",
     )
-    # Stepped thumb-row bezel pocket (X: 98..126 mm, Y: centered on s*-56 mm, Z: 0..20 mm)
+    # Stepped thumb-row bezel pocket (X: 97..127 mm, Y: centered on s*-56 mm, Z: 0..20 mm)
     ET.SubElement(
         panel_body,
         "geom",
@@ -439,18 +466,22 @@ def _append_switch_bank_mjcf(
             mass=fmt([spec["mass_kg"]]),
             diaginertia=fmt(spec["diaginertia"]),
         )
-        ET.SubElement(
-            moving,
-            "joint",
-            name=jname,
-            type=spec["joint_type"],
-            axis=fmt(spec["joint_axis"]),
-            range=fmt(spec["range"]),
-            limited="true",
-            damping=fmt([spec["damping"]]),
-            frictionloss=fmt([spec["frictionloss"]]),
-            armature=fmt([spec["armature"]]),
-        )
+        j_attrs: dict[str, str] = {
+            "name": jname,
+            "type": spec["joint_type"],
+            "axis": fmt(spec["joint_axis"]),
+            "range": fmt(spec["range"]),
+            "limited": "true",
+            "solreflimit": sw_solref,
+            "solimplimit": sw_solimp,
+            "damping": fmt([spec["damping"]]),
+            "frictionloss": fmt([spec["frictionloss"]]),
+            "armature": fmt([spec["armature"]]),
+        }
+        if float(spec.get("joint_stiffness", 0.0)) > 0.0:
+            j_attrs["stiffness"] = fmt([spec["joint_stiffness"]])
+            j_attrs["springref"] = fmt([spec["joint_springref"]])
+        ET.SubElement(moving, "joint", **j_attrs)
         ET.SubElement(moving, "site", name=tail_name, pos=fmt(spec["tail_local_m"]), size="0.0008", rgba="0.1 0.8 0.2 0.5")
 
         # Parametric pre-STEP CAD proxy actuator geometry (contype=8, conaffinity=1 -> contacts hand only).
@@ -504,7 +535,7 @@ def _append_switch_bank_mjcf(
         ET.SubElement(contact, "exclude", body1=housing_name, body2=moving_name)
         ET.SubElement(contact, "exclude", body1="switch_bank_panel", body2=moving_name)
 
-        # Passive over-center spatial tendon providing conservative bistable snap-through detent (nu == 0!).
+        # Passive over-center / snap-dome spatial tendon (nu == 0!).
         sp = ET.SubElement(
             tendon,
             "spatial",
@@ -587,6 +618,12 @@ def build_switch_bank_scene(
 
     # Append official A3.2_v1.2 hand (24 intact convex hulls, wrist-flange origin palm_link).
     append_hand_mjcf(root, hand, wrist_pos, wrist_rot)
+
+    # Apply configured hand_friction directly onto hand collision geoms in the emitted MJCF as well.
+    hand_fric_str = fmt(physics["hand_friction"])
+    for geom_el in root.iter("geom"):
+        if geom_el.get("name", "").startswith("a32_") and geom_el.get("contype") == "1":
+            geom_el.set("friction", hand_fric_str)
 
     # Explicitly add ONLY the 5 documented co-located knuckle-carrier excludes.
     contact = root.find("contact")
@@ -704,6 +741,8 @@ class SwitchBankPhysicsEnv:
         )
         self.native, self.data = self.solver.mj_model, self.solver.mj_data
         self.pads_local, self.pad_normals_local = pad_frames(self.hand)
+        self.s4_latched_state: int = 0
+        self.s4_armed: bool = True
         self._resolve_and_verify()
         self.reset()
 
@@ -757,7 +796,7 @@ class SwitchBankPhysicsEnv:
         self.switch_q = np.array([int(m.jnt_qposadr[j]) for j in self.switch_jids], dtype=int)
         self.switch_dof = np.array([int(m.jnt_dofadr[j]) for j in self.switch_jids], dtype=int)
 
-        # Apply stiff hard-stop solref/solimp on all 5 switch joints so bistable stops sit crisply at range limits.
+        # Ensure compiled switch hard-stop solref/solimp match configured values (also emitted in MJCF XML).
         solref = np.asarray(self.physics["switch_solref"], dtype=np.float64)
         solimp = np.asarray(self.physics["switch_solimp"], dtype=np.float64)
         for jid in self.switch_jids:
@@ -807,7 +846,50 @@ class SwitchBankPhysicsEnv:
             raise AssertionError(
                 f"Expected 24 intact A3.2_v1.2 hand collision hulls, got {len(self.hand_collision_geoms)}"
             )
+
+        # P1-3: Apply configured hand_friction directly onto compiled hand collision geoms and verify.
+        hand_fric = np.asarray(self.physics["hand_friction"], dtype=np.float64)
+        for g in self.hand_collision_geoms:
+            m.geom_friction[g] = hand_fric
+        if not np.allclose(m.geom_friction[self.hand_collision_geoms], hand_fric, atol=1e-9):
+            raise AssertionError("Failed to apply configured hand_friction onto compiled hand collision geoms")
+
+        # P1-3: Assert compiled m.body_gravcomp directly (21 hand links == hand_wrist_gravcomp, 5 switches == 0.0).
+        expected_gc = float(self.physics["hand_wrist_gravcomp"])
+        if len(self.hand_body_ids) != 21:
+            raise AssertionError(f"Expected 21 A3.2_v1.2 hand bodies, found {len(self.hand_body_ids)}")
+        for bid in self.hand_body_ids:
+            if abs(float(m.body_gravcomp[bid]) - expected_gc) > 1e-6:
+                raise AssertionError(
+                    f"Hand body {self.body_link_names[bid]} has gravcomp={m.body_gravcomp[bid]} != {expected_gc}"
+                )
+        for bid in self.switch_body_ids:
+            if abs(float(m.body_gravcomp[bid])) > 1e-6:
+                raise AssertionError(
+                    f"Switch body {self.body_link_names[bid]} has non-zero gravcomp={m.body_gravcomp[bid]} (must be 0.0)"
+                )
+
+        # P1-3: Assert all 5 KNUCKLE_CARRIER_EXCLUDES are genuinely active in compiled m.exclude_signature.
+        compiled_excludes: set[frozenset[str]] = set()
+        for sig in m.exclude_signature:
+            b1, b2 = int(sig) >> 16, int(sig) & 0xFFFF
+            compiled_excludes.add(frozenset((self.body_link_names.get(b1, ""), self.body_link_names.get(b2, ""))))
+        missing_excludes = [pair for pair in KNUCKLE_CARRIER_EXCLUDES if frozenset(pair) not in compiled_excludes]
+        if missing_excludes:
+            raise AssertionError(f"Missing compiled knuckle-carrier excludes in m.exclude_signature: {missing_excludes}")
+        self.compiled_knuckle_exclude_count = len(KNUCKLE_CARRIER_EXCLUDES)
+
         self.q_cmd = self.hover_q.copy()
+
+    def _update_s4_flipflop(self) -> None:
+        """Update S4 monostable push-on/push-off electrical flip-flop latch from physical plunger depth."""
+        sw = self.switches[4]
+        q_s4 = float(self.data.qpos[self.switch_q[4]])
+        if self.s4_armed and q_s4 <= float(sw["latch_threshold"]):
+            self.s4_latched_state ^= 1
+            self.s4_armed = False
+        elif not self.s4_armed and q_s4 >= float(sw["release_rearm_threshold"]):
+            self.s4_armed = True
 
     def contract_summary(self) -> dict[str, Any]:
         m = self.native
@@ -823,8 +905,13 @@ class SwitchBankPhysicsEnv:
             "ntendon": int(m.ntendon),
             "n_switches": len(self.switches),
             "hand_collision_hull_count": len(self.hand_collision_geoms),
-            "knuckle_carrier_exclude_count": len(self.meta["knuckle_carrier_excludes"]),
-            "hand_wrist_gravcomp": float(self.physics["hand_wrist_gravcomp"]),
+            "compiled_hand_body_count": len(self.hand_body_ids),
+            "compiled_hand_gravcomp": float(np.mean([m.body_gravcomp[b] for b in self.hand_body_ids])),
+            "compiled_switch_max_gravcomp": float(np.max([abs(m.body_gravcomp[b]) for b in self.switch_body_ids])),
+            "compiled_hand_friction": m.geom_friction[self.hand_collision_geoms[0]].tolist(),
+            "compiled_knuckle_exclude_count": int(self.compiled_knuckle_exclude_count),
+            "compiled_nexclude_total": int(m.nexclude),
+            "s4_mechanics_mode": self.switches[4]["mechanics_mode"],
             "is_manufacturer_certified_step": bool(self.physics["geometry_provenance"]["is_manufacturer_certified_step"]),
             "geometry_provenance_status": self.physics["geometry_provenance"]["status"],
         }
@@ -879,7 +966,13 @@ class SwitchBankPhysicsEnv:
         if len(states) != len(self.switches):
             raise ValueError(f"Expected {len(self.switches)} switch states, got {len(states)}")
         for sw, q_adr, st in zip(self.switches, self.switch_q, states, strict=True):
-            d.qpos[q_adr] = float(sw["on_pos"] if st == 1 else sw["off_pos"])
+            if sw["mechanics_mode"] == "monostable_tactile_flipflop":
+                # Monostable plunger always rests UP at 0.0 mm; logical ON/OFF lives in the electrical flip-flop latch.
+                d.qpos[q_adr] = float(sw["off_pos"])
+                self.s4_latched_state = int(st)
+                self.s4_armed = True
+            else:
+                d.qpos[q_adr] = float(sw["on_pos"] if st == 1 else sw["off_pos"])
         d.qvel[self.switch_dof] = 0.0
 
         mujoco.mj_forward(m, d)
@@ -906,6 +999,7 @@ class SwitchBankPhysicsEnv:
 
         for _ in range(self.substeps):
             mujoco.mj_step(m, d)
+            self._update_s4_flipflop()
         return self.observe()
 
     def measure_switch_detent_curve(self, switch_idx: int, *, n_samples: int = 61) -> dict[str, Any]:
@@ -927,24 +1021,49 @@ class SwitchBankPhysicsEnv:
             mujoco.mj_forward(m, d)
             forces_n[i] = float(d.qfrc_passive[dof_adr]) / arm
 
-        # Peak resistance on each side of the barrier.
-        mid = 0.5 * (lo + hi)
-        neg_side = forces_n[qs < mid]
-        pos_side = forces_n[qs > mid]
         peak_n = float(np.max(np.abs(forces_n)))
+        mode = sw["mechanics_mode"]
+        if mode == "bistable_overcenter":
+            mid = 0.5 * (lo + hi)
+            neg_side = forces_n[qs < mid]
+            pos_side = forces_n[qs > mid]
+            # P2-1: Strictly require over-center bistable push-outward sign reversal (reject monostable centering springs!).
+            bistable_sign_rev = bool(float(np.min(neg_side)) < 0.0 and float(np.max(pos_side)) > 0.0)
+            return {
+                "id": sw["id"],
+                "modality": sw["modality"],
+                "mechanics_mode": mode,
+                "peak_force_n": round(peak_n, 4),
+                "off_hold_force_n": round(abs(float(forces_n[0])), 4),
+                "on_hold_force_n": round(abs(float(forces_n[-1])), 4),
+                "midpoint_force_n": round(abs(float(forces_n[n_samples // 2])), 4),
+                "has_bistable_sign_reversal": bistable_sign_rev,
+                "within_target_1p5_to_3p2_n": bool(1.5 <= peak_n <= 3.2),
+                "below_4n_redline": bool(peak_n <= 4.0),
+                "curve_valid": bool(bistable_sign_rev and 1.5 <= peak_n <= 3.2 and peak_n <= 4.0),
+            }
+
+        # Monostable tactile push-button (S4): positive upward return force everywhere + crisp tactile breakover drop.
+        i_peak = int(np.argmax(forces_n))
+        z_peak_mm = float(qs[i_peak] * 1000.0)
+        f_trough_n = float(np.min(forces_n[qs < float(qs[i_peak])])) if np.any(qs < float(qs[i_peak])) else float(forces_n[0])
+        f_min_all_n = float(np.min(forces_n))
+        is_monostable_return = bool(f_min_all_n > 0.5)
+        has_tactile_drop = bool(z_peak_mm > -2.2 and (peak_n - f_trough_n) >= 0.5)
         return {
             "id": sw["id"],
             "modality": sw["modality"],
+            "mechanics_mode": mode,
             "peak_force_n": round(peak_n, 4),
-            "off_hold_force_n": round(abs(float(forces_n[0])), 4),
-            "on_hold_force_n": round(abs(float(forces_n[-1])), 4),
-            "midpoint_force_n": round(abs(float(forces_n[n_samples // 2])), 4),
-            "has_sign_reversal": bool(
-                (float(np.min(neg_side)) < 0.0 and float(np.max(pos_side)) > 0.0)
-                or (float(np.max(neg_side)) > 0.0 and float(np.min(pos_side)) < 0.0)
-            ),
+            "peak_depth_mm": round(z_peak_mm, 3),
+            "trough_force_n": round(f_trough_n, 4),
+            "top_preload_force_n": round(float(forces_n[-1]), 4),
+            "min_return_force_n": round(f_min_all_n, 4),
+            "is_monostable_return_spring": is_monostable_return,
+            "has_tactile_breakover_drop": has_tactile_drop,
             "within_target_1p5_to_3p2_n": bool(1.5 <= peak_n <= 3.2),
             "below_4n_redline": bool(peak_n <= 4.0),
+            "curve_valid": bool(is_monostable_return and has_tactile_drop and 1.5 <= peak_n <= 3.2 and peak_n <= 4.0),
         }
 
     def observe(self) -> dict[str, Any]:
@@ -953,7 +1072,14 @@ class SwitchBankPhysicsEnv:
         qd_hand = d.qvel[self.native_hand_dof].copy()
         q_sw = d.qpos[self.switch_q].copy()
         qd_sw = d.qvel[self.switch_dof].copy()
-        sw_states = [switch_binary_state(sw, float(qv)) for sw, qv in zip(self.switches, q_sw, strict=True)]
+        sw_states = [
+            switch_binary_state(
+                sw,
+                float(qv),
+                latched_state=self.s4_latched_state if sw["mechanics_mode"] == "monostable_tactile_flipflop" else None,
+            )
+            for sw, qv in zip(self.switches, q_sw, strict=True)
+        ]
 
         pad_world = np.zeros((5, 3), dtype=np.float64)
         for i, bid in enumerate(self.distal_body_ids):
@@ -997,6 +1123,8 @@ class SwitchBankPhysicsEnv:
             "q_switch": q_sw,
             "qd_switch": qd_sw,
             "switch_states": sw_states,
+            "s4_latched_state": int(self.s4_latched_state),
+            "s4_armed": bool(self.s4_armed),
             "pad_world_m": pad_world,
             "hand_switch_contacts": hand_switch_contacts,
             "hand_panel_contacts": hand_panel_contacts,
