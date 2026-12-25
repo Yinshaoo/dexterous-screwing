@@ -406,9 +406,20 @@ class TestTactileProxy(unittest.TestCase):
 
     def test_set_touch_iq_feed_separation_and_rejection(self) -> None:
         # Separation and calibration notes must document exact SDK 2.0.0 protocol boundary.
-        for token in ("kFunTouchData", "0x04", SDK2_TOUCH_READ_API, SDK2_TOUCH_ZERO_API, "kTouchSlotNum=6", SDK2_IQ_FEED_API, "0x212"):
+        for token in (
+            "kFunTouchData",
+            "0x04",
+            SDK2_TOUCH_READ_API,
+            SDK2_TOUCH_ZERO_API,
+            "3.0 s max-baseline subtraction",
+            "kTouchSlotNum=6",
+            SDK2_IQ_FEED_API,
+            "0x212",
+            "touch-key IQ feedforward",
+        ):
             self.assertIn(token, TACTILE_IQ_FEED_SEPARATION_NOTE)
-        for token in ("Adc", "Force", "Combined", "zeroTouch()", "calibration"):
+        self.assertNotIn("current/torque feedback", TACTILE_IQ_FEED_SEPARATION_NOTE.lower())
+        for token in ("Adc", "Force", "Combined", "zeroTouch()", "3.0 s max-baseline subtraction", "calibration"):
             self.assertIn(token, TACTILE_CALIBRATION_NOTE)
 
         # Reject any bundle attempting to use setTouchIqFeed / CAN 0x212 as skin tactile.
@@ -428,6 +439,257 @@ class TestTactileProxy(unittest.TestCase):
                 proprio_obs_dim=197,
                 extra={"sensor_source": "setTouchIqFeed"},
             )
+
+    def test_p1_1_zero_leakage_rejects_nan_inf_and_shape_changes(self) -> None:
+        proprio = np.linspace(-0.5, 0.5, 16, dtype=np.float32)
+        tactile_a = decode_sdk2_touch_slots(_make_uniform_slots(value=0.2))
+        tactile_b = decode_sdk2_touch_slots(_make_uniform_slots(value=0.8))
+
+        # Regression: Python max(0.0, nan, nan) == 0.0 must NEVER hide NaN leaks.
+        with self.assertRaises(TactileContractError):
+            verify_no_tactile_zero_leakage(
+                lambda p, t: p if t is None else np.full_like(p, np.nan),
+                proprio,
+                tactile_a,
+                tactile_b,
+            )
+        # Single-probe NaN (out_a == out_none, out_b is NaN) must also fail.
+        with self.assertRaises(TactileContractError):
+            verify_no_tactile_zero_leakage(
+                lambda p, t: np.full_like(p, np.nan) if (t is not None and float(t.force_norm[0]) > 0.5) else p,
+                proprio,
+                tactile_a,
+                tactile_b,
+            )
+        # Inf output must fail.
+        with self.assertRaises(TactileContractError):
+            verify_no_tactile_zero_leakage(
+                lambda p, _t: np.full_like(p, np.inf),
+                proprio,
+                tactile_a,
+                tactile_b,
+            )
+        # Shape mismatch across probes must fail.
+        with self.assertRaises(TactileContractError):
+            verify_no_tactile_zero_leakage(
+                lambda p, t: p if t is None else p[:8],
+                proprio,
+                tactile_a,
+                tactile_b,
+            )
+
+    def test_p1_2_strict_contract_dims_bools_modes_and_protocol(self) -> None:
+        # build_modality_metadata must reject bool touch_mode and non-positive/bool proprio_obs_dim.
+        with self.assertRaises(TactileContractError):
+            build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197, touch_mode=True)  # type: ignore[arg-type]
+        with self.assertRaises(TactileContractError):
+            build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197, touch_mode=False)  # type: ignore[arg-type]
+        with self.assertRaises(TactileContractError):
+            build_modality_metadata(MODALITY_NO_TACTILE, proprio_obs_dim=-10)
+        with self.assertRaises(TactileContractError):
+            build_modality_metadata(MODALITY_NO_TACTILE, proprio_obs_dim=True)  # type: ignore[arg-type]
+
+        # Omitted total_actor_obs_dim must STILL validate actor_obs_dim against proprio_obs_dim + tactile_dim.
+        meta_yes_no_tot = build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197)
+        meta_yes_no_tot.pop("total_actor_obs_dim")
+        self.assertTrue(
+            tactile_contract_check(
+                meta_yes_no_tot, expected_modality=MODALITY_WITH_TACTILE, actor_obs_dim=233
+            )["ok"]
+        )
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_yes_no_tot, expected_modality=MODALITY_WITH_TACTILE, actor_obs_dim=197)
+
+        # Omitting BOTH total_actor_obs_dim and proprio_obs_dim must fail when actor_obs_dim is checked.
+        meta_yes_no_dims = dict(meta_yes_no_tot)
+        meta_yes_no_dims.pop("proprio_obs_dim")
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_yes_no_dims, expected_modality=MODALITY_WITH_TACTILE, actor_obs_dim=233)
+
+        # Reject bool == int coercion across schema, feature_dim, slot_count, touch_mode, and actor_obs_dim.
+        meta_yes_bool_schema = build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197)
+        meta_yes_bool_schema["tactile_schema_version"] = True
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_yes_bool_schema, expected_modality=MODALITY_WITH_TACTILE)
+
+        meta_no_bool_dim = build_modality_metadata(MODALITY_NO_TACTILE, proprio_obs_dim=197)
+        meta_no_bool_dim["tactile_feature_dim"] = False
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_no_bool_dim, expected_modality=MODALITY_NO_TACTILE)
+
+        meta_no_bool_slots = build_modality_metadata(MODALITY_NO_TACTILE, proprio_obs_dim=197)
+        meta_no_bool_slots["touch_slot_count"] = False
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_no_bool_slots, expected_modality=MODALITY_NO_TACTILE)
+
+        meta_yes_bool_mode = build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197)
+        meta_yes_bool_mode["touch_mode"] = True
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_yes_bool_mode, expected_modality=MODALITY_WITH_TACTILE)
+
+        # Reject negative proprio_obs_dim, invalid touch_mode, and non-none touch_protocol on no_tactile.
+        meta_neg_p = build_modality_metadata(MODALITY_NO_TACTILE, proprio_obs_dim=197)
+        meta_neg_p["proprio_obs_dim"] = -5
+        meta_neg_p["total_actor_obs_dim"] = -5
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_neg_p, expected_modality=MODALITY_NO_TACTILE)
+
+        meta_bad_mode = build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197)
+        meta_bad_mode["touch_mode"] = 99
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_bad_mode, expected_modality=MODALITY_WITH_TACTILE)
+
+        meta_no_bad_proto = build_modality_metadata(MODALITY_NO_TACTILE, proprio_obs_dim=197)
+        meta_no_bad_proto["touch_protocol"] = SDK2_TOUCH_PROTOCOL
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_no_bad_proto, expected_modality=MODALITY_NO_TACTILE)
+
+        meta_no_bad_mode = build_modality_metadata(MODALITY_NO_TACTILE, proprio_obs_dim=197)
+        meta_no_bad_mode["touch_mode"] = TOUCH_MODE_FORCE
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_no_bad_mode, expected_modality=MODALITY_NO_TACTILE)
+
+    def test_p1_3_recursive_forbidden_ref_rejection(self) -> None:
+        # Nested dicts, lists, tuples, and sets containing setTouchIqFeed / 0x212 / priv_obs must be rejected.
+        nested_payloads = [
+            {"nested": {"deep_key": "uses setTouchIqFeed"}},
+            {"nested": {"setTouchIqFeed_enabled": False}},
+            {"sources": ["touch_0x04", ["can_0x212"]]},
+            {"tuple_wrap": ({"inner": ("priv_obs",)},)},
+            {"tag_set": {"clean", "qfrc_applied"}},
+        ]
+        for extra in nested_payloads:
+            with self.assertRaises(TactileContractError, msg=f"Failed to reject nested payload: {extra!r}"):
+                build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197, extra=extra)
+
+            meta = build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197)
+            meta["audit_info"] = extra
+            with self.assertRaises(TactileContractError, msg=f"Contract check failed to reject: {extra!r}"):
+                tactile_contract_check(meta, expected_modality=MODALITY_WITH_TACTILE)
+
+        # Attempting to hide nested dict under allowlisted key name must also be rejected.
+        meta_sneaky = build_modality_metadata(MODALITY_WITH_TACTILE, proprio_obs_dim=197)
+        meta_sneaky["iq_feed_separation_note"] = {"hidden": "setTouchIqFeed"}
+        with self.assertRaises(TactileContractError):
+            tactile_contract_check(meta_sneaky, expected_modality=MODALITY_WITH_TACTILE)
+
+    def test_p1_4_combined_2x2x2_layout_disambiguation_and_post_scale_baseline(self) -> None:
+        # Construct a (2, 2, 2) tensor where CHW Force plane (arr[1]) has mean 0.80
+        # while HWC Force plane (arr[:, :, 1]) has mean 0.30.
+        arr_222 = np.array(
+            [
+                [[0.10, 0.20], [0.10, 0.20]],
+                [[0.80, 0.40], [0.80, 0.40]],
+            ],
+            dtype=np.float64,
+        )
+        # CHW: arr[1] = [[0.80, 0.40], [0.80, 0.40]] -> mean = 0.60
+        # HWC: arr[:, :, 1] = [[0.20, 0.20], [0.40, 0.40]] -> mean = 0.30
+        slots_ambig = _make_uniform_slots(rows=2, cols=2, mode=TOUCH_MODE_FORCE, value=0.25)
+        slots_ambig[0] = TouchSlotReading(
+            rows=2, cols=2, mode=TOUCH_MODE_COMBINED, valid=True, vals=arr_222, slot_index=0
+        )
+
+        # Without explicit combined_layout, (2, 2, 2) MUST raise TouchSlotSchemaError (ValueError).
+        with self.assertRaises(TouchSlotSchemaError):
+            decode_sdk2_touch_slots(slots_ambig)
+
+        # Explicit CHW vs HWC decodes distinctly and accurately.
+        dec_chw = decode_sdk2_touch_slots(slots_ambig, combined_layout="chw")
+        dec_hwc = decode_sdk2_touch_slots(slots_ambig, combined_layout="hwc")
+        self.assertAlmostEqual(float(dec_chw.force_norm[0]), 0.60, places=5)
+        self.assertAlmostEqual(float(dec_hwc.force_norm[0]), 0.30, places=5)
+
+        # Per-slot combined_layout overrides call-level default.
+        slots_override = list(slots_ambig)
+        slots_override[0] = TouchSlotReading(
+            rows=2, cols=2, mode=TOUCH_MODE_COMBINED, valid=True, vals=arr_222, slot_index=0, combined_layout="hwc"
+        )
+        dec_override = decode_sdk2_touch_slots(slots_override, combined_layout="chw")
+        self.assertAlmostEqual(float(dec_override.force_norm[0]), 0.30, places=5)
+
+        # P2-1 check: zero_baseline is in post-full-scale normalized units.
+        cfg_scaled = TactileProxyConfig(force_full_scale=4.0)
+        raw_slots = _make_uniform_slots(rows=2, cols=2, mode=TOUCH_MODE_FORCE, value=2.0)  # 2.0 / 4.0 = 0.50
+        dec_base = decode_sdk2_touch_slots(
+            raw_slots,
+            config=cfg_scaled,
+            zero_baseline=np.full(6, 0.10, dtype=np.float64),
+        )
+        self.assertAlmostEqual(float(dec_base.force_norm[0]), 0.40, places=5)
+
+    def test_p2_2_strict_int_guards_latency_reset_copy_and_delayed_nan_count(self) -> None:
+        # Strict non-bool int guards on config, DR params, and latency buffer.
+        with self.assertRaises(ValueError):
+            TactileProxyConfig(max_dead_slots=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            TactileProxyConfig(max_dead_slots=1.5)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            TactileProxyConfig(latency_steps_range=(False, 2))  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            TactileProxyConfig(latency_steps_range=(0, True))  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            TactileDRParams(
+                gain=np.ones(6),
+                deadzone=np.zeros(6),
+                baseline_offset=np.zeros(6),
+                baseline_drift_rate_per_s=np.zeros(6),
+                noise_std=np.zeros(6),
+                saturation_norm=np.ones(6),
+                dead_slot_mask=np.zeros(6, dtype=bool),
+                latency_steps=True,  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            TactileLatencyBuffer(max_delay_steps=True)  # type: ignore[arg-type]
+
+        buf = TactileLatencyBuffer(max_delay_steps=2)
+        ones = np.ones(6, dtype=np.float64)
+        zeros = np.zeros(6, dtype=np.float64)
+
+        # Boundary checks: delay_steps < 0, > max_delay_steps, and bool delay_steps rejected.
+        with self.assertRaises(ValueError):
+            buf.push_and_pop(ones, ones, ones, zeros, zeros, delay_steps=-1)
+        with self.assertRaises(ValueError):
+            buf.push_and_pop(ones, ones, ones, zeros, zeros, delay_steps=3)
+        with self.assertRaises(ValueError):
+            buf.push_and_pop(ones, ones, ones, zeros, zeros, delay_steps=True)  # type: ignore[arg-type]
+
+        # Copy-on-pop: mutating returned arrays at delay=0 must NOT mutate queued snapshot.
+        v0, f0, c0, u0, w0, n0 = buf.push_and_pop(ones, np.full(6, 0.5), ones, zeros, zeros, delay_steps=0)
+        self.assertEqual(n0, 0)
+        f0[:] = 999.0
+        # Next tick with delay_steps=1 retrieves the uncorrupted previous snapshot (0.5, not 999.0).
+        _, f_prev, _, _, _, _ = buf.push_and_pop(ones, np.full(6, 0.7), ones, zeros, zeros, delay_steps=1)
+        self.assertTrue(np.allclose(f_prev, 0.5))
+
+        # Boundary delay_steps == max_delay_steps (2) + delayed nan_replaced_count + reset().
+        buf.reset()
+        self.assertIsNone(buf.last_emitted_force)
+        self.assertIsNone(buf.last_emitted_valid)
+
+        dr = TactileDRParams.nominal()
+        dr.latency_steps = 2
+        nan_input = np.array([0.4, np.nan, 0.4, 0.4, 0.4, 0.4], dtype=np.float64)
+        clean_input = np.full(6, 0.6, dtype=np.float64)
+
+        out0 = apply_tactile_dr(nan_input, dr_params=dr, latency_buffer=buf)
+        out1 = apply_tactile_dr(clean_input, dr_params=dr, latency_buffer=buf)
+        out2 = apply_tactile_dr(clean_input, dr_params=dr, latency_buffer=buf)
+        out3 = apply_tactile_dr(clean_input, dr_params=dr, latency_buffer=buf)
+
+        # NaN injected at tick 0 is reported when tick 0 emerges at tick 2 (not prematurely at tick 0).
+        self.assertEqual(out0.nan_replaced_count, 0)
+        self.assertEqual(out1.nan_replaced_count, 0)
+        self.assertEqual(out2.nan_replaced_count, 1)
+        self.assertEqual(out2.valid_mask.tolist(), [1.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+        self.assertEqual(out3.nan_replaced_count, 0)
+        self.assertEqual(out3.valid_mask.tolist(), [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+
+        # After reset(), latency pipeline primes from scratch again.
+        buf.reset()
+        out_after_reset = apply_tactile_dr(clean_input, dr_params=dr, latency_buffer=buf)
+        self.assertTrue(np.allclose(out_after_reset.valid_mask, 0.0))
+        self.assertEqual(out_after_reset.nan_replaced_count, 0)
 
 
 if __name__ == "__main__":

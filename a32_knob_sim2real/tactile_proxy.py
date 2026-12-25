@@ -9,8 +9,8 @@ Permanent 2x2 Single-Hand Policy Standard (`hand_side` x `modality`):
       * `"with_tactile"`: proprioception + normalized 6-slot skin tactile proxy (`tactile_feature_dim == 36`).
 
 SDK 2.0.0 Skin Tactile Protocol Alignment (`AGIMani/a3.2_cpp_sdk_v2`, `A3_SDK_VERSION = "2.0.0"`, `v2.0.0-docs-r3`):
-  - Skin tactile sensing uses `kFunTouchData` (`0x04`) via `touch()` and 3.0 s host-side baseline zeroing
-    via `zeroTouch()`, across fixed `kTouchSlotNum = 6` slots:
+  - Skin tactile sensing uses `kFunTouchData` (`0x04`) via `touch()` and host-side 3.0 s max-baseline
+    subtraction via `zeroTouch()`, across fixed `kTouchSlotNum = 6` slots:
       * Slot 0: `thumb`
       * Slot 1: `index`
       * Slot 2: `middle`
@@ -19,11 +19,12 @@ SDK 2.0.0 Skin Tactile Protocol Alignment (`AGIMani/a3.2_cpp_sdk_v2`, `A3_SDK_VE
       * Slot 5: `palm_aux` (palm / auxiliary touch slot)
   - Supported `TouchSlot` modes: `0 = Adc`, `1 = Force`, `2 = Combined`.
   - STRICT PROTOCOL SEPARATION: Skin tactile (`kFunTouchData 0x04 / touch() / zeroTouch()`) is completely
-    separate from motor-side current/torque feedback (`setTouchIqFeed`, CAN `0x212`). Motor Iq feed MUST
-    NEVER be conflated with or substituted for skin tactile inputs.
+    separate from motor touch-key IQ feedforward (`setTouchIqFeed`, CAN `0x212`, which is NOT skin tactile
+    sensing and NOT a force/tactile feedback sensor). `setTouchIqFeed` MUST NEVER be conflated with or
+    substituted for skin tactile inputs.
   - HARDWARE CALIBRATION GATE: Uncalibrated `Adc`, `Force`, and `Combined` readings are NOT physically
     equivalent to simulated Newton forces until per-slot gain/full-scale calibration and host-side 3.0 s
-    `zeroTouch()` baseline taring have been verified on the target physical hand.
+    max-baseline subtraction via `zeroTouch()` have been verified on the target physical hand.
 """
 
 from __future__ import annotations
@@ -87,16 +88,16 @@ SDK2_IQ_FEED_API = "setTouchIqFeed"
 
 TACTILE_IQ_FEED_SEPARATION_NOTE = (
     "Skin tactile sensing comes exclusively from SDK 2.0.0 kFunTouchData (0x04) via touch() / zeroTouch() "
-    "across kTouchSlotNum=6 slots (0..4 fingers + 5 palm/aux). It is strictly separate from motor-side "
-    "current/torque feedback setTouchIqFeed (CAN 0x212), which MUST NOT be used as or conflated with "
-    "with_tactile skin tactile observations."
+    "(host-side 3.0 s max-baseline subtraction) across kTouchSlotNum=6 slots (0..4 fingers + 5 palm/aux). "
+    "It is strictly separate from motor touch-key IQ feedforward setTouchIqFeed (CAN 0x212), which is NOT "
+    "skin tactile sensing and MUST NOT be used as or conflated with with_tactile skin tactile observations."
 )
 
 TACTILE_CALIBRATION_NOTE = (
     "Uncalibrated TouchSlot readings (mode 0=Adc, 1=Force, 2=Combined) require real-hardware calibration "
     "and are not directly interchangeable with simulated contact forces. Before deploying a with_tactile "
     "policy on physical hardware, characterize per-slot full-scale gain/offset on the real skin sensors "
-    "and run the 3.0 s host-side zeroTouch() baseline tare procedure."
+    "and run the host-side 3.0 s max-baseline subtraction zeroTouch() procedure."
 )
 
 # Fixed-length Actor feature layout for `with_tactile` policies (6 slots x 6 features = 36D).
@@ -132,6 +133,12 @@ _FORBIDDEN_IQ_OR_PRIV_TOKENS: tuple[str, ...] = (
 )
 
 _VALID_AGGREGATIONS: tuple[str, ...] = ("mean", "max", "sum")
+_VALID_COMBINED_LAYOUTS: tuple[str, ...] = ("chw", "hwc")
+
+
+def _is_strict_int(value: Any) -> bool:
+    """Return True iff `value` is an integer and strictly NOT a boolean."""
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
 
 
 class TactileContractError(ValueError):
@@ -153,7 +160,7 @@ class TactileProxyConfig:
     Defaults enforce heavy Sim-to-Real tactile DR:
       - Gain: 0.5x to 2.0x per slot
       - Deadzone: [0.0, 0.10] normalized load
-      - Zero-baseline offset & drift: mimics residual error after 3.0 s host-side `zeroTouch()` tare
+      - Zero-baseline offset & drift: mimics residual error after host-side 3.0 s max-baseline subtraction via `zeroTouch()`
       - Latency: 0 to 3 control ticks (0..60 ms at 50 Hz)
       - Dropout / dead-slot: persistent per-episode dead slots + transient per-step packet dropout
       - Saturation: per-slot ceiling in [0.65, 1.0] normalized load
@@ -200,14 +207,14 @@ class TactileProxyConfig:
             raise ValueError(f"Invalid saturation_range={self.saturation_range!r}; require 0 < lo <= hi <= 1")
         if not (math.isfinite(self.dead_slot_prob) and 0.0 <= self.dead_slot_prob <= 1.0):
             raise ValueError(f"Invalid dead_slot_prob={self.dead_slot_prob!r}")
-        if not (0 <= int(self.max_dead_slots) <= TOUCH_SLOT_COUNT):
-            raise ValueError(f"Invalid max_dead_slots={self.max_dead_slots!r}; expected 0..{TOUCH_SLOT_COUNT}")
+        if not (_is_strict_int(self.max_dead_slots) and 0 <= int(self.max_dead_slots) <= TOUCH_SLOT_COUNT):
+            raise ValueError(f"Invalid max_dead_slots={self.max_dead_slots!r}; expected non-bool int in 0..{TOUCH_SLOT_COUNT}")
         dp_lo, dp_hi = self.step_dropout_prob_range
         if not (math.isfinite(dp_lo) and math.isfinite(dp_hi) and 0.0 <= dp_lo <= dp_hi <= 1.0):
             raise ValueError(f"Invalid step_dropout_prob_range={self.step_dropout_prob_range!r}")
         lat_lo, lat_hi = self.latency_steps_range
-        if not (isinstance(lat_lo, int) and isinstance(lat_hi, int) and 0 <= lat_lo <= lat_hi):
-            raise ValueError(f"Invalid latency_steps_range={self.latency_steps_range!r}")
+        if not (_is_strict_int(lat_lo) and _is_strict_int(lat_hi) and 0 <= int(lat_lo) <= int(lat_hi)):
+            raise ValueError(f"Invalid latency_steps_range={self.latency_steps_range!r}; expected non-bool ints with 0 <= lo <= hi")
         cn_lo, cn_hi = self.centroid_noise_std_range
         if not (math.isfinite(cn_lo) and math.isfinite(cn_hi) and 0.0 <= cn_lo <= cn_hi):
             raise ValueError(f"Invalid centroid_noise_std_range={self.centroid_noise_std_range!r}")
@@ -261,6 +268,8 @@ class TactileDRParams:
         self.saturation_norm = _as_slot_vec(self.saturation_norm, "saturation_norm", dtype=np.float64)
         self.dead_slot_mask = _as_slot_vec(self.dead_slot_mask, "dead_slot_mask", dtype=bool)
         self.step_dropout_prob = float(self.step_dropout_prob)
+        if not _is_strict_int(self.latency_steps):
+            raise ValueError(f"latency_steps must be a non-bool int, got {self.latency_steps!r}")
         self.latency_steps = int(self.latency_steps)
         self.centroid_noise_std = float(self.centroid_noise_std)
 
@@ -461,15 +470,15 @@ def _pack_tactile_frame(
 # Pure-NumPy Latency Buffer & Tactile Domain Randomization Pipeline
 # ---------------------------------------------------------------------------
 
-_QueuedSnapshot = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+_QueuedSnapshot = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]
 
 
 class TactileLatencyBuffer:
     """Pure-NumPy fixed-horizon FIFO transport delay buffer for 6-slot tactile readings."""
 
     def __init__(self, max_delay_steps: int = 8) -> None:
-        if max_delay_steps < 0:
-            raise ValueError(f"max_delay_steps must be >= 0, got {max_delay_steps!r}")
+        if not _is_strict_int(max_delay_steps) or int(max_delay_steps) < 0:
+            raise ValueError(f"max_delay_steps must be a non-bool int >= 0, got {max_delay_steps!r}")
         self.max_delay_steps = int(max_delay_steps)
         self._queue: deque[_QueuedSnapshot] = deque(maxlen=self.max_delay_steps + 1)
         self.last_emitted_force: np.ndarray | None = None
@@ -489,24 +498,40 @@ class TactileLatencyBuffer:
         centroid_v: np.ndarray,
         *,
         delay_steps: int,
+        nan_replaced_count: int = 0,
     ) -> _QueuedSnapshot:
+        if not _is_strict_int(delay_steps):
+            raise ValueError(f"delay_steps must be a non-bool int, got {delay_steps!r}")
         d = int(delay_steps)
         if d < 0 or d > self.max_delay_steps:
             raise ValueError(f"delay_steps={d} outside [0, {self.max_delay_steps}]")
+        if not _is_strict_int(nan_replaced_count) or int(nan_replaced_count) < 0:
+            raise ValueError(f"nan_replaced_count must be a non-bool int >= 0, got {nan_replaced_count!r}")
         snap: _QueuedSnapshot = (
             np.asarray(valid_mask, dtype=np.float64).copy(),
             np.asarray(force_norm, dtype=np.float64).copy(),
             np.asarray(contact_flag, dtype=np.float64).copy(),
             np.asarray(centroid_u, dtype=np.float64).copy(),
             np.asarray(centroid_v, dtype=np.float64).copy(),
+            int(nan_replaced_count),
         )
         self._queue.append(snap)
         if d == 0:
-            return snap
-        if len(self._queue) <= d:
+            out = snap
+        elif len(self._queue) <= d:
             zeros = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
-            return (zeros.copy(), zeros.copy(), zeros.copy(), zeros.copy(), zeros.copy())
-        return self._queue[-(d + 1)]
+            return (zeros.copy(), zeros.copy(), zeros.copy(), zeros.copy(), zeros.copy(), 0)
+        else:
+            out = self._queue[-(d + 1)]
+        # Always return copied arrays so caller mutations cannot alias queued history.
+        return (
+            out[0].copy(),
+            out[1].copy(),
+            out[2].copy(),
+            out[3].copy(),
+            out[4].copy(),
+            out[5],
+        )
 
 
 def apply_tactile_dr(
@@ -591,13 +616,14 @@ def apply_tactile_dr(
         if prev_force_norm is None and latency_buffer.last_emitted_force is not None:
             prev_force_norm = latency_buffer.last_emitted_force
             prev_valid_mask = latency_buffer.last_emitted_valid
-        valid_f, force_norm, contact_flag, centroid_u, centroid_v = latency_buffer.push_and_pop(
+        valid_f, force_norm, contact_flag, centroid_u, centroid_v, nan_count = latency_buffer.push_and_pop(
             valid_f,
             force_norm,
             contact_flag,
             centroid_u,
             centroid_v,
             delay_steps=dr_params.latency_steps,
+            nan_replaced_count=nan_count,
         )
         latency_buffer.last_emitted_force = force_norm.copy()
         latency_buffer.last_emitted_valid = valid_f.copy()
@@ -652,9 +678,12 @@ class TouchSlotReading:
         mode: SDK 2.0.0 mode code: `0 = Adc`, `1 = Force`, `2 = Combined`.
         valid: Whether the slot reported a valid frame.
         vals: Taxel readings (flat `rows*cols` or `(rows, cols)` for `Adc`/`Force`;
-              flat `rows*cols`, `(rows, cols)`, `2*rows*cols`, `(2, rows, cols)`, or `(rows, cols, 2)`
-              for `Combined`). May contain NaNs, which are masked safely to `0.0`.
+              flat `rows*cols`, `(rows, cols)`, `2*rows*cols`, `(2, rows, cols)` (`"chw"`), or
+              `(rows, cols, 2)` (`"hwc"`) for `Combined`). May contain NaNs, which are masked safely to `0.0`.
         slot_index: Optional explicit slot index in `0..5` verified against canonical order.
+        combined_layout: Optional explicit 3D channel layout (`"chw"` for `(2, rows, cols)` or `"hwc"` for
+              `(rows, cols, 2)`) for `mode == 2 (Combined)`. Required whenever a 3D combined array has
+              ambiguous shape `(2, 2, 2)` (`rows == 2 and cols == 2`).
     """
 
     rows: int
@@ -663,28 +692,36 @@ class TouchSlotReading:
     valid: bool
     vals: np.ndarray | Sequence[float]
     slot_index: int | None = None
+    combined_layout: str | None = None
 
 
-def _extract_slot_fields(slot: Any, idx: int) -> tuple[int, int, int, bool, Any]:
+def _extract_slot_fields(slot: Any, idx: int) -> tuple[int, int, int, bool, Any, str | None]:
     if isinstance(slot, Mapping):
         missing = [k for k in ("rows", "cols", "mode", "valid", "vals") if k not in slot]
         if missing:
             raise TouchSlotSchemaError(f"TouchSlot[{idx}] missing required keys: {missing}")
         slot_idx = slot.get("slot_index")
+        slot_layout = slot.get("combined_layout")
         rows, cols, mode, valid, vals = slot["rows"], slot["cols"], slot["mode"], slot["valid"], slot["vals"]
     else:
         missing = [k for k in ("rows", "cols", "mode", "valid", "vals") if not hasattr(slot, k)]
         if missing:
             raise TouchSlotSchemaError(f"TouchSlot[{idx}] missing required attributes: {missing}")
         slot_idx = getattr(slot, "slot_index", None)
+        slot_layout = getattr(slot, "combined_layout", None)
         rows, cols, mode, valid, vals = slot.rows, slot.cols, slot.mode, slot.valid, slot.vals
 
-    if slot_idx is not None and int(slot_idx) != idx:
+    if slot_idx is not None:
+        if not _is_strict_int(slot_idx) or int(slot_idx) != idx:
+            raise TouchSlotSchemaError(
+                f"TouchSlot[{idx}] has mismatched slot_index={slot_idx!r}; expected canonical index {idx} ({TOUCH_SLOT_NAMES[idx]})"
+            )
+    if slot_layout is not None and slot_layout not in _VALID_COMBINED_LAYOUTS:
         raise TouchSlotSchemaError(
-            f"TouchSlot[{idx}] has mismatched slot_index={slot_idx!r}; expected canonical index {idx} ({TOUCH_SLOT_NAMES[idx]})"
+            f"TouchSlot[{idx}] invalid combined_layout={slot_layout!r}; expected one of {_VALID_COMBINED_LAYOUTS}"
         )
-    if isinstance(rows, bool) or isinstance(cols, bool) or isinstance(mode, bool):
-        raise TouchSlotSchemaError(f"TouchSlot[{idx}] rows/cols/mode must be integers, not bool")
+    if not (_is_strict_int(rows) and _is_strict_int(cols) and _is_strict_int(mode)):
+        raise TouchSlotSchemaError(f"TouchSlot[{idx}] rows/cols/mode must be non-bool integers")
     rows_i, cols_i, mode_i = int(rows), int(cols), int(mode)
     if rows_i < 0 or cols_i < 0:
         raise TouchSlotSchemaError(f"TouchSlot[{idx}] negative grid dimensions ({rows_i}x{cols_i})")
@@ -695,7 +732,7 @@ def _extract_slot_fields(slot: Any, idx: int) -> tuple[int, int, int, bool, Any]
     valid_b = bool(valid)
     if valid_b and (rows_i == 0 or cols_i == 0):
         raise TouchSlotSchemaError(f"TouchSlot[{idx}] marked valid=True with empty grid ({rows_i}x{cols_i})")
-    return rows_i, cols_i, mode_i, valid_b, vals
+    return rows_i, cols_i, mode_i, valid_b, vals, slot_layout
 
 
 def _reshape_and_normalize_slot_grid(
@@ -706,6 +743,7 @@ def _reshape_and_normalize_slot_grid(
     mode: int,
     cfg: TactileProxyConfig,
     idx: int,
+    combined_layout: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Validate taxel array shape, apply per-mode normalization scale, and mask NaN/Inf to 0.0."""
     arr = np.asarray(vals, dtype=np.float64)
@@ -736,12 +774,45 @@ def _reshape_and_normalize_slot_grid(
         return norm, finite, nan_count
 
     if arr.ndim == 1 and arr.size == 2 * n_cells:
-        adc_g = arr[:n_cells].reshape(rows, cols)
-        frc_g = arr[n_cells:].reshape(rows, cols)
-    elif arr.ndim == 3 and arr.shape == (2, rows, cols):
-        adc_g, frc_g = arr[0], arr[1]
-    elif arr.ndim == 3 and arr.shape == (rows, cols, 2):
-        adc_g, frc_g = arr[:, :, 0], arr[:, :, 1]
+        if combined_layout == "hwc":
+            reshaped = arr.reshape(rows, cols, 2)
+            adc_g, frc_g = reshaped[:, :, 0], reshaped[:, :, 1]
+        else:
+            adc_g = arr[:n_cells].reshape(rows, cols)
+            frc_g = arr[n_cells:].reshape(rows, cols)
+    elif arr.ndim == 3:
+        is_chw = arr.shape == (2, rows, cols)
+        is_hwc = arr.shape == (rows, cols, 2)
+        if combined_layout == "chw":
+            if not is_chw:
+                raise TouchSlotSchemaError(
+                    f"TouchSlot[{idx}] mode=Combined with combined_layout='chw' expects shape (2, {rows}, {cols}), "
+                    f"got {arr.shape}"
+                )
+            adc_g, frc_g = arr[0], arr[1]
+        elif combined_layout == "hwc":
+            if not is_hwc:
+                raise TouchSlotSchemaError(
+                    f"TouchSlot[{idx}] mode=Combined with combined_layout='hwc' expects shape ({rows}, {cols}, 2), "
+                    f"got {arr.shape}"
+                )
+            adc_g, frc_g = arr[:, :, 0], arr[:, :, 1]
+        else:
+            if is_chw and is_hwc:
+                raise TouchSlotSchemaError(
+                    f"TouchSlot[{idx}] mode=Combined 3D array shape {arr.shape} is ambiguous between "
+                    f"channel-first (2, {rows}, {cols}) and channel-last ({rows}, {cols}, 2); "
+                    f"pass explicit combined_layout='chw' or combined_layout='hwc'."
+                )
+            if is_chw:
+                adc_g, frc_g = arr[0], arr[1]
+            elif is_hwc:
+                adc_g, frc_g = arr[:, :, 0], arr[:, :, 1]
+            else:
+                raise TouchSlotSchemaError(
+                    f"TouchSlot[{idx}] mode=Combined expects shape ({rows}, {cols}), ({n_cells},), "
+                    f"(2, {rows}, {cols}), ({rows}, {cols}, 2), or ({2 * n_cells},), got {arr.shape}"
+                )
     else:
         raise TouchSlotSchemaError(
             f"TouchSlot[{idx}] mode=Combined expects shape ({rows}, {cols}), ({n_cells},), "
@@ -765,6 +836,7 @@ def decode_sdk2_touch_slots(
     calibration_gain: np.ndarray | Sequence[float] | None = None,
     prev_force_norm: np.ndarray | Sequence[float] | None = None,
     prev_valid_mask: np.ndarray | Sequence[bool | float] | None = None,
+    combined_layout: str | None = None,
     calibrated_for_hardware: bool = False,
 ) -> TactileFrame:
     """Validate and decode 6 SDK 2.0.0 `TouchSlot` readings (`kFunTouchData 0x04 / touch()`) into 36D Actor features.
@@ -772,13 +844,26 @@ def decode_sdk2_touch_slots(
     Canonical 6-slot ordering (`kTouchSlotNum = 6`):
       `[0: thumb, 1: index, 2: middle, 3: ring, 4: little, 5: palm_aux]`
 
+    Units & Layout Notes:
+      - `zero_baseline` (shape `(6,)`) is specified in **post-full-scale normalized units**, subtracted
+        *after* dividing raw `TouchSlot` readings by `config.adc_full_scale` / `config.force_full_scale` /
+        `config.combined_full_scale`, i.e., `cal = max(0, calibration_gain[i] * (grid_norm - zero_baseline[i]))`.
+      - `combined_layout` (`"chw"` for `(2, rows, cols)` or `"hwc"` for `(rows, cols, 2)`) disambiguates
+        3D arrays in `mode == 2 (Combined)` — required whenever `rows == 2 and cols == 2` (`shape == (2, 2, 2)`).
+        A per-slot `combined_layout` overrides the call-level default when provided.
+
     Calibration Warning:
       Uncalibrated `Adc (0)`, `Force (1)`, and `Combined (2)` readings are NOT physically calibrated to
-      simulation Newton units. On physical hardware, run 3.0 s host-side `zeroTouch()` baseline taring and
-      pass measured `zero_baseline` / `calibration_gain` (and calibrated `TactileProxyConfig` scales), then
-      set `calibrated_for_hardware=True` only after empirical verification on the target hand.
+      simulation Newton units. On physical hardware, run host-side 3.0 s max-baseline subtraction via
+      `zeroTouch()`, characterize per-slot full-scale gain/offset (passing calibrated `TactileProxyConfig`
+      scales plus post-full-scale `zero_baseline` / `calibration_gain`), and set
+      `calibrated_for_hardware=True` only after empirical verification on the target hand.
     """
     cfg = config if config is not None else TactileProxyConfig()
+    if combined_layout is not None and combined_layout not in _VALID_COMBINED_LAYOUTS:
+        raise TouchSlotSchemaError(
+            f"Invalid combined_layout={combined_layout!r}; expected one of {_VALID_COMBINED_LAYOUTS}"
+        )
     if len(slots) != TOUCH_SLOT_COUNT:
         raise TouchSlotSchemaError(
             f"Expected exactly {TOUCH_SLOT_COUNT} TouchSlot entries (kTouchSlotNum=6: {TOUCH_SLOT_NAMES}), "
@@ -807,13 +892,14 @@ def decode_sdk2_touch_slots(
     total_nan_count = 0
 
     for i, slot in enumerate(slots):
-        rows, cols, mode, is_valid, vals = _extract_slot_fields(slot, i)
+        rows, cols, mode, is_valid, vals, slot_layout = _extract_slot_fields(slot, i)
         modes.append(mode)
         if not is_valid:
             continue
 
+        eff_layout = slot_layout if slot_layout is not None else combined_layout
         grid, finite, nan_cnt = _reshape_and_normalize_slot_grid(
-            vals, rows=rows, cols=cols, mode=mode, cfg=cfg, idx=i
+            vals, rows=rows, cols=cols, mode=mode, cfg=cfg, idx=i, combined_layout=eff_layout
         )
         total_nan_count += nan_cnt
 
@@ -870,25 +956,53 @@ def tactile_feature_dim_for_modality(modality: str) -> int:
     raise TactileContractError(f"Invalid modality={modality!r}; expected one of {VALID_MODALITIES}")
 
 
-def _assert_no_forbidden_iq_or_priv_refs(payload: Mapping[str, Any]) -> None:
-    """Reject any metadata or feature field referencing motor Iq feed (`setTouchIqFeed` / `0x212`) or priv obs."""
-    for key, val in payload.items():
-        lk = str(key).lower()
-        if lk in ("iq_feed_separation_note", "uses_iq_feed_0x212", "calibration_note"):
-            continue
-        for tok in _FORBIDDEN_IQ_OR_PRIV_TOKENS:
-            if tok in lk:
-                raise TactileContractError(
-                    f"Forbidden non-skin tactile / privileged metadata key {key!r}: {TACTILE_IQ_FEED_SEPARATION_NOTE}"
-                )
-        if isinstance(val, str):
-            lv = val.lower()
-            for tok in _FORBIDDEN_IQ_OR_PRIV_TOKENS:
-                if tok in lv:
-                    raise TactileContractError(
-                        f"Forbidden non-skin tactile / privileged value for {key!r} ({val!r}): "
-                        f"{TACTILE_IQ_FEED_SEPARATION_NOTE}"
-                    )
+def _check_forbidden_token(text: str, context: str) -> None:
+    lt = text.lower()
+    for tok in _FORBIDDEN_IQ_OR_PRIV_TOKENS:
+        if tok in lt:
+            raise TactileContractError(
+                f"Forbidden non-skin tactile / privileged reference at {context} ({text!r}): "
+                f"{TACTILE_IQ_FEED_SEPARATION_NOTE}"
+            )
+
+
+def _assert_no_forbidden_iq_or_priv_refs(
+    payload: Any,
+    *,
+    _path: str = "metadata",
+    _depth: int = 0,
+    _allow_canonical_top_keys: bool = True,
+) -> None:
+    """Recursively reject any key/value referencing `setTouchIqFeed` / CAN `0x212` or privileged sim obs."""
+    if isinstance(payload, Mapping):
+        for key, val in payload.items():
+            key_str = str(key)
+            lk = key_str.lower()
+            child_path = f"{_path}.{key_str}"
+            if _allow_canonical_top_keys and _depth == 0:
+                if lk == "uses_iq_feed_0x212" and isinstance(val, bool):
+                    continue
+                if lk in ("iq_feed_separation_note", "calibration_note") and isinstance(val, str):
+                    continue
+            _check_forbidden_token(key_str, f"key {child_path}")
+            _assert_no_forbidden_iq_or_priv_refs(
+                val,
+                _path=child_path,
+                _depth=_depth + 1,
+                _allow_canonical_top_keys=False,
+            )
+    elif isinstance(payload, (list, tuple, set, frozenset)):
+        for i, item in enumerate(payload):
+            _assert_no_forbidden_iq_or_priv_refs(
+                item,
+                _path=f"{_path}[{i}]",
+                _depth=_depth + 1,
+                _allow_canonical_top_keys=False,
+            )
+    elif isinstance(payload, str):
+        _check_forbidden_token(payload, _path)
+    elif isinstance(payload, (bytes, bytearray)):
+        _check_forbidden_token(payload.decode("utf-8", errors="replace"), _path)
 
 
 def build_modality_metadata(
@@ -905,8 +1019,8 @@ def build_modality_metadata(
         raise TactileContractError(f"Invalid modality={modality!r}; expected one of {VALID_MODALITIES}")
     if hand_side not in VALID_HAND_SIDES:
         raise TactileContractError(f"Invalid hand_side={hand_side!r}; expected one of {VALID_HAND_SIDES}")
-    if isinstance(proprio_obs_dim, bool) or int(proprio_obs_dim) <= 0:
-        raise TactileContractError(f"proprio_obs_dim must be a positive int, got {proprio_obs_dim!r}")
+    if not _is_strict_int(proprio_obs_dim) or int(proprio_obs_dim) <= 0:
+        raise TactileContractError(f"proprio_obs_dim must be a positive non-bool int, got {proprio_obs_dim!r}")
 
     p_dim = int(proprio_obs_dim)
     t_dim = tactile_feature_dim_for_modality(modality)
@@ -914,10 +1028,11 @@ def build_modality_metadata(
 
     if not is_tactile and touch_mode is not None:
         raise TactileContractError("touch_mode must be None for modality='no_tactile'")
-    if is_tactile and touch_mode is not None and int(touch_mode) not in VALID_TOUCH_MODES:
-        raise TactileContractError(
-            f"Invalid touch_mode={touch_mode!r}; expected one of {VALID_TOUCH_MODES} (0=Adc, 1=Force, 2=Combined)"
-        )
+    if is_tactile and touch_mode is not None:
+        if not _is_strict_int(touch_mode) or int(touch_mode) not in VALID_TOUCH_MODES:
+            raise TactileContractError(
+                f"Invalid touch_mode={touch_mode!r}; expected non-bool int in {VALID_TOUCH_MODES} (0=Adc, 1=Force, 2=Combined)"
+            )
 
     meta: dict[str, Any] = {
         "modality": modality,
@@ -952,7 +1067,9 @@ def build_modality_metadata(
     }
 
     if extra is not None:
-        _assert_no_forbidden_iq_or_priv_refs(extra)
+        if not isinstance(extra, Mapping):
+            raise TactileContractError("extra metadata must be a mapping")
+        _assert_no_forbidden_iq_or_priv_refs(extra, _path="extra", _allow_canonical_top_keys=False)
         for k, v in extra.items():
             if k in meta:
                 raise TactileContractError(f"extra metadata cannot override canonical key {k!r}")
@@ -974,12 +1091,17 @@ def tactile_contract_check(
 
     Checks enforced:
       1. `bundle_meta["modality"]` matches `expected_modality` (`no_tactile` vs `with_tactile` mismatch rejected).
-      2. `tactile_schema_version` and `tactile_feature_dim` match the modality (`0`/`0` vs `1`/`36`).
-      3. `uses_iq_feed_0x212` is strictly `False` and no field claims `setTouchIqFeed` / CAN `0x212`.
-      4. For `with_tactile`: `touch_slot_count == 6` and `touch_protocol == "kFunTouchData_0x04"`.
+      2. Strict non-bool integer validation for `tactile_schema_version`, `tactile_feature_dim`,
+         `touch_slot_count`, `proprio_obs_dim`, `total_actor_obs_dim`, `touch_mode`, and `actor_obs_dim`.
+      3. `uses_iq_feed_0x212` is strictly `False` and recursive scan rejects any nested reference to
+         `setTouchIqFeed` / CAN `0x212` or simulator privileged channels.
+      4. For `with_tactile`: `touch_slot_count == 6`, `touch_protocol == "kFunTouchData_0x04"`, and
+         optional `touch_mode in {0, 1, 2}`. For `no_tactile`: `touch_slot_count == 0`,
+         `touch_protocol in ("none", None)`, and `touch_mode is None`.
       5. Runtime input consistency: `tactile_input_provided=True` rejected for `no_tactile`;
          `tactile_input_provided=False` rejected for `with_tactile`.
-      6. Optional `actor_obs_dim`, `expected_hand_side`, and `require_hardware_calibrated` gates.
+      6. Exact dimension consistency (including rejecting omitted bundle dims when `actor_obs_dim` is requested),
+         `expected_hand_side`, and `require_hardware_calibrated` gates.
     """
     if expected_modality not in VALID_MODALITIES:
         raise TactileContractError(
@@ -988,7 +1110,7 @@ def tactile_contract_check(
     if not isinstance(bundle_meta, Mapping):
         raise TactileContractError("bundle_meta must be a mapping")
 
-    _assert_no_forbidden_iq_or_priv_refs(bundle_meta)
+    _assert_no_forbidden_iq_or_priv_refs(bundle_meta, _path="bundle_meta", _allow_canonical_top_keys=True)
 
     if bundle_meta.get("uses_iq_feed_0x212", False) is not False:
         raise TactileContractError(
@@ -1011,27 +1133,32 @@ def tactile_contract_check(
     expected_schema = TACTILE_SCHEMA_VERSION if expected_modality == MODALITY_WITH_TACTILE else 0
 
     t_dim = bundle_meta.get("tactile_feature_dim")
-    if t_dim != expected_t_dim:
+    if not _is_strict_int(t_dim) or int(t_dim) != expected_t_dim:
         raise TactileContractError(
-            f"tactile_feature_dim mismatch for {expected_modality!r}: expected {expected_t_dim}, got {t_dim!r}"
+            f"tactile_feature_dim mismatch for {expected_modality!r}: expected non-bool int {expected_t_dim}, got {t_dim!r}"
         )
 
     schema_ver = bundle_meta.get("tactile_schema_version")
-    if schema_ver != expected_schema:
+    if not _is_strict_int(schema_ver) or int(schema_ver) != expected_schema:
         raise TactileContractError(
-            f"tactile_schema_version mismatch for {expected_modality!r}: expected {expected_schema}, got {schema_ver!r}"
+            f"tactile_schema_version mismatch for {expected_modality!r}: expected non-bool int {expected_schema}, got {schema_ver!r}"
         )
 
     if expected_modality == MODALITY_WITH_TACTILE:
         slot_count = bundle_meta.get("touch_slot_count")
-        if slot_count != TOUCH_SLOT_COUNT:
+        if not _is_strict_int(slot_count) or int(slot_count) != TOUCH_SLOT_COUNT:
             raise TactileContractError(
-                f"with_tactile bundle must declare touch_slot_count={TOUCH_SLOT_COUNT}, got {slot_count!r}"
+                f"with_tactile bundle must declare non-bool int touch_slot_count={TOUCH_SLOT_COUNT}, got {slot_count!r}"
             )
         proto = bundle_meta.get("touch_protocol")
         if proto != SDK2_TOUCH_PROTOCOL:
             raise TactileContractError(
                 f"with_tactile bundle must use touch_protocol={SDK2_TOUCH_PROTOCOL!r}, got {proto!r}"
+            )
+        t_mode = bundle_meta.get("touch_mode")
+        if t_mode is not None and (not _is_strict_int(t_mode) or int(t_mode) not in VALID_TOUCH_MODES):
+            raise TactileContractError(
+                f"with_tactile bundle has invalid touch_mode={t_mode!r}; expected None or non-bool int in {VALID_TOUCH_MODES}"
             )
         if require_hardware_calibrated and bundle_meta.get("calibrated_for_hardware") is not True:
             raise TactileContractError(
@@ -1039,8 +1166,18 @@ def tactile_contract_check(
             )
     else:
         slot_count = bundle_meta.get("touch_slot_count", 0)
-        if slot_count != 0:
-            raise TactileContractError(f"no_tactile bundle must have touch_slot_count=0, got {slot_count!r}")
+        if not _is_strict_int(slot_count) or int(slot_count) != 0:
+            raise TactileContractError(
+                f"no_tactile bundle must have non-bool int touch_slot_count=0, got {slot_count!r}"
+            )
+        if "touch_protocol" in bundle_meta and bundle_meta["touch_protocol"] not in ("none", None):
+            raise TactileContractError(
+                f"no_tactile bundle must have touch_protocol='none' or None, got {bundle_meta['touch_protocol']!r}"
+            )
+        if "touch_mode" in bundle_meta and bundle_meta["touch_mode"] is not None:
+            raise TactileContractError(
+                f"no_tactile bundle must have touch_mode=None, got {bundle_meta['touch_mode']!r}"
+            )
 
     if tactile_input_provided is not None:
         if expected_modality == MODALITY_NO_TACTILE and tactile_input_provided:
@@ -1061,32 +1198,67 @@ def tactile_contract_check(
                 f"Hand side mismatch: bundle declares hand_side={b_side!r}, expected {expected_hand_side!r}"
             )
 
-    if "proprio_obs_dim" in bundle_meta and "total_actor_obs_dim" in bundle_meta:
-        expected_total = int(bundle_meta["proprio_obs_dim"]) + expected_t_dim
-        if int(bundle_meta["total_actor_obs_dim"]) != expected_total:
+    has_proprio_dim = "proprio_obs_dim" in bundle_meta
+    has_total_dim = "total_actor_obs_dim" in bundle_meta
+    proprio_dim_i: int | None = None
+    total_dim_i: int | None = None
+
+    if has_proprio_dim:
+        raw_p = bundle_meta["proprio_obs_dim"]
+        if not _is_strict_int(raw_p) or int(raw_p) <= 0:
             raise TactileContractError(
-                f"total_actor_obs_dim={bundle_meta['total_actor_obs_dim']!r} != "
-                f"proprio_obs_dim ({bundle_meta['proprio_obs_dim']}) + tactile_feature_dim ({expected_t_dim})"
+                f"bundle proprio_obs_dim must be a positive non-bool int, got {raw_p!r}"
+            )
+        proprio_dim_i = int(raw_p)
+
+    if has_total_dim:
+        raw_tot = bundle_meta["total_actor_obs_dim"]
+        if not _is_strict_int(raw_tot) or int(raw_tot) <= expected_t_dim:
+            raise TactileContractError(
+                f"bundle total_actor_obs_dim must be a non-bool int > tactile_feature_dim ({expected_t_dim}), "
+                f"got {raw_tot!r}"
+            )
+        total_dim_i = int(raw_tot)
+
+    if proprio_dim_i is not None and total_dim_i is not None:
+        expected_total = proprio_dim_i + expected_t_dim
+        if total_dim_i != expected_total:
+            raise TactileContractError(
+                f"total_actor_obs_dim={total_dim_i} != "
+                f"proprio_obs_dim ({proprio_dim_i}) + tactile_feature_dim ({expected_t_dim})"
             )
 
     if actor_obs_dim is not None:
-        if "total_actor_obs_dim" in bundle_meta and int(bundle_meta["total_actor_obs_dim"]) != int(actor_obs_dim):
+        if not _is_strict_int(actor_obs_dim) or int(actor_obs_dim) <= expected_t_dim:
             raise TactileContractError(
-                f"Runtime actor_obs_dim={actor_obs_dim} != bundle total_actor_obs_dim={bundle_meta['total_actor_obs_dim']}"
+                f"Runtime actor_obs_dim must be a non-bool int > tactile_feature_dim ({expected_t_dim}), "
+                f"got {actor_obs_dim!r}"
             )
-        if expected_modality == MODALITY_NO_TACTILE and "proprio_obs_dim" in bundle_meta:
-            if int(actor_obs_dim) != int(bundle_meta["proprio_obs_dim"]):
+        runtime_dim = int(actor_obs_dim)
+        if total_dim_i is not None:
+            if runtime_dim != total_dim_i:
                 raise TactileContractError(
-                    f"no_tactile actor_obs_dim={actor_obs_dim} != proprio_obs_dim={bundle_meta['proprio_obs_dim']}"
+                    f"Runtime actor_obs_dim={runtime_dim} != bundle total_actor_obs_dim={total_dim_i}"
                 )
+        elif proprio_dim_i is not None:
+            expected_runtime = proprio_dim_i + expected_t_dim
+            if runtime_dim != expected_runtime:
+                raise TactileContractError(
+                    f"Runtime actor_obs_dim={runtime_dim} != "
+                    f"bundle proprio_obs_dim ({proprio_dim_i}) + tactile_feature_dim ({expected_t_dim}) = {expected_runtime}"
+                )
+        else:
+            raise TactileContractError(
+                "Cannot validate runtime actor_obs_dim because bundle omits both 'total_actor_obs_dim' and 'proprio_obs_dim'."
+            )
 
     return {
         "ok": True,
         "modality": bundle_modality,
         "hand_side": bundle_meta.get("hand_side"),
-        "tactile_schema_version": schema_ver,
-        "tactile_feature_dim": t_dim,
-        "touch_slot_count": bundle_meta.get("touch_slot_count", 0),
+        "tactile_schema_version": int(schema_ver),
+        "tactile_feature_dim": int(t_dim),
+        "touch_slot_count": int(slot_count),
         "uses_iq_feed_0x212": False,
         "calibrated_for_hardware": bool(bundle_meta.get("calibrated_for_hardware", False)),
     }
@@ -1106,10 +1278,15 @@ def assemble_actor_observation(
     p = np.asarray(proprio_obs, dtype=np.float32)
     if p.ndim != 1 or p.size == 0 or not np.isfinite(p).all():
         raise TactileContractError(f"proprio_obs must be finite 1D non-empty array, got shape={p.shape}")
-    if expected_proprio_dim is not None and p.shape[0] != int(expected_proprio_dim):
-        raise TactileContractError(
-            f"proprio_obs dim {p.shape[0]} != expected_proprio_dim {expected_proprio_dim}"
-        )
+    if expected_proprio_dim is not None:
+        if not _is_strict_int(expected_proprio_dim) or int(expected_proprio_dim) <= 0:
+            raise TactileContractError(
+                f"expected_proprio_dim must be a positive non-bool int, got {expected_proprio_dim!r}"
+            )
+        if p.shape[0] != int(expected_proprio_dim):
+            raise TactileContractError(
+                f"proprio_obs dim {p.shape[0]} != expected_proprio_dim {expected_proprio_dim}"
+            )
 
     if modality == MODALITY_NO_TACTILE:
         if tactile_features is not None:
@@ -1142,11 +1319,29 @@ def verify_no_tactile_zero_leakage(
     out_none = np.asarray(policy_step_fn(proprio_obs, None), dtype=np.float64)
     out_a = np.asarray(policy_step_fn(proprio_obs, tactile_a), dtype=np.float64)
     out_b = np.asarray(policy_step_fn(proprio_obs, tactile_b), dtype=np.float64)
-    diff = max(
-        float(np.max(np.abs(out_a - out_none))),
-        float(np.max(np.abs(out_b - out_none))),
-        float(np.max(np.abs(out_a - out_b))),
+
+    if out_none.shape != out_a.shape or out_none.shape != out_b.shape:
+        raise TactileContractError(
+            f"no_tactile policy output shape changed across tactile probes: "
+            f"none={out_none.shape}, a={out_a.shape}, b={out_b.shape}"
+        )
+    if out_none.size == 0:
+        raise TactileContractError("no_tactile policy returned an empty output array")
+    for label, arr in (("none", out_none), ("tactile_a", out_a), ("tactile_b", out_b)):
+        if not np.all(np.isfinite(arr)):
+            raise TactileContractError(f"no_tactile policy produced non-finite output on probe '{label}'")
+
+    diffs = np.array(
+        [
+            float(np.nanmax(np.abs(out_a - out_none))),
+            float(np.nanmax(np.abs(out_b - out_none))),
+            float(np.nanmax(np.abs(out_a - out_b))),
+        ],
+        dtype=np.float64,
     )
-    if not math.isfinite(diff) or diff > 0.0:
+    if not np.all(np.isfinite(diffs)):
+        raise TactileContractError("no_tactile zero-leakage check encountered non-finite diff")
+    diff = float(np.max(diffs))
+    if diff > 0.0:
         raise TactileContractError(f"no_tactile policy leaked tactile signal: max_abs_diff={diff:.3e}")
     return 0.0
