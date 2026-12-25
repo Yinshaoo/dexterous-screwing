@@ -1,29 +1,31 @@
 """Full Real-Robot End-to-End Chain Orchestrator (`SDK 2.0.0` + `A3.2_v1.2`):
   Stage 1-2: Pick up flat screwdriver -> In-hand reorient (`a32_screwdriver_reorient` bundle)
-  Stage 3:   Arm approach & PH2 blade-in-screw-slot compliant engagement (waypoint + spiral search)
+  Stage 3:   Arm approach & PH2 blade-in-screw-slot compliant engagement (<= 4.0 N, timeout + spiral micro-search)
   Stage 4:   In-hand CW twist/drive screw (`a32_ph2_screwdriver` bundle)
-  Stage 5:   Pure-proprioception (+ optional tactile) stall confirm -> Safe release & arm retract
+  Stage 5:   Pure-proprioception (+ optional 36D tactile) stall confirm -> Safe release & arm retract
 
-Zero PyTorch / Newton / MuJoCo dependencies! Runs in pure Python 3 + NumPy at 50 Hz.
-Uses a clean, versioned **Handoff Contract JSON (`schema_version = 1`)** validating:
-  - `hand_model == "A3.2_v1.2"` & `sdk_version == "2.0.0"` on BOTH bundles
-  - Matching `hand_side`, matching `obs_modality`, matching `screw_direction == "cw_tighten"` across Stage 1-2 & Stage 4
-  - `zero_priv_leakage_diff == 0.0` on BOTH bundles
-  - Strict `rad_to_sdk2_deg(strict=True)` on EVERY 50 Hz command frame across ALL stages
-  - **ZERO sim oracle in ANY transition gate**:
-      * `STAGE1_2 -> STAGE3`: pure proprioception grasp-retention (encoder tracking deflection across opposing fingers +
-        joint velocity settle for `hold_steps`; + optional `>= 2` valid skin tactile slots if `with_tactile`).
-      * `STAGE3 -> STAGE4`: arm reaches `engage_pose` + compliant downward seat dwell confirmed by pure-proprioception
-        grasp retention & arm axial force within `<= 4.0 N` (spiral micro-search fallback if unseated).
-      * `STAGE4 -> SAFE_RELEASE`: pure-proprioceptive stall/bottom-out confirmation (or max drive duration), followed by
-        smooth cosine release & arm retract.
+Zero PyTorch / Newton / MuJoCo dependencies! Runs in pure Python 3 + NumPy at 50 Hz using the approved
+shared `a32_knob_sim2real/tactile_proxy.py` (36D `kFunTouchData 0x04`).
+
+Compatibility & Safety Guarantees:
+  - Accepts REAL `a32_screwdriver_reorient` bundles natively (`deploy_config.json` + required `export_manifest.json`,
+    where Demo 1 `no_tactile` bundles declare `policy_obs_dim == 148` and store `zero_priv_leakage_diff` in
+    `export_manifest.json`), AND also accepts upgraded 2x2 Stage 1-2 bundles declaring explicit `obs_modality` /
+    `modality_metadata`.
+  - Rejects `bool`-coerced numbers, `NaN`/`Inf` values, missing `export_manifest.json`, non-zero privilege leakage,
+    `max_engage_force_n > 4.0 N`, side/modality/chirality mismatches, and unacknowledged live right-hand runs.
+  - Feeds physical arm/wrist `(wz_m, wp_rad, wz_cmd, wp_cmd)` telemetry into Stage 1-2 runner (no hardcoded open-loop
+    20-tick lift ramp!).
+  - Latches `ChainState.ESTOP` before raising on non-finite encoder inputs; enforces Stage 3 & Gate 3->4 timeouts,
+    strict finite `axial_f <= max_engage_force_n`, spiral micro-search offsets, and drop aborts.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import Enum
 import json
 import math
@@ -42,27 +44,38 @@ from a32_knob_sim2real.sdk_v2 import (
     rad_to_sdk2_deg,
     sdk2_deg_to_rad,
 )
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    TACTILE_FEATURE_DIM,
+    TactileContractError,
+    TactileFrame,
+    TactileProxyConfig,
+    TouchSlotReading,
+    VALID_MODALITIES,
+    assemble_actor_observation,
+    decode_sdk2_touch_slots,
+    tactile_contract_check,
+    tactile_feature_dim_for_modality,
+)
 from a32_ph2_screwdriver.deploy_real_screwdriver import (
     ACT_DIM,
     CONTROL_DT,
     DeploymentContractError,
     PH2RealHardwareController,
     StandalonePH2NumpyActor,
+    make_synthetic_touch_slots,
+    require_strict_float,
+    require_strict_int,
     resolve_ph2_bundle_dir,
-)
-from a32_ph2_screwdriver.tactile_proxy import (
-    OBS_MODALITY_NO_TACTILE,
-    OBS_MODALITY_WITH_TACTILE,
-    TACTILE_PROXY_DIM,
-    VALID_OBS_MODALITIES,
-    sanitize_and_encode_tactile_24,
-    validate_obs_modality,
 )
 
 
 E2E_CONTRACT_SCHEMA_VERSION: int = 1
 E2E_CONTRACT_NAME: str = "a32_ph2_e2e_pickup_reorient_engage_drive"
 REORIENT_PROPRIO_DIM: int = 148
+STAGE1_LIFT_Z_M: float = 0.250
+STAGE1_PITCH_DELTA_RAD: float = math.radians(36.0)
 
 
 class ChainState(str, Enum):
@@ -80,24 +93,52 @@ class ChainState(str, Enum):
 
 
 class ArmInterface(Protocol):
-    """Abstract robot-arm interface for Stage 3 waypoint approach, compliant slot seating, and retract."""
+    """Abstract robot-arm interface for Stage 1 lift telemetry, Stage 3 slot engage, and safe retract."""
 
+    def get_stage1_wrist_state(self) -> tuple[float, float, float, float]: ...
     def move_to_pose(self, pose_xyz_quat_wxyz: list[float], speed_mps: float) -> bool: ...
-    def compliant_axial_engage(self, target_pose_xyz_quat_wxyz: list[float], preload_force_n: float, max_force_n: float) -> tuple[bool, float]: ...
+    def compliant_axial_engage(
+        self,
+        target_pose_xyz_quat_wxyz: list[float],
+        preload_force_n: float,
+        max_force_n: float,
+    ) -> tuple[bool, float]: ...
     def retract(self, retract_pose_xyz_quat_wxyz: list[float], speed_mps: float) -> bool: ...
 
 
 class MockDryRunArm:
-    """Deterministic mock arm for offline `--dry-run` E2E state-machine verification."""
+    """Deterministic mock arm for offline `--dry-run` E2E verification (including dwell-gated Stage 1 lift telemetry)."""
 
-    def __init__(self, approach_ticks: int = 12, engage_ticks: int = 10, retract_ticks: int = 8):
+    def __init__(
+        self,
+        *,
+        stage1_dwell_ticks: int = 15,
+        stage1_lift_ticks: int = 20,
+        approach_ticks: int = 10,
+        engage_ticks: int = 8,
+        retract_ticks: int = 6,
+    ):
+        self.stage1_dwell_ticks = int(stage1_dwell_ticks)
+        self.stage1_lift_ticks = max(1, int(stage1_lift_ticks))
         self.approach_ticks = int(approach_ticks)
         self.engage_ticks = int(engage_ticks)
         self.retract_ticks = int(retract_ticks)
+        self._s1_k = 0
         self._app_k = 0
         self._eng_k = 0
         self._ret_k = 0
         self.last_pose: list[float] = [0.0, 0.0, 0.34, 1.0, 0.0, 0.0, 0.0]
+        self.engage_poses_seen: list[list[float]] = []
+
+    def get_stage1_wrist_state(self) -> tuple[float, float, float, float]:
+        """Dry-run synthetic dwell + smooth Stage 1 lift `(wz_m, wp_rad, wz_cmd, wp_cmd)`."""
+        self._s1_k += 1
+        if self._s1_k <= self.stage1_dwell_ticks:
+            return (0.0, 0.0, 0.0, 0.0)
+        p = min(1.0, float(self._s1_k - self.stage1_dwell_ticks) / float(self.stage1_lift_ticks))
+        wz_cmd = STAGE1_LIFT_Z_M * p
+        wp_cmd = STAGE1_PITCH_DELTA_RAD * p
+        return (0.98 * wz_cmd, 0.98 * wp_cmd, wz_cmd, wp_cmd)
 
     def move_to_pose(self, pose_xyz_quat_wxyz: list[float], speed_mps: float) -> bool:
         self.last_pose = list(pose_xyz_quat_wxyz)
@@ -111,6 +152,7 @@ class MockDryRunArm:
         max_force_n: float,
     ) -> tuple[bool, float]:
         self.last_pose = list(target_pose_xyz_quat_wxyz)
+        self.engage_poses_seen.append(list(target_pose_xyz_quat_wxyz))
         self._eng_k += 1
         frac = min(1.0, self._eng_k / max(1, self.engage_ticks))
         measured_axial_f = min(max_force_n, preload_force_n * frac)
@@ -132,14 +174,17 @@ def default_handoff_contract_dict(
     """Generate a clean, versioned E2E handoff contract JSON dictionary."""
     if hand_side not in VALID_HAND_SIDES:
         raise DeploymentContractError(f"Invalid hand_side={hand_side!r}")
-    mod = validate_obs_modality(obs_modality)
+    try:
+        tactile_feature_dim_for_modality(obs_modality)
+    except TactileContractError as exc:
+        raise DeploymentContractError(str(exc)) from exc
     return {
         "schema_version": E2E_CONTRACT_SCHEMA_VERSION,
         "contract_name": E2E_CONTRACT_NAME,
         "hand_model": A3_HAND_MODEL_V12,
         "sdk_version": A3_SDK_VERSION,
         "hand_side": hand_side,
-        "obs_modality": mod,
+        "obs_modality": obs_modality,
         "screw_direction": "cw_tighten",
         "stage1_2_reorient_bundle": str(stage1_2_reorient_bundle),
         "stage3_engage_arm_waypoint": {
@@ -162,6 +207,7 @@ def default_handoff_contract_dict(
             "stage1_2_to_3_min_tactile_slots": 2,
             "stage3_to_4_seat_tracking_err_min_rad": 0.020,
             "stage3_to_4_seat_hold_steps": 10,
+            "stage3_to_4_seat_timeout_steps": 100,
             "stage4_stall_confirm_err_rad": 0.16,
             "stage4_stall_hold_s": 1.0,
             "stage4_max_drive_s": 12.0,
@@ -172,85 +218,177 @@ def default_handoff_contract_dict(
     }
 
 
+def _validate_stage12_reorient_bundle(
+    bdir: Path,
+    *,
+    side: str,
+    mod: str,
+) -> dict[str, Any]:
+    """Validate Stage 1-2 bundle supporting BOTH real `a32_screwdriver_reorient` schema & 2x2 schema."""
+    cfg = json.loads((bdir / "deploy_config.json").read_text())
+    em = json.loads((bdir / "export_manifest.json").read_text())
+
+    if cfg.get("hand_model") != A3_HAND_MODEL_V12:
+        raise DeploymentContractError(f"stage1_2 hand_model={cfg.get('hand_model')!r} != {A3_HAND_MODEL_V12!r}")
+    if cfg.get("sdk_version") != A3_SDK_VERSION:
+        raise DeploymentContractError(f"stage1_2 sdk_version={cfg.get('sdk_version')!r} != {A3_SDK_VERSION!r}")
+    if cfg.get("hand_side") != side:
+        raise DeploymentContractError(f"stage1_2 hand_side={cfg.get('hand_side')!r} != contract {side!r}")
+    if cfg.get("screw_direction") != "cw_tighten":
+        raise DeploymentContractError(f"stage1_2 screw_direction={cfg.get('screw_direction')!r} != 'cw_tighten'")
+
+    # Unconditionally validate export_manifest.json (zero leakage + finite parity).
+    em_leak = require_strict_float(em.get("zero_priv_leakage_diff"), "stage1_2.export_manifest.zero_priv_leakage_diff")
+    if em_leak != 0.0:
+        raise DeploymentContractError(f"stage1_2 export_manifest reports non-zero leakage: {em_leak}")
+    if "zero_priv_leakage_diff" in cfg:
+        cfg_leak = require_strict_float(cfg["zero_priv_leakage_diff"], "stage1_2.deploy_config.zero_priv_leakage_diff")
+        if cfg_leak != 0.0:
+            raise DeploymentContractError(f"stage1_2 deploy_config reports non-zero leakage: {cfg_leak}")
+    em_parity = require_strict_float(em.get("numpy_vs_pytorch_max_err"), "stage1_2.export_manifest.numpy_vs_pytorch_max_err")
+    if not (0.0 <= em_parity < 1e-4):
+        raise DeploymentContractError(f"stage1_2 export_manifest parity error={em_parity!r} must be in [0, 1e-4)")
+
+    p_dim = require_strict_int(cfg.get("policy_obs_dim"), "stage1_2.deploy_config.policy_obs_dim")
+    exp_dim = REORIENT_PROPRIO_DIM + tactile_feature_dim_for_modality(mod)
+
+    # Real `a32_screwdriver_reorient` bundles omit `obs_modality` for 148D pure-proprioception (`no_tactile`) runs.
+    if "obs_modality" in cfg:
+        if cfg["obs_modality"] != mod:
+            raise DeploymentContractError(f"stage1_2 obs_modality={cfg['obs_modality']!r} != contract {mod!r}")
+    else:
+        if mod != MODALITY_NO_TACTILE or p_dim != REORIENT_PROPRIO_DIM:
+            raise DeploymentContractError(
+                f"stage1_2 deploy_config omits obs_modality, which is only valid for 148D no_tactile Demo 1 bundles "
+                f"(got contract mod={mod!r}, policy_obs_dim={p_dim})"
+            )
+
+    if p_dim != exp_dim:
+        raise DeploymentContractError(f"stage1_2 policy_obs_dim={p_dim} != expected {exp_dim} for modality={mod!r}")
+
+    if "modality_metadata" in cfg and isinstance(cfg["modality_metadata"], dict):
+        try:
+            tactile_contract_check(
+                cfg["modality_metadata"],
+                expected_modality=mod,
+                expected_hand_side=side,
+                actor_obs_dim=exp_dim,
+            )
+        except TactileContractError as exc:
+            raise DeploymentContractError(f"stage1_2 tactile_contract_check failed: {exc}") from exc
+
+    return {
+        "dir": str(bdir),
+        "policy_obs_dim": p_dim,
+        "hand_side": side,
+        "obs_modality": mod,
+        "hand_model": cfg["hand_model"],
+        "sdk_version": cfg["sdk_version"],
+        "zero_priv_leakage_diff": em_leak,
+        "numpy_vs_pytorch_max_err": em_parity,
+    }
+
+
 def validate_e2e_handoff_contract(
     contract: dict[str, Any],
     *,
     expected_hand_side: str | None = None,
     expected_obs_modality: str | None = None,
 ) -> dict[str, Any]:
-    """Strictly validate E2E handoff contract JSON and BOTH Stage 1-2 & Stage 4 bundles (zero tolerance for mismatch)."""
-    if int(contract.get("schema_version", -1)) != E2E_CONTRACT_SCHEMA_VERSION:
-        raise DeploymentContractError(
-            f"Unsupported contract schema_version={contract.get('schema_version')!r}; expected {E2E_CONTRACT_SCHEMA_VERSION}"
-        )
+    """Strictly validate E2E handoff contract JSON and BOTH Stage 1-2 & Stage 4 bundles (zero NaN/bool bypasses!)."""
+    sv = require_strict_int(contract.get("schema_version"), "contract.schema_version")
+    if sv != E2E_CONTRACT_SCHEMA_VERSION:
+        raise DeploymentContractError(f"Unsupported contract schema_version={sv}; expected {E2E_CONTRACT_SCHEMA_VERSION}")
     if contract.get("hand_model") != A3_HAND_MODEL_V12:
-        raise DeploymentContractError(
-            f"Contract hand_model={contract.get('hand_model')!r} forbidden; expected {A3_HAND_MODEL_V12!r}"
-        )
+        raise DeploymentContractError(f"Contract hand_model={contract.get('hand_model')!r} forbidden; expected {A3_HAND_MODEL_V12!r}")
     if contract.get("sdk_version") != A3_SDK_VERSION:
-        raise DeploymentContractError(
-            f"Contract sdk_version={contract.get('sdk_version')!r} != {A3_SDK_VERSION!r}"
-        )
+        raise DeploymentContractError(f"Contract sdk_version={contract.get('sdk_version')!r} != {A3_SDK_VERSION!r}")
     if contract.get("screw_direction") != "cw_tighten":
-        raise DeploymentContractError(
-            f"Contract screw_direction={contract.get('screw_direction')!r} != 'cw_tighten'"
-        )
+        raise DeploymentContractError(f"Contract screw_direction={contract.get('screw_direction')!r} != 'cw_tighten'")
 
     side = str(contract.get("hand_side", ""))
     if side not in VALID_HAND_SIDES:
         raise DeploymentContractError(f"Invalid contract hand_side={side!r}")
-    mod = validate_obs_modality(str(contract.get("obs_modality", "")))
+    mod = str(contract.get("obs_modality", ""))
+    try:
+        tactile_feature_dim_for_modality(mod)
+    except TactileContractError as exc:
+        raise DeploymentContractError(str(exc)) from exc
     if expected_hand_side is not None and side != expected_hand_side:
         raise DeploymentContractError(f"Contract hand_side={side!r} != requested {expected_hand_side!r}")
     if expected_obs_modality is not None and mod != expected_obs_modality:
         raise DeploymentContractError(f"Contract obs_modality={mod!r} != requested {expected_obs_modality!r}")
 
-    # Validate Stage 3 waypoint bounds & <= 4.0 N safety ceiling.
     wp = contract.get("stage3_engage_arm_waypoint", {})
+    if not isinstance(wp, dict):
+        raise DeploymentContractError("Missing stage3_engage_arm_waypoint dict")
     for key in ("pre_engage_pose_m_quat_wxyz", "engage_pose_m_quat_wxyz", "retract_pose_m_quat_wxyz"):
         vec = wp.get(key)
-        if not isinstance(vec, list) or len(vec) != 7 or not all(math.isfinite(float(v)) for v in vec):
-            raise DeploymentContractError(f"stage3_engage_arm_waypoint.{key} must be 7 finite floats [x,y,z,qw,qx,qy,qz]")
-    if float(wp.get("max_engage_force_n", 99.0)) > 4.0 + 1e-6:
-        raise DeploymentContractError(
-            f"Stage 3 max_engage_force_n={wp.get('max_engage_force_n')} exceeds 4.0 N hardware safety ceiling!"
-        )
+        if not isinstance(vec, list) or len(vec) != 7:
+            raise DeploymentContractError(f"stage3_engage_arm_waypoint.{key} must be 7 finite floats")
+        for idx, v in enumerate(vec):
+            require_strict_float(v, f"stage3_engage_arm_waypoint.{key}[{idx}]")
+    max_f = require_strict_float(wp.get("max_engage_force_n"), "stage3_engage_arm_waypoint.max_engage_force_n")
+    if not (0.0 < max_f <= 4.0 + 1e-6):
+        raise DeploymentContractError(f"Stage 3 max_engage_force_n={max_f!r} must be in (0, 4.0] N!")
+    preload_f = require_strict_float(wp.get("axial_preload_force_n"), "stage3_engage_arm_waypoint.axial_preload_force_n")
+    if not (0.0 <= preload_f <= max_f):
+        raise DeploymentContractError(f"Stage 3 axial_preload_force_n={preload_f!r} outside [0, {max_f}] N!")
+    timeout_s = require_strict_float(wp.get("timeout_s"), "stage3_engage_arm_waypoint.timeout_s")
+    if timeout_s <= 0.0:
+        raise DeploymentContractError(f"Stage 3 timeout_s={timeout_s!r} must be > 0")
+    spiral_r = require_strict_float(wp.get("spiral_search_radius_m", 0.0), "stage3_engage_arm_waypoint.spiral_search_radius_m")
+    if not (0.0 <= spiral_r <= 0.015):
+        raise DeploymentContractError(f"Stage 3 spiral_search_radius_m={spiral_r!r} outside [0, 0.015] m")
 
-    # Validate BOTH Stage 1-2 (reorient) and Stage 4 (drive) bundles identically.
     s12_dir = resolve_ph2_bundle_dir(contract["stage1_2_reorient_bundle"], hand_side=side, obs_modality=mod)
     s4_dir = resolve_ph2_bundle_dir(contract["stage4_drive_bundle"], hand_side=side, obs_modality=mod)
 
-    bundle_summaries: dict[str, dict[str, Any]] = {}
-    for label, bdir in (("stage1_2", s12_dir), ("stage4", s4_dir)):
-        cfg = json.loads((bdir / "deploy_config.json").read_text())
-        if cfg.get("hand_model") != A3_HAND_MODEL_V12:
-            raise DeploymentContractError(f"{label} hand_model={cfg.get('hand_model')!r} != {A3_HAND_MODEL_V12!r}")
-        if cfg.get("sdk_version") != A3_SDK_VERSION:
-            raise DeploymentContractError(f"{label} sdk_version={cfg.get('sdk_version')!r} != {A3_SDK_VERSION!r}")
-        if cfg.get("hand_side") != side:
-            raise DeploymentContractError(f"{label} hand_side={cfg.get('hand_side')!r} != contract {side!r}")
-        if cfg.get("obs_modality") != mod:
-            raise DeploymentContractError(f"{label} obs_modality={cfg.get('obs_modality')!r} != contract {mod!r}")
-        if cfg.get("screw_direction") != "cw_tighten":
-            raise DeploymentContractError(f"{label} screw_direction={cfg.get('screw_direction')!r} != 'cw_tighten'")
-        if float(cfg.get("zero_priv_leakage_diff", 1.0)) != 0.0:
-            raise DeploymentContractError(f"{label} failed zero-privilege-leakage check!")
-        em_path = bdir / "export_manifest.json"
-        if em_path.is_file():
-            em = json.loads(em_path.read_text())
-            if float(em.get("zero_priv_leakage_diff", 1.0)) != 0.0:
-                raise DeploymentContractError(f"{label} export_manifest reports non-zero privilege leakage!")
-            if float(em.get("numpy_vs_pytorch_max_err", 1.0)) >= 1e-6:
-                raise DeploymentContractError(f"{label} export_manifest reports numpy_vs_pytorch_max_err >= 1e-6!")
-        bundle_summaries[label] = {
-            "dir": str(bdir),
-            "policy_obs_dim": int(cfg["policy_obs_dim"]),
-            "hand_side": cfg["hand_side"],
-            "obs_modality": cfg["obs_modality"],
-            "hand_model": cfg["hand_model"],
-            "sdk_version": cfg["sdk_version"],
-            "zero_priv_leakage_diff": float(cfg["zero_priv_leakage_diff"]),
-        }
+    s12_summary = _validate_stage12_reorient_bundle(s12_dir, side=side, mod=mod)
+
+    # Validate Stage 4 bundle via PH2RealHardwareController's exact contract checks.
+    s4_cfg = json.loads((s4_dir / "deploy_config.json").read_text())
+    s4_em = json.loads((s4_dir / "export_manifest.json").read_text())
+    if s4_cfg.get("hand_model") != A3_HAND_MODEL_V12:
+        raise DeploymentContractError(f"stage4 hand_model={s4_cfg.get('hand_model')!r} != {A3_HAND_MODEL_V12!r}")
+    if s4_cfg.get("sdk_version") != A3_SDK_VERSION:
+        raise DeploymentContractError(f"stage4 sdk_version={s4_cfg.get('sdk_version')!r} != {A3_SDK_VERSION!r}")
+    if s4_cfg.get("hand_side") != side:
+        raise DeploymentContractError(f"stage4 hand_side={s4_cfg.get('hand_side')!r} != contract {side!r}")
+    if s4_cfg.get("obs_modality") != mod:
+        raise DeploymentContractError(f"stage4 obs_modality={s4_cfg.get('obs_modality')!r} != contract {mod!r}")
+    if s4_cfg.get("screw_direction") != "cw_tighten":
+        raise DeploymentContractError(f"stage4 screw_direction={s4_cfg.get('screw_direction')!r} != 'cw_tighten'")
+    s4_leak = require_strict_float(s4_cfg.get("zero_priv_leakage_diff"), "stage4.deploy_config.zero_priv_leakage_diff")
+    s4_em_leak = require_strict_float(s4_em.get("zero_priv_leakage_diff"), "stage4.export_manifest.zero_priv_leakage_diff")
+    if s4_leak != 0.0 or s4_em_leak != 0.0:
+        raise DeploymentContractError("stage4 failed zero-privilege-leakage check!")
+    s4_em_parity = require_strict_float(s4_em.get("numpy_vs_pytorch_max_err"), "stage4.export_manifest.numpy_vs_pytorch_max_err")
+    if not (0.0 <= s4_em_parity < 1e-6):
+        raise DeploymentContractError(f"stage4 export_manifest parity error={s4_em_parity!r} >= 1e-6!")
+    s4_pdim = require_strict_int(s4_cfg.get("policy_obs_dim"), "stage4.deploy_config.policy_obs_dim")
+    if not isinstance(s4_cfg.get("modality_metadata"), dict):
+        raise DeploymentContractError("stage4 deploy_config.json missing 'modality_metadata'")
+    try:
+        tactile_contract_check(
+            s4_cfg["modality_metadata"],
+            expected_modality=mod,
+            expected_hand_side=side,
+            actor_obs_dim=s4_pdim,
+        )
+    except TactileContractError as exc:
+        raise DeploymentContractError(f"stage4 tactile_contract_check failed: {exc}") from exc
+
+    s4_summary = {
+        "dir": str(s4_dir),
+        "policy_obs_dim": s4_pdim,
+        "hand_side": side,
+        "obs_modality": mod,
+        "hand_model": s4_cfg["hand_model"],
+        "sdk_version": s4_cfg["sdk_version"],
+        "zero_priv_leakage_diff": s4_leak,
+        "numpy_vs_pytorch_max_err": s4_em_parity,
+    }
 
     return {
         "valid": True,
@@ -258,18 +396,19 @@ def validate_e2e_handoff_contract(
         "obs_modality": mod,
         "stage1_2_dir": str(s12_dir),
         "stage4_dir": str(s4_dir),
-        "bundles": bundle_summaries,
+        "bundles": {"stage1_2": s12_summary, "stage4": s4_summary},
     }
 
 
 class _Stage12ReorientRunner:
-    """Pure-NumPy 50 Hz runner for Stage 1-2 (`a32_screwdriver_reorient` 148D/172D Actor)."""
+    """Pure-NumPy 50 Hz runner for Stage 1-2 (`a32_screwdriver_reorient` 148D/184D Actor) driven by real wrist telemetry."""
 
-    def __init__(self, bundle_dir: Path, *, obs_modality: str):
+    def __init__(self, bundle_dir: Path, *, obs_modality: str, tactile_cfg: TactileProxyConfig):
         self.cfg = json.loads((bundle_dir / "deploy_config.json").read_text())
-        self.obs_modality = validate_obs_modality(obs_modality)
+        self.obs_modality = obs_modality
+        self.tactile_cfg = tactile_cfg
         self.actor = StandalonePH2NumpyActor(bundle_dir / "actor_policy_weights.npz")
-        exp_dim = REORIENT_PROPRIO_DIM + (TACTILE_PROXY_DIM if self.obs_modality == OBS_MODALITY_WITH_TACTILE else 0)
+        exp_dim = REORIENT_PROPRIO_DIM + tactile_feature_dim_for_modality(obs_modality)
         if self.actor.policy_obs_dim != exp_dim:
             raise DeploymentContractError(
                 f"Stage 1-2 Actor policy_obs_dim={self.actor.policy_obs_dim} != expected {exp_dim} for {self.obs_modality}"
@@ -296,13 +435,14 @@ class _Stage12ReorientRunner:
         q_meas20: np.ndarray,
         qd_meas20: np.ndarray,
         *,
-        touch_normal_6: np.ndarray | None = None,
-        touch_shear_6: np.ndarray | None = None,
-        touch_valid_6: np.ndarray | None = None,
+        wrist_state4: tuple[float, float, float, float],
+        tactile_frame: TactileFrame | None = None,
     ) -> np.ndarray:
+        """Step Stage 1-2 Actor using real arm/wrist telemetry `(wz_m, wp_rad, wz_cmd_m, wp_cmd_rad)`."""
+        wz_m, wp_rad, wz_cmd, wp_cmd = [require_strict_float(v, "wrist_state4") for v in wrist_state4]
         self.q_hist.append(q_meas20.copy())
-        self.lift_progress = min(1.0, float(self.step_idx) / 20.0)
-        stage = 1 if self.lift_progress < 1.0 else 2
+        self.lift_progress = float(np.clip(wz_m / STAGE1_LIFT_Z_M, 0.0, 1.0))
+        stage = 1 if self.lift_progress < 0.95 else 2
         alpha = 0.5 - 0.5 * math.cos(math.pi * self.lift_progress)
         q_ref = (1.0 - alpha) * self.stage1_q + alpha * self.stage2_q
 
@@ -312,10 +452,17 @@ class _Stage12ReorientRunner:
         q_err = np.clip((self.q_cmd20 - q_meas20) / 0.5, -5.0, 5.0)
         q_cmd_n = np.clip(2.0 * (self.q_cmd20 - self.sdk_lo20) / span - 1.0, -1.5, 1.5)
         q_delta = np.clip((q_meas20 - self.q_hist[0]) / 0.3, -5.0, 5.0)
-        wz_norm = 0.25 / 0.28 * self.lift_progress
-        wp_norm = math.radians(36.0) / 0.80 * self.lift_progress
         scalars = np.array(
-            [1.0 if stage == 1 else 0.0, 1.0 if stage == 2 else 0.0, wz_norm, wp_norm, wz_norm, wp_norm, self.lift_progress, min(1.0, self.step_idx / 400.0)],
+            [
+                1.0 if stage == 1 else 0.0,
+                1.0 if stage == 2 else 0.0,
+                wz_m / 0.28,
+                wp_rad / 0.80,
+                wz_cmd / 0.28,
+                wp_cmd / 0.80,
+                self.lift_progress,
+                min(1.0, self.step_idx / 400.0),
+            ],
             dtype=np.float64,
         )
         prop148 = np.clip(
@@ -323,11 +470,12 @@ class _Stage12ReorientRunner:
             -20.0,
             20.0,
         ).astype(np.float32)
-        if self.obs_modality == OBS_MODALITY_WITH_TACTILE:
-            tac24 = sanitize_and_encode_tactile_24(touch_normal_6, touch_shear_6, touch_valid_6)
-            actor_in = np.concatenate([prop148, tac24])
-        else:
-            actor_in = prop148
+        actor_in = assemble_actor_observation(
+            prop148,
+            tactile_frame if self.obs_modality == MODALITY_WITH_TACTILE else None,
+            modality=self.obs_modality,
+            expected_proprio_dim=REORIENT_PROPRIO_DIM,
+        )
 
         act20 = self.actor(actor_in).astype(np.float64)
         self.res20 = np.clip(0.65 * self.res20 + 0.1575 * act20, -0.45, 0.45)
@@ -367,6 +515,7 @@ class E2EScrewdrivingOrchestrator:
         expected_obs_modality: str | None = None,
         require_right_linkage_ack: bool = False,
         ack_right_hand_linkage: bool = False,
+        tactile_config: TactileProxyConfig | None = None,
     ):
         self.validation = validate_e2e_handoff_contract(
             contract,
@@ -379,6 +528,7 @@ class E2EScrewdrivingOrchestrator:
         self.arm = arm
         self.wp = contract["stage3_engage_arm_waypoint"]
         self.gates = contract["transition_gates"]
+        self.tactile_cfg = tactile_config if tactile_config is not None else TactileProxyConfig(force_full_scale=4.0)
 
         if self.hand_side == "right":
             self.right_hand_linkage_note = RIGHT_HAND_SDK2_LINKAGE_NOTE
@@ -389,7 +539,11 @@ class E2EScrewdrivingOrchestrator:
         else:
             self.right_hand_linkage_note = ""
 
-        self.stage12 = _Stage12ReorientRunner(Path(self.validation["stage1_2_dir"]), obs_modality=self.obs_modality)
+        self.stage12 = _Stage12ReorientRunner(
+            Path(self.validation["stage1_2_dir"]),
+            obs_modality=self.obs_modality,
+            tactile_cfg=self.tactile_cfg,
+        )
         self.stage4 = PH2RealHardwareController(
             Path(self.validation["stage4_dir"]),
             hand_side=self.hand_side,
@@ -400,18 +554,24 @@ class E2EScrewdrivingOrchestrator:
             max_episode_s=float(self.gates["stage4_max_drive_s"]),
             require_right_linkage_ack=require_right_linkage_ack,
             ack_right_hand_linkage=ack_right_hand_linkage,
+            tactile_config=self.tactile_cfg,
         )
         self.state = ChainState.IDLE
         self.tick = 0
         self.transitions: list[E2ETransitionRecord] = []
         self._hold_counter = 0
         self._drop_counter = 0
+        self._stage3_ticks = 0
+        self._stage3_spiral_k = 0
+        self._gate34_ticks = 0
         self._release_k = 0
         self._stage4_ticks = 0
         self._q_prev_meas = self.stage12.stage1_q.copy()
         self._q_hold_cmd = self.stage12.stage1_q.copy()
         self._q_release_start = self.stage4.q_home20.copy()
         self._stage3_approached = False
+        self._prev_tactile_force: np.ndarray | None = None
+        self._prev_tactile_valid: np.ndarray | None = None
 
     def start(self, q20_initial_deg: np.ndarray) -> None:
         q0 = sdk2_deg_to_rad(q20_initial_deg)
@@ -421,9 +581,14 @@ class E2EScrewdrivingOrchestrator:
         self._q_hold_cmd = self.stage12.q_cmd20.copy()
         self._hold_counter = 0
         self._drop_counter = 0
+        self._stage3_ticks = 0
+        self._stage3_spiral_k = 0
+        self._gate34_ticks = 0
         self._release_k = 0
         self._stage4_ticks = 0
         self._stage3_approached = False
+        self._prev_tactile_force = None
+        self._prev_tactile_valid = None
         self.tick = 0
         self.transitions = []
         self._transition(ChainState.STAGE1_2_PICKUP_REORIENT, "chain_started", 0.0, 0.0, 0)
@@ -442,32 +607,69 @@ class E2EScrewdrivingOrchestrator:
         )
         self.state = target
         self._hold_counter = 0
+        self._drop_counter = 0
 
-    def trigger_estop(self) -> np.ndarray:
-        self._transition(ChainState.ESTOP, "manual_estop", 0.0, 0.0, 0)
+    def trigger_estop(self, reason: str = "manual_estop") -> np.ndarray:
+        if self.state != ChainState.ESTOP:
+            self._transition(ChainState.ESTOP, reason, 0.0, 0.0, 0)
         return rad_to_sdk2_deg(self._q_hold_cmd, strict=True)
+
+    def _spiral_engage_pose(self) -> list[float]:
+        """Compute Archimedean spiral micro-search waypoint around `engage_pose_m_quat_wxyz` within `spiral_search_radius_m`."""
+        base = list(self.wp["engage_pose_m_quat_wxyz"])
+        r_max = float(self.wp.get("spiral_search_radius_m", 0.0))
+        if r_max <= 0.0 or self._stage3_spiral_k == 0:
+            return base
+        theta = 0.65 * float(self._stage3_spiral_k)
+        frac = min(1.0, float(self._stage3_spiral_k) / 40.0)
+        r = r_max * frac
+        base[0] = float(base[0]) + r * math.cos(theta)
+        base[1] = float(base[1]) + r * math.sin(theta)
+        return base
 
     def step_sdk2_deg(
         self,
         q20_meas_deg: np.ndarray,
         qd20_meas_deg_s: np.ndarray | None = None,
         *,
-        touch_normal_6: np.ndarray | None = None,
-        touch_shear_6: np.ndarray | None = None,
-        touch_valid_6: np.ndarray | None = None,
+        touch_slots: Sequence[TouchSlotReading | dict[str, Any]] | TactileFrame | None = None,
+        arm_wrist_state: tuple[float, float, float, float] | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Execute one 50 Hz orchestrator tick returning strictly verified `SDK 2.0.0` float32 degrees."""
-        q_meas = sdk2_deg_to_rad(q20_meas_deg)
-        if qd20_meas_deg_s is None:
-            qd_meas = (q_meas - self._q_prev_meas) / CONTROL_DT
-        else:
-            qd_meas = sdk2_deg_to_rad(qd20_meas_deg_s)
+        try:
+            q_meas = sdk2_deg_to_rad(q20_meas_deg)
+            if qd20_meas_deg_s is None:
+                qd_meas = (q_meas - self._q_prev_meas) / CONTROL_DT
+            else:
+                qd_meas = sdk2_deg_to_rad(qd20_meas_deg_s)
+            if not (np.isfinite(q_meas).all() and np.isfinite(qd_meas).all()):
+                raise ValueError("Non-finite joint feedback")
+        except Exception:
+            self.trigger_estop("non_finite_joint_feedback")
+            raise
         self._q_prev_meas = q_meas.copy()
 
+        tac_frame: TactileFrame | None = None
         tac_slots = 0
-        if self.obs_modality == OBS_MODALITY_WITH_TACTILE:
-            tac24 = sanitize_and_encode_tactile_24(touch_normal_6, touch_shear_6, touch_valid_6)
-            tac_slots = int(np.sum(tac24[12:18] > 0.5))
+        if self.obs_modality == MODALITY_WITH_TACTILE:
+            if isinstance(touch_slots, TactileFrame):
+                tac_frame = touch_slots
+            elif touch_slots is not None:
+                tac_frame = decode_sdk2_touch_slots(
+                    touch_slots,
+                    config=self.tactile_cfg,
+                    prev_force_norm=self._prev_tactile_force,
+                    prev_valid_mask=self._prev_tactile_valid,
+                )
+            else:
+                self.trigger_estop("missing_tactile_stream")
+                raise DeploymentContractError("with_tactile E2E chain requires SDK 2.0.0 TouchSlot stream")
+            self._prev_tactile_force = tac_frame.force_norm.astype(np.float64).copy()
+            self._prev_tactile_valid = tac_frame.valid_mask.astype(np.float64).copy()
+            tac_slots = int(np.sum(tac_frame.contact_flag > 0.5))
+        elif touch_slots is not None:
+            self.trigger_estop("tactile_leakage_to_no_tactile")
+            raise DeploymentContractError("Zero-leakage violation: touch_slots passed to no_tactile E2E chain")
 
         err_rms = float(np.sqrt(np.mean((self._q_hold_cmd[:16] - q_meas[:16]) ** 2)))
         qd_rms = float(np.sqrt(np.mean(qd_meas[:16] ** 2)))
@@ -477,27 +679,28 @@ class E2EScrewdrivingOrchestrator:
             return cmd_deg, {"state": self.state.value, "tick": self.tick, "done": True}
 
         if self.state == ChainState.STAGE1_2_PICKUP_REORIENT:
-            q_cmd = self.stage12.step(
-                q_meas, qd_meas,
-                touch_normal_6=touch_normal_6, touch_shear_6=touch_shear_6, touch_valid_6=touch_valid_6,
-            )
+            w_state = arm_wrist_state if arm_wrist_state is not None else self.arm.get_stage1_wrist_state()
+            q_cmd = self.stage12.step(q_meas, qd_meas, wrist_state4=w_state, tactile_frame=tac_frame)
             self._q_hold_cmd = q_cmd.copy()
             err_rms = float(np.sqrt(np.mean((q_cmd[:16] - q_meas[:16]) ** 2)))
             grasp_ok = err_rms >= float(self.gates["stage1_2_to_3_grasp_retention_min_err_rad"])
             quiet_ok = qd_rms <= float(self.gates["stage1_2_to_3_settle_qd_rms_max_rad_s"])
-            tac_ok = True if self.obs_modality == OBS_MODALITY_NO_TACTILE else (tac_slots >= int(self.gates["stage1_2_to_3_min_tactile_slots"]))
-            if self.stage12.step_idx >= int(self.gates["stage1_2_min_steps"]) and grasp_ok and quiet_ok and tac_ok:
+            lift_ok = self.stage12.lift_progress >= 0.95
+            tac_ok = True if self.obs_modality == MODALITY_NO_TACTILE else (tac_slots >= int(self.gates["stage1_2_to_3_min_tactile_slots"]))
+            if self.stage12.step_idx >= int(self.gates["stage1_2_min_steps"]) and lift_ok and grasp_ok and quiet_ok and tac_ok:
                 self._transition(ChainState.GATE_12_TO_3_GRASP_HOLD, "stage1_2_grasp_settled", err_rms, qd_rms, tac_slots)
             cmd_rad = q_cmd
 
         elif self.state == ChainState.GATE_12_TO_3_GRASP_HOLD:
             cmd_rad = self._q_hold_cmd.copy()
             grasp_ok = err_rms >= float(self.gates["stage1_2_to_3_grasp_retention_min_err_rad"])
-            tac_ok = True if self.obs_modality == OBS_MODALITY_NO_TACTILE else (tac_slots >= int(self.gates["stage1_2_to_3_min_tactile_slots"]))
+            tac_ok = True if self.obs_modality == MODALITY_NO_TACTILE else (tac_slots >= int(self.gates["stage1_2_to_3_min_tactile_slots"]))
             if grasp_ok and tac_ok:
                 self._hold_counter += 1
                 self._drop_counter = 0
                 if self._hold_counter >= int(self.gates["stage1_2_to_3_hold_steps"]):
+                    self._stage3_ticks = 0
+                    self._stage3_spiral_k = 0
                     self._transition(ChainState.STAGE3_ARM_ENGAGE_SLOT, "pure_proprio_grasp_retention_confirmed", err_rms, qd_rms, tac_slots)
             else:
                 self._hold_counter = 0
@@ -507,7 +710,11 @@ class E2EScrewdrivingOrchestrator:
 
         elif self.state == ChainState.STAGE3_ARM_ENGAGE_SLOT:
             cmd_rad = self._q_hold_cmd.copy()
-            if err_rms < float(self.gates["drop_abort_err_min_rad"]):
+            self._stage3_ticks += 1
+            stage3_timeout_ticks = max(1, int(round(float(self.wp["timeout_s"]) / CONTROL_DT)))
+            if self._stage3_ticks > stage3_timeout_ticks:
+                self._transition(ChainState.ABORTED_FAULT, "stage3_engage_timeout", err_rms, qd_rms, tac_slots)
+            elif err_rms < float(self.gates["drop_abort_err_min_rad"]):
                 self._drop_counter += 1
                 if self._drop_counter >= int(self.gates["drop_abort_hold_steps"]):
                     self._transition(ChainState.ABORTED_DROP, "tool_dropped_during_arm_transit", err_rms, qd_rms, tac_slots)
@@ -519,19 +726,38 @@ class E2EScrewdrivingOrchestrator:
                         float(self.wp["axial_approach_speed_mps"]),
                     )
                 else:
+                    target_pose = self._spiral_engage_pose()
+                    self._stage3_spiral_k += 1
                     seated, axial_f = self.arm.compliant_axial_engage(
-                        self.wp["engage_pose_m_quat_wxyz"],
+                        target_pose,
                         float(self.wp["axial_preload_force_n"]),
                         float(self.wp["max_engage_force_n"]),
                     )
-                    if axial_f > float(self.wp["max_engage_force_n"]) + 0.5:
-                        self._transition(ChainState.ABORTED_FAULT, f"stage3_over_force_{axial_f:.2f}N", err_rms, qd_rms, tac_slots)
+                    max_f_cap = float(self.wp["max_engage_force_n"])
+                    f_valid = (
+                        not isinstance(axial_f, (bool, np.bool_))
+                        and isinstance(axial_f, (int, float, np.integer, np.floating))
+                        and math.isfinite(float(axial_f))
+                    )
+                    if not f_valid or float(axial_f) < 0.0 or float(axial_f) > max_f_cap:
+                        self._transition(ChainState.ABORTED_FAULT, f"stage3_invalid_or_over_force_{axial_f!r}N", err_rms, qd_rms, tac_slots)
                     elif seated:
-                        self._transition(ChainState.GATE_3_TO_4_SEAT_CONFIRM, f"slot_seated_f={axial_f:.2f}N", err_rms, qd_rms, tac_slots)
+                        self._gate34_ticks = 0
+                        self._transition(ChainState.GATE_3_TO_4_SEAT_CONFIRM, f"slot_seated_f={float(axial_f):.2f}N", err_rms, qd_rms, tac_slots)
 
         elif self.state == ChainState.GATE_3_TO_4_SEAT_CONFIRM:
             cmd_rad = self._q_hold_cmd.copy()
-            if err_rms >= float(self.gates["stage3_to_4_seat_tracking_err_min_rad"]):
+            self._gate34_ticks += 1
+            seat_timeout = int(self.gates.get("stage3_to_4_seat_timeout_steps", 100))
+            if self._gate34_ticks > seat_timeout:
+                self._transition(ChainState.ABORTED_FAULT, "gate3_to_4_seat_timeout", err_rms, qd_rms, tac_slots)
+            elif err_rms < float(self.gates["drop_abort_err_min_rad"]):
+                self._hold_counter = 0
+                self._drop_counter += 1
+                if self._drop_counter >= int(self.gates["drop_abort_hold_steps"]):
+                    self._transition(ChainState.ABORTED_DROP, "tool_dropped_during_seat_confirm", err_rms, qd_rms, tac_slots)
+            elif err_rms >= float(self.gates["stage3_to_4_seat_tracking_err_min_rad"]):
+                self._drop_counter = 0
                 self._hold_counter += 1
                 if self._hold_counter >= int(self.gates["stage3_to_4_seat_hold_steps"]):
                     self.stage4.reset(q_meas)
@@ -540,10 +766,7 @@ class E2EScrewdrivingOrchestrator:
                 self._hold_counter = 0
 
         elif self.state == ChainState.STAGE4_DRIVE_SCREW:
-            cmd_rad, s4_tel = self.stage4.step(
-                q_meas, qd_meas,
-                touch_normal_6=touch_normal_6, touch_shear_6=touch_shear_6, touch_valid_6=touch_valid_6,
-            )
+            cmd_rad, s4_tel = self.stage4.step(q_meas, qd_meas, touch_slots=tac_frame)
             self._q_hold_cmd = cmd_rad.copy()
             self._stage4_ticks += 1
             if s4_tel["drop_detected"]:
@@ -592,11 +815,11 @@ def run_e2e_dry_run(
     *,
     expected_hand_side: str | None = None,
     expected_obs_modality: str | None = None,
-    max_ticks: int = 350,
+    max_ticks: int = 380,
     ack_right_hand_linkage: bool = False,
 ) -> dict[str, Any]:
     """Execute the complete 4-stage E2E state machine offline with synthetic compliant plant + mock arm."""
-    arm = MockDryRunArm(approach_ticks=10, engage_ticks=8, retract_ticks=6)
+    arm = MockDryRunArm(stage1_dwell_ticks=15, stage1_lift_ticks=20, approach_ticks=10, engage_ticks=8, retract_ticks=6)
     orch = E2EScrewdrivingOrchestrator(
         contract,
         arm,
@@ -611,14 +834,16 @@ def run_e2e_dry_run(
     latencies_ms: list[float] = []
     states_visited: list[str] = [orch.state.value]
 
-    for k in range(int(max_ticks)):
-        t_norm = np.array([2.0, 1.6, 1.5, 1.1, 0.0, 0.4], dtype=np.float64) if orch.obs_modality == OBS_MODALITY_WITH_TACTILE else None
-        t_shr = np.array([0.3, 0.25, 0.25, 0.2, 0.0, 0.1], dtype=np.float64) if orch.obs_modality == OBS_MODALITY_WITH_TACTILE else None
+    for _ in range(int(max_ticks)):
+        t_slots = (
+            make_synthetic_touch_slots([2.0, 1.6, 1.5, 1.1, 0.0, 0.4])
+            if orch.obs_modality == MODALITY_WITH_TACTILE
+            else None
+        )
         t0 = time.perf_counter()
         q_cmd_deg, tel = orch.step_sdk2_deg(
             rad_to_sdk2_deg(q_meas, strict=False),
-            touch_normal_6=t_norm,
-            touch_shear_6=t_shr,
+            touch_slots=t_slots,
         )
         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
         _ = rad_to_sdk2_deg(sdk2_deg_to_rad(q_cmd_deg), strict=True)
@@ -626,8 +851,6 @@ def run_e2e_dry_run(
             states_visited.append(tel["state"])
 
         q_cmd_rad = sdk2_deg_to_rad(q_cmd_deg)
-        # Simulate physical tool grip deflection (~0.04 rad) during stages 1-4, ramping to bottom-out stall (0.20 rad)
-        # after 70 ticks in STAGE4_DRIVE_SCREW so stall confirmation triggers cleanly!
         if orch.state == ChainState.STAGE4_DRIVE_SCREW and orch._stage4_ticks > 65:
             lag = 0.20
         elif orch.state == ChainState.SAFE_RELEASE_RETRACT:
@@ -662,9 +885,9 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Real-robot SDK 2.0.0 E2E screwdriving chain orchestrator.")
     p.add_argument("--contract-json", type=Path, required=True)
     p.add_argument("--hand-side", choices=list(VALID_HAND_SIDES), default=None)
-    p.add_argument("--obs-modality", choices=list(VALID_OBS_MODALITIES), default=None)
+    p.add_argument("--obs-modality", choices=list(VALID_MODALITIES), default=None)
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--max-ticks", type=int, default=350)
+    p.add_argument("--max-ticks", type=int, default=380)
     p.add_argument("--ack-right-hand-linkage", action="store_true")
     args = p.parse_args()
 
@@ -686,6 +909,10 @@ def main() -> None:
             expected_hand_side=args.hand_side,
             expected_obs_modality=args.obs_modality,
         )
+        if val["hand_side"] == "right" and not args.ack_right_hand_linkage:
+            raise DeploymentContractError(
+                f"Right-hand live E2E CLI requires explicit --ack-right-hand-linkage: {RIGHT_HAND_SDK2_LINKAGE_NOTE}"
+            )
         raise SystemExit(
             f"E2E contract validated ({val['hand_side']}/{val['obs_modality']}, SDK {A3_SDK_VERSION}). "
             f"Bind E2EScrewdrivingOrchestrator to live A3HandApi + ArmInterface, or pass --dry-run."

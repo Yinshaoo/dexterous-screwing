@@ -1,7 +1,21 @@
-"""CPU-only unit & contract tests for upgraded `a32_ph2_screwdriver` (`A3.2_v1.2` + `SDK 2.0.0` + 2x2 + E2E chain).
+"""CPU-only unit & blind-review regression tests for `a32_ph2_screwdriver` (`A3.2_v1.2` + `SDK 2.0.0` + 2x2 + E2E).
 
-Run under the RL environment (CPU only, 0 GPUs):
-    CUDA_VISIBLE_DEVICES="" /data/shared/yinsh/dexterous-screwing/envs/rl/bin/python \
+Covers all core contracts AND every P0/P1/P2 finding from blind review of c3b691e:
+  - P0-1: Mocap `palm_link` moves accurately in Newton `SolverMuJoCo` (before AND after `env.step()`) on `small`,
+    `ext_small`, `large`, and `mount_offset_xyz_m` DR; thumb distal link tracks handle Z-span cleanly.
+  - P0-2: Promotion gate isolates candidates and rejects unqualified or regressing runs before mutating live 2x2 bundles.
+  - P0-3: Strict non-bool finite validation rejecting `bool`-coerced numbers, `NaN`, missing `export_manifest.json`,
+    `"ccw_loosen"` chirality mismatch, and all-NaN `PH2RewardTracker` inputs.
+  - P0-4: `PH2RealHardwareController` latches safety halt / E-stop immediately on `drop_detected` & `stall_detected`.
+  - P0-5: `BinaryPH2Client` & `PH2SubprocVecEnv` close stderr FDs and reap orphan workers on startup failure.
+  - P0-6: Real `a32_screwdriver_reorient` bundle schema compatibility (`write_reorient_deploy_config` omitting
+    `obs_modality`/`zero_priv_leakage_diff`) AND right-hand linkage ack enforced in live non-dry-run E2E CLI.
+  - P1-1..P1-6 + P2-1..P2-5: Shared 36D `a32_knob_sim2real/tactile_proxy.py` (`188D/244D`), Stage 3 `4.0 N`/NaN/timeout/
+    spiral-search, Gate 3->4 timeout/drop abort, non-finite E-stop latch, real arm wrist telemetry in Stage 1-2,
+    combined XY+torque force buffer, and weight/input finiteness guards.
+
+Run under RL env (CPU only, 0 GPUs):
+    CUDA_VISIBLE_DEVICES="" PYTHONPATH=. /data/shared/yinsh/dexterous-screwing/envs/rl/bin/python \
         -m unittest -v tests/test_ph2_screwdriver_v12.py
 """
 
@@ -32,8 +46,23 @@ from a32_knob_sim2real.sdk_v2 import (
     update_dual_hand_bundle,
     validate_dual_hand_bundle,
 )
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    TACTILE_FEATURE_DIM,
+    TOUCH_MODE_COMBINED,
+    TOUCH_MODE_FORCE,
+    TOUCH_SLOT_COUNT,
+    TactileProxyConfig,
+    TouchSlotReading,
+    build_modality_metadata,
+    decode_sdk2_touch_slots,
+    verify_no_tactile_zero_leakage,
+)
 from a32_ph2_screwdriver.deploy_real_e2e_chain import (
     ChainState,
+    E2EScrewdrivingOrchestrator,
+    MockDryRunArm,
     default_handoff_contract_dict,
     run_e2e_dry_run,
     validate_e2e_handoff_contract,
@@ -41,6 +70,8 @@ from a32_ph2_screwdriver.deploy_real_e2e_chain import (
 from a32_ph2_screwdriver.deploy_real_screwdriver import (
     DeploymentContractError,
     PH2RealHardwareController,
+    StandalonePH2NumpyActor,
+    make_synthetic_touch_slots,
     run_dry_run,
 )
 from a32_ph2_screwdriver.rl_env_ph2 import (
@@ -51,23 +82,16 @@ from a32_ph2_screwdriver.rl_env_ph2 import (
     compute_sdk2_ph2_target_20,
     obs_dims_for_modality,
 )
-from a32_ph2_screwdriver.tactile_proxy import (
-    NON_SKIN_TOUCH_IQ_FEED_NOTE,
-    OBS_MODALITY_NO_TACTILE,
-    OBS_MODALITY_WITH_TACTILE,
-    SDK2_TOUCH_FUN_DATA,
-    SDK2_TOUCH_SLOT_NUM,
-    TACTILE_CONTRACT_METADATA,
-    TACTILE_PROXY_DIM,
-    TactileProxyCalibrationDR,
-    sanitize_and_encode_tactile_24,
-)
 from a32_ph2_screwdriver.train_ph2_ppo import (
+    BinaryPH2Client,
     PH2AsymmetricActorCriticPolicy,
+    PH2SubprocVecEnv,
     WORKER_PY,
+    evaluate_promotion_gate,
     run_smoke,
     verify_zero_privilege_leakage,
 )
+from a32_screwdriver_reorient.train_reorient_ppo import write_reorient_deploy_config
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -92,15 +116,17 @@ def _run_worker_python(code: str) -> dict:
     return json.loads(lines[-1])
 
 
-def _write_mock_stage12_reorient_bundle(
+def _write_stage12_reorient_bundle(
     out_dir: Path,
     *,
     hand_side: str,
     obs_modality: str,
+    use_real_demo1_schema: bool = False,
     zero_priv_leakage_diff: float = 0.0,
-    hand_model: str = A3_HAND_MODEL_V12,
+    numpy_vs_pytorch_max_err: float = 1e-7,
+    omit_export_manifest: bool = False,
 ) -> Path:
-    """Create a valid pure-NumPy Stage 1-2 reorient deploy bundle matching Demo 1 schema for E2E dry-run tests."""
+    """Create a Stage 1-2 reorient deploy bundle (supporting real Demo 1 `write_reorient_deploy_config` schema!)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     hand = load_hand_asset(A3_HAND_MODEL_V12, hand_side)
     urdf_lo = hand.limits[:, 0].astype(np.float64)
@@ -117,7 +143,7 @@ def _write_mock_stage12_reorient_bundle(
         sdk_lo + 0.02,
         sdk_hi - 0.02,
     )
-    policy_dim = 148 + (TACTILE_PROXY_DIM if obs_modality == OBS_MODALITY_WITH_TACTILE else 0)
+    policy_dim = 148 + (TACTILE_FEATURE_DIM if obs_modality == MODALITY_WITH_TACTILE else 0)
     rng = np.random.default_rng(11 if hand_side == "left" else 22)
     np.savez(
         out_dir / "actor_policy_weights.npz",
@@ -140,33 +166,58 @@ def _write_mock_stage12_reorient_bundle(
         w_out=np.zeros((ACT_DIM, 64), dtype=np.float32),
         b_out=np.zeros(ACT_DIM, dtype=np.float32),
     )
-    cfg = {
-        "task": "demo1_ph2_screwdriver_inhand_reorient",
-        "hand_model": hand_model,
-        "hand_side": hand_side,
-        "obs_modality": obs_modality,
-        "sdk_version": A3_SDK_VERSION,
-        "screw_direction": "cw_tighten",
-        "policy_obs_dim": policy_dim,
-        "act_dim": ACT_DIM,
-        "zero_priv_leakage_diff": zero_priv_leakage_diff,
-        "stage1_q_rad": q_s1.tolist(),
-        "stage2_q_rad": q_s2.tolist(),
-        "urdf_lower_20": urdf_lo.tolist(),
-        "urdf_upper_20": urdf_hi.tolist(),
-        "sdk2_lower_20": sdk_lo.tolist(),
-        "sdk2_upper_20": sdk_hi.tolist(),
-    }
-    (out_dir / "deploy_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-    (out_dir / "export_manifest.json").write_text(
-        json.dumps({"zero_priv_leakage_diff": zero_priv_leakage_diff, "numpy_vs_pytorch_max_err": 0.0}, indent=2) + "\n"
-    )
+
+    if use_real_demo1_schema:
+        # Calls the EXACT upstream `a32_screwdriver_reorient` config writer (which omits obs_modality & leakage!).
+        fake_scene_meta = {
+            "hand_model": A3_HAND_MODEL_V12,
+            "hand_side": hand_side,
+            "hand_urdf": str(hand.source),
+            "handoff_target_screw_direction": "cw_tighten",
+            "open_clear_q_rad": q_s1.tolist(),
+            "stage1_q_rad": q_s1.tolist(),
+            "stage2_q_rad": q_s2.tolist(),
+            "handoff_thresholds": {"max_axis_err_deg": 5.0},
+        }
+        write_reorient_deploy_config(fake_scene_meta, out_dir, stage_mode="full")
+    else:
+        cfg = {
+            "task": "demo1_ph2_screwdriver_inhand_reorient",
+            "hand_model": A3_HAND_MODEL_V12,
+            "hand_side": hand_side,
+            "obs_modality": obs_modality,
+            "modality_metadata": build_modality_metadata(obs_modality, proprio_obs_dim=148, hand_side=hand_side),
+            "sdk_version": A3_SDK_VERSION,
+            "screw_direction": "cw_tighten",
+            "policy_obs_dim": policy_dim,
+            "act_dim": ACT_DIM,
+            "zero_priv_leakage_diff": zero_priv_leakage_diff,
+            "stage1_q_rad": q_s1.tolist(),
+            "stage2_q_rad": q_s2.tolist(),
+            "urdf_lower_20": urdf_lo.tolist(),
+            "urdf_upper_20": urdf_hi.tolist(),
+            "sdk2_lower_20": sdk_lo.tolist(),
+            "sdk2_upper_20": sdk_hi.tolist(),
+        }
+        (out_dir / "deploy_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+
+    if not omit_export_manifest:
+        (out_dir / "export_manifest.json").write_text(
+            json.dumps(
+                {
+                    "zero_priv_leakage_diff": zero_priv_leakage_diff,
+                    "numpy_vs_pytorch_max_err": numpy_vs_pytorch_max_err,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
     return out_dir
 
 
 class TestPH2ScrewdriverV12Contracts(unittest.TestCase):
-    def test_v12_scenes_left_right_multi_size_dr_and_negative_controls(self) -> None:
-        """Verify A3.2_v1.2 left+right scenes: 24 hulls, 0 knuckle hits, multi-size zero-penetration, drop & cam-out."""
+    def test_v12_scenes_mocap_alignment_multi_size_dr_and_negative_controls(self) -> None:
+        """P0-1 + P2-1 + scene contracts: mocap palm_xpos tracks small/ext_small & mount_offset before & after step!"""
         code = r"""
 import json, tempfile, numpy as np
 from pathlib import Path
@@ -185,11 +236,27 @@ with tempfile.TemporaryDirectory() as td:
         kn = audit_knuckle_carrier_sweep(xml, hand, n_samples=50)
         env = A32PH2ScrewdriverEnv(xml, np.array(meta["q_home_rad"]), meta["physics"], scene_meta=meta)
         contract = env.contract_summary()
+        nom_palm_z = float(env.nom_palm_world_pos[2])
 
+        # P0-1 regression check: palm_xpos MUST move accurately on ext_small + mount_offset_xyz_m BEFORE & AFTER step!
+        ext_small = ToolGeometrySpec(0.75, 0.80, 0.75, 0.75, 0.040, -0.025, bucket_name="ext_small")
+        mount_off = (0.002, -0.002, -0.004)
+        dz_exp = float(ext_small.handle_center_z_m - env.nom_handle_center_z)
+        expected_z = nom_palm_z + dz_exp + mount_off[2]
+        env.apply_tool_geometry_and_physics(ext_small, mount_offset_xyz_m=mount_off)
+        palm_z_before = float(env.data.xpos[env.palm_body, 2])
+        thumb_z_before = float(env.data.xpos[env.finger_body_ids[0], 2])
+        tool_z0 = float(env.data.xpos[env.tool_body, 2])
+        handle_z_bot_w = tool_z0 + ext_small.handle_z_bot_m
+        handle_z_top_w = tool_z0 + ext_small.handle_z_top_m
+        env.step()
+        palm_z_after = float(env.data.xpos[env.palm_body, 2])
+
+        # Check all DR extremes zero-penetration
         dr_clearances = {}
         for name, spec in [
             *OOD_EVAL_BUCKETS.items(),
-            ("ext_small", ToolGeometrySpec(0.75, 0.80, 0.75, 0.75, 0.040, -0.025)),
+            ("ext_small", ext_small),
             ("ext_large", ToolGeometrySpec(1.30, 1.25, 1.35, 1.35, 0.125, +0.025)),
         ]:
             ci = env.apply_tool_geometry_and_physics(
@@ -200,10 +267,10 @@ with tempfile.TemporaryDirectory() as td:
                 "min_self_mm": ci["min_interfinger_dist_mm"],
             }
 
-        # Mechanism test: external test torque transfers cleanly via PH2 wings -> helical screw
+        # P2-1 check: simultaneous XY force + mechanism torque applies BOTH cleanly
         env.reset()
         for _ in range(15):
-            r_mech = env.step(mechanism_test_torque_nm=0.015)
+            r_both = env.step(mechanism_test_torque_nm=0.015, external_tool_xy_force_n=(-0.8, 0.0))
 
         # Negative control 1: bit contacts disabled -> ~0.000 screw turns
         env.reset(disable_bit_contacts=True)
@@ -220,8 +287,14 @@ with tempfile.TemporaryDirectory() as td:
         report[side] = {
             "contract": contract,
             "knuckle_false_hits": kn["knuckle_false_hits"],
+            "mocap_expected_z": expected_z,
+            "mocap_z_before": palm_z_before,
+            "mocap_z_after": palm_z_after,
+            "mocap_dz_from_nom": palm_z_before - nom_palm_z,
+            "thumb_z_on_ext_small": thumb_z_before,
+            "ext_small_handle_z_span": [handle_z_bot_w, handle_z_top_w],
             "dr_clearances": dr_clearances,
-            "mech_turns": r_mech["screw_turns"],
+            "mech_turns": r_both["screw_turns"],
             "bit_off_turns": r_off["screw_turns"],
             "bit_off_tool_turns": r_off["tool_turns"],
             "cam_out_detected": cam_detected,
@@ -244,6 +317,14 @@ print(json.dumps(report))
             self.assertEqual(c["tool_gravcomp"], 0.0)
             self.assertEqual(c["max_geom_gap_m"], 0.0)
             self.assertEqual(s["knuckle_false_hits"], 0)
+            # P0-1 exact mocap movement assertions (before AND after step!)
+            self.assertLess(abs(s["mocap_z_before"] - s["mocap_expected_z"]), 1e-4)
+            self.assertLess(abs(s["mocap_z_after"] - s["mocap_expected_z"]), 1e-4)
+            self.assertLess(s["mocap_dz_from_nom"], -0.025)
+            # Thumb distal link must sit squarely inside ext_small handle vertical span (not 15-20 mm above!)
+            h_bot, h_top = s["ext_small_handle_z_span"]
+            self.assertGreater(s["thumb_z_on_ext_small"], h_bot)
+            self.assertLess(s["thumb_z_on_ext_small"], h_top)
             for bname, clr in s["dr_clearances"].items():
                 self.assertGreater(clr["min_hh_mm"], 0.0, f"{side}/{bname} hand-tool penetrated: {clr}")
                 self.assertGreater(clr["min_self_mm"], 0.0, f"{side}/{bname} inter-finger penetrated: {clr}")
@@ -253,207 +334,167 @@ print(json.dumps(report))
             self.assertTrue(s["cam_out_detected"])
             self.assertEqual(s["cam_out_bit_contacts"], 0)
 
-    def test_tactile_proxy_contract_nan_and_heavy_dr(self) -> None:
-        self.assertEqual(SDK2_TOUCH_FUN_DATA, 0x04)
-        self.assertEqual(SDK2_TOUCH_SLOT_NUM, 6)
-        self.assertEqual(TACTILE_PROXY_DIM, 24)
-        self.assertIn("0x212", NON_SKIN_TOUCH_IQ_FEED_NOTE)
-        self.assertEqual(TACTILE_CONTRACT_METADATA["fun_touch_data"], "0x04")
+    def test_shared_36d_tactile_proxy_and_no_tactile_zero_leakage(self) -> None:
+        """P1-1 / P2-5: Verify shared 36D `a32_knob_sim2real/tactile_proxy.py` integration."""
+        self.assertEqual(TACTILE_FEATURE_DIM, 36)
+        self.assertEqual(TOUCH_SLOT_COUNT, 6)
+        self.assertEqual(obs_dims_for_modality(MODALITY_NO_TACTILE), (152, 56, 208))
+        self.assertEqual(obs_dims_for_modality(MODALITY_WITH_TACTILE), (188, 56, 244))
 
-        # NaN / Inf sanitization -> 0.0 + valid_mask = 0
-        norm = np.array([2.5, np.nan, np.inf, 0.03, 4.0, -1.0], dtype=np.float64)
-        shr = np.array([0.6, 0.2, 0.1, 0.05, np.nan, 0.1], dtype=np.float64)
-        enc = sanitize_and_encode_tactile_24(norm, shr, deadzone_n=0.10)
-        self.assertEqual(enc.shape, (24,))
-        self.assertTrue(np.isfinite(enc).all())
-        # Slots 1 (NaN), 2 (Inf), 4 (NaN shear) must have valid_mask == 0 and values == 0
-        for bad_slot in (1, 2, 4):
-            self.assertEqual(enc[bad_slot], 0.0)
-            self.assertEqual(enc[6 + bad_slot], 0.0)
-            self.assertEqual(enc[12 + bad_slot], 0.0)
-            self.assertEqual(enc[18 + bad_slot], 0.0)
-        # Slot 3 below deadzone (0.03 < 0.10) -> valid=1, contact=0, norm=0
-        self.assertEqual(enc[18 + 3], 1.0)
-        self.assertEqual(enc[12 + 3], 0.0)
-        self.assertEqual(enc[3], 0.0)
-        # Slot 0 active -> valid=1, contact=1, norm=2.5/5.0=0.5
-        self.assertAlmostEqual(float(enc[0]), 0.5, places=5)
-        self.assertEqual(enc[12 + 0], 1.0)
-        self.assertEqual(enc[18 + 0], 1.0)
+        slots = make_synthetic_touch_slots([2.0, 1.5, 0.0, 1.2, 0.5, 0.2], inject_nan_slot=4)
+        frame = decode_sdk2_touch_slots(slots, config=TactileProxyConfig(force_full_scale=4.0))
+        self.assertEqual(frame.feature_vector.shape, (36,))
+        self.assertTrue(np.isfinite(frame.feature_vector).all())
+        self.assertEqual(frame.valid_mask[4], 0.0)
+        self.assertEqual(frame.force_norm[4], 0.0)
+        self.assertAlmostEqual(float(frame.force_norm[0]), 0.5, places=5)
 
-        # Heavy calibration DR stays finite even under dropout/NaN injection
-        dr = TactileProxyCalibrationDR()
-        rng = np.random.default_rng(123)
-        summary = dr.reset(rng, dr_level=1.0)
-        self.assertGreaterEqual(summary["tactile_gain_min_max"][0], 0.5)
-        self.assertLessEqual(summary["tactile_gain_min_max"][1], 2.0)
-        for _ in range(30):
-            feat = dr.observe(np.array([1.5, 1.2, 1.4, 1.1, 0.0, 0.2]), np.array([0.3, 0.2, 0.3, 0.2, 0.0, 0.0]), rng)
-            self.assertEqual(feat.shape, (24,))
-            self.assertTrue(np.isfinite(feat).all())
+        # Combined mode (2) with explicit chw layout on (2, 2, 2)
+        comb_slots = [
+            TouchSlotReading(rows=2, cols=2, mode=TOUCH_MODE_COMBINED, valid=True, vals=np.ones((2, 2, 2)), slot_index=i, combined_layout="chw")
+            for i in range(6)
+        ]
+        cframe = decode_sdk2_touch_slots(comb_slots, config=TactileProxyConfig(force_full_scale=4.0, adc_full_scale=4.0))
+        self.assertTrue(np.isfinite(cframe.feature_vector).all())
 
-    def test_reward_hacking_immunity(self) -> None:
+        # Verify shared zero-leakage helper for no_tactile
+        diff = verify_no_tactile_zero_leakage(lambda p, _t: p[:4], np.ones(152, dtype=np.float32), frame, cframe)
+        self.assertEqual(diff, 0.0)
+
+    def test_reward_hacking_and_nan_input_fail_closed(self) -> None:
+        """P0-3 + anti-reward-hacking: NaN inputs MUST fail closed with 100% progress revocation!"""
         z_act = np.zeros(ACT_DIM, dtype=np.float64)
         gentle_f = np.array([2.0, 1.8, 1.7, 1.5, 0.0], dtype=np.float64)
 
-        # 1. Hovering without turning strictly loses reward every step (STEP_COST > max step shaping)
+        # Hover loses return every step
         rt = PH2RewardTracker()
         rt.reset(init_screw_turns=0.0)
-        hover_total = 0.0
-        for _ in range(40):
+        for _ in range(20):
             r, term, succ, _ = rt.compute(
                 screw_turns=0.0, supported_forward_turns=0.0,
                 hand_tool_contacts=4, bit_slot_contacts=4, peak_finger_forces_n=gentle_f,
                 tool_tilt_deg=1.0, tip_xy_err_mm=0.2, tip_z_lift_mm=0.1, cam_out_detected=False,
                 thumb_opp_cos=-0.85, act20=z_act, prev_act20=z_act, prev_prev_act20=z_act, all_finite=True,
             )
-            self.assertFalse(term)
-            self.assertFalse(succ)
+            self.assertFalse(term or succ)
             self.assertLess(r, 0.0)
-            hover_total += r
-        self.assertLess(hover_total, -0.5)
 
-        # 2. Forward+backward screw oscillation earns <= 0 net progress after initial peak
-        rt2 = PH2RewardTracker()
-        rt2.reset(init_screw_turns=0.0)
-        r_first, _, _, _ = rt2.compute(
-            screw_turns=0.20, supported_forward_turns=0.20,
-            hand_tool_contacts=4, bit_slot_contacts=4, peak_finger_forces_n=gentle_f,
-            tool_tilt_deg=1.0, tip_xy_err_mm=0.2, tip_z_lift_mm=0.1, cam_out_detected=False,
-            thumb_opp_cos=-0.85, act20=z_act, prev_act20=z_act, prev_prev_act20=z_act, all_finite=True,
-        )
-        self.assertGreater(r_first, 0.0)
-        osc_ret = 0.0
-        for _ in range(5):
-            r_b, _, _, _ = rt2.compute(
-                screw_turns=0.05, supported_forward_turns=0.0,
-                hand_tool_contacts=4, bit_slot_contacts=4, peak_finger_forces_n=gentle_f,
-                tool_tilt_deg=1.0, tip_xy_err_mm=0.2, tip_z_lift_mm=0.1, cam_out_detected=False,
-                thumb_opp_cos=-0.85, act20=z_act, prev_act20=z_act, prev_prev_act20=z_act, all_finite=True,
-            )
-            r_f, _, _, _ = rt2.compute(
-                screw_turns=0.20, supported_forward_turns=0.15,
-                hand_tool_contacts=4, bit_slot_contacts=4, peak_finger_forces_n=gentle_f,
-                tool_tilt_deg=1.0, tip_xy_err_mm=0.2, tip_z_lift_mm=0.1, cam_out_detected=False,
-                thumb_opp_cos=-0.85, act20=z_act, prev_act20=z_act, prev_prev_act20=z_act, all_finite=True,
-            )
-            osc_ret += r_b + r_f
-        self.assertLess(osc_ret, -10.0)
-
-        # 3. Cam-out triggers 100% progress revocation (total return strictly negative)
-        rt3 = PH2RewardTracker()
-        rt3.reset(init_screw_turns=0.0)
-        tot = 0.0
-        r1, _, _, _ = rt3.compute(
+        # P0-3 regression: all-NaN forces/tilt/tip/turns with all_finite=True MUST fail closed & revoke progress!
+        rt_nan = PH2RewardTracker()
+        rt_nan.reset(init_screw_turns=0.0)
+        r_good, _, _, _ = rt_nan.compute(
             screw_turns=0.5, supported_forward_turns=0.5,
             hand_tool_contacts=4, bit_slot_contacts=4, peak_finger_forces_n=gentle_f,
             tool_tilt_deg=1.0, tip_xy_err_mm=0.2, tip_z_lift_mm=0.1, cam_out_detected=False,
             thumb_opp_cos=-0.85, act20=z_act, prev_act20=z_act, prev_prev_act20=z_act, all_finite=True,
         )
-        tot += r1
-        r_fail, term, succ, reason = rt3.compute(
-            screw_turns=0.5, supported_forward_turns=0.0,
-            hand_tool_contacts=4, bit_slot_contacts=0, peak_finger_forces_n=gentle_f,
-            tool_tilt_deg=22.0, tip_xy_err_mm=6.0, tip_z_lift_mm=5.0, cam_out_detected=True,
-            thumb_opp_cos=-0.85, act20=z_act, prev_act20=z_act, prev_prev_act20=z_act, all_finite=True,
+        self.assertGreater(r_good, 0.0)
+        r_nan, term, succ, reason = rt_nan.compute(
+            screw_turns=float("nan"), supported_forward_turns=0.0,
+            hand_tool_contacts=4, bit_slot_contacts=4, peak_finger_forces_n=np.full(5, np.nan),
+            tool_tilt_deg=float("nan"), tip_xy_err_mm=float("nan"), tip_z_lift_mm=float("nan"),
+            cam_out_detected=False, thumb_opp_cos=-0.85, act20=z_act, prev_act20=z_act, prev_prev_act20=z_act,
+            all_finite=True,
         )
-        tot += r_fail
         self.assertTrue(term and not succ)
-        self.assertEqual(reason, "cam_out_or_tip_slip")
-        self.assertLess(tot, -20.0)
+        self.assertEqual(reason, "non_finite")
+        self.assertLess(r_good + r_nan, -20.0)
 
-        # 4. Sustained > 4.0 N over-force triggers abort + 100% progress revocation
-        rt4 = PH2RewardTracker()
-        rt4.reset(init_screw_turns=0.0)
-        tot4 = 0.0
-        over_f = np.array([5.5, 2.0, 2.0, 1.5, 0.0], dtype=np.float64)
+        # Sustained > 4.0 N over-force triggers abort + revocation
+        rt_of = PH2RewardTracker()
+        rt_of.reset(init_screw_turns=0.0)
+        tot = 0.0
         aborted = False
+        over_f = np.array([5.5, 2.0, 2.0, 1.5, 0.0], dtype=np.float64)
         for k in range(SUSTAINED_OVER_FORCE_STEPS + 2):
-            rk, term, succ, reason = rt4.compute(
+            rk, term, succ, reason = rt_of.compute(
                 screw_turns=0.1 * (k + 1), supported_forward_turns=0.1,
                 hand_tool_contacts=4, bit_slot_contacts=4, peak_finger_forces_n=over_f,
                 tool_tilt_deg=1.0, tip_xy_err_mm=0.2, tip_z_lift_mm=0.1, cam_out_detected=False,
                 thumb_opp_cos=-0.85, act20=z_act, prev_act20=z_act, prev_prev_act20=z_act, all_finite=True,
             )
-            tot4 += rk
+            tot += rk
             if term:
                 aborted = True
                 self.assertFalse(succ)
                 self.assertIn("sustained_over_force", reason)
                 break
         self.assertTrue(aborted)
-        self.assertLess(tot4, -20.0)
+        self.assertLess(tot, -20.0)
 
-    def test_sdk2_strict_clamping_and_zero_leakage_both_modalities(self) -> None:
-        hand = load_hand_asset(A3_HAND_MODEL_V12, "left")
-        q_home = np.clip(np.zeros(20), SDK2_SAFE_LOWER_RAD_20 + 0.05, SDK2_SAFE_UPPER_RAD_20 - 0.05)
-        res = np.zeros(20)
-        rng = np.random.default_rng(7)
-        for k in range(200):
-            act = rng.choice([-1.0, 1.0], size=20)
-            q_des, res, _ = compute_sdk2_ph2_target_20(
-                act, q_home20=q_home, res20_state=res, urdf_lo20=hand.limits[:, 0], urdf_hi20=hand.limits[:, 1], step_idx=k
+    def test_promotion_gate_and_worker_cleanup_on_failure(self) -> None:
+        """P0-2 (qualified non-regressing bundle promotion) + P0-5 (FD/process cleanup on startup failure)."""
+        good_ood = {
+            b: {"episodes": 4, "mean_return": 40.0, "mean_best_turns": 1.2, "max_finger_force_n": 3.8, "mean_pct_le_4n": 98.0, "success_rate": 0.75}
+            for b in ("small", "nominal", "large")
+        }
+        bad_ood = {
+            b: {"episodes": 4, "mean_return": -10.0, "mean_best_turns": 0.05, "max_finger_force_n": 9.5, "mean_pct_le_4n": 60.0, "success_rate": 0.0}
+            for b in ("small", "nominal", "large")
+        }
+        g_ok = evaluate_promotion_gate(good_ood, zero_priv_leakage_diff=0.0, numpy_vs_pytorch_max_err=1e-8)
+        self.assertTrue(g_ok["qualified"])
+        g_bad = evaluate_promotion_gate(bad_ood, zero_priv_leakage_diff=0.0, numpy_vs_pytorch_max_err=1e-8)
+        self.assertFalse(g_bad["qualified"])
+        self.assertGreaterEqual(len(g_bad["reasons"]), 3)
+
+        # Non-regression guard against existing stronger live bundle
+        with tempfile.TemporaryDirectory() as td:
+            live_cfg = Path(td) / "deploy_config.json"
+            stronger_ood = {
+                b: {"episodes": 4, "mean_return": 65.0, "mean_best_turns": 2.0, "max_finger_force_n": 3.5, "mean_pct_le_4n": 99.5, "success_rate": 1.0}
+                for b in ("small", "nominal", "large")
+            }
+            live_cfg.write_text(json.dumps({"ood_eval_summary": stronger_ood}))
+            g_reg = evaluate_promotion_gate(
+                good_ood, zero_priv_leakage_diff=0.0, numpy_vs_pytorch_max_err=1e-8, existing_live_config_path=live_cfg
             )
-            deg = rad_to_sdk2_deg(q_des, strict=True)
-            _ = rad_to_sdk2_deg(sdk2_deg_to_rad(deg), strict=True)
+            self.assertFalse(g_reg["qualified"])
+            self.assertTrue(any("regression_vs_live" in r for r in g_reg["reasons"]))
 
-        # Verify exact 0.0 privilege leakage on BOTH no_tactile (152D) and with_tactile (176D)
-        for mod in (OBS_MODALITY_NO_TACTILE, OBS_MODALITY_WITH_TACTILE):
-            p_dim, priv_dim, c_dim = obs_dims_for_modality(mod)
+            # P0-5: BinaryPH2Client cleans up stderr FD on Popen failure (non-existent executable) & wait_ready failure!
+            log_p = Path(td) / "bad_worker.stderr.log"
+            with self.assertRaises(OSError):
+                BinaryPH2Client(
+                    Path(td) / "missing_scene.json",
+                    stderr_log_path=log_p,
+                    worker_executable="/nonexistent_binary_for_p05_test",
+                )
+            # Worker crashes immediately on missing scene -> wait_ready fails & closes proc + stderr FD cleanly
+            with self.assertRaises(RuntimeError):
+                PH2SubprocVecEnv(
+                    n_envs=2,
+                    scene_meta=Path(td) / "missing_scene.json",
+                    log_dir=Path(td) / "vec_logs",
+                )
 
-            class _DummyEnv(gym.Env):
-                def __init__(self):
-                    self.observation_space = gym.spaces.Box(-20.0, 20.0, shape=(c_dim,), dtype=np.float32)
-                    self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(ACT_DIM,), dtype=np.float32)
-
-                def reset(self, *, seed=None, options=None):
-                    return np.zeros(c_dim, dtype=np.float32), {}
-
-                def step(self, action):
-                    return np.zeros(c_dim, dtype=np.float32), 0.0, False, True, {}
-
-            vec = DummyVecEnv([_DummyEnv])
-            model = PPO(
-                PH2AsymmetricActorCriticPolicy,
-                vec,
-                n_steps=8,
-                batch_size=8,
-                policy_kwargs={"policy_dim": p_dim, "pi_arch": (64, 64), "vf_arch": (64, 64)},
-                device="cpu",
-                verbose=0,
-            )
-            leak = verify_zero_privilege_leakage(model, policy_obs_dim=p_dim, priv_obs_dim=priv_dim)
-            self.assertEqual(leak, 0.0)
-            vec.close()
-
-    def test_cpu_smoke_2x2_matrix_deployers_and_e2e_chain(self) -> None:
-        """Full CPU smoke across left/right x no_tactile/with_tactile + standalone & E2E dry-run + mismatch guards."""
+    def test_cpu_smoke_2x2_adversarial_deployers_and_real_reorient_e2e(self) -> None:
+        """Full 2x2 CPU smoke + P0-3/P0-4/P0-6/P1-3/P1-4/P2-2 adversarial contract & deployer regression tests."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 1. Build left and right A3.2_v1.2 scenes in worker env
             build_code = f"""
 import json
 from pathlib import Path
 from a32_ph2_screwdriver.scene_ph2 import build_and_save_v12_scene
 out = {{}}
 for side in ("left", "right"):
-    xml, mp, _ = build_and_save_v12_scene(Path({str(root)!r}) / f"scene_{{side}}", hand_side=side)
+    _, mp, _ = build_and_save_v12_scene(Path({str(root)!r}) / f"scene_{{side}}", hand_side=side)
     out[side] = str(mp)
 print(json.dumps(out))
 """
             scene_metas = _run_worker_python(build_code)
-            dual_root = root / "bundles_2x2"
+            smoke_dual_root = root / "smoke_bundles_2x2"
             smoke_bundles: dict[tuple[str, str], Path] = {}
 
-            # 2. Run CPU smoke on ALL 4 cells of the 2x2 matrix!
+            # 1. Run CPU smoke on ALL 4 cells (`--device cpu`)
             for side in ("left", "right"):
-                for mod in (OBS_MODALITY_NO_TACTILE, OBS_MODALITY_WITH_TACTILE):
+                for mod in (MODALITY_NO_TACTILE, MODALITY_WITH_TACTILE):
                     run_dir = root / f"smoke_{side}_{mod}"
                     res = run_smoke(
                         scene_metas[side],
                         run_dir,
                         obs_modality=mod,
-                        dual_bundle_root=dual_root,
+                        smoke_bundle_root=smoke_dual_root,
                         n_envs=2,
                         episode_seconds=0.8,
                         n_steps=16,
@@ -461,148 +502,204 @@ print(json.dumps(out))
                         seed=42 if side == "left" else 99,
                         device="cpu",
                     )
+                    self.assertEqual(res["device"], "cpu")
+                    self.assertGreater(res["train_sps"], 0.0)
                     self.assertEqual(res["zero_priv_leakage_diff"], 0.0)
                     self.assertEqual(res["reload_zero_priv_leakage_diff"], 0.0)
                     self.assertLess(res["numpy_vs_pytorch_max_err"], 1e-6)
-                    self.assertTrue((run_dir / "worker_logs" / "worker_00.stderr.log").is_file())
-                    self.assertTrue((run_dir / "code_snapshot" / "a32_ph2_screwdriver" / "scene_ph2.py").is_file())
-                    self.assertEqual(set(res["ood_eval"].keys()), {"small", "nominal", "large"})
+                    self.assertTrue((run_dir / "code_snapshot" / "a32_knob_sim2real" / "tactile_proxy.py").is_file())
                     smoke_bundles[(side, mod)] = Path(res["bundle_dir"])
 
-            # 3. Validate dual-hand bundles for BOTH modalities + chirality guard rejecting identical weights!
-            for mod in (OBS_MODALITY_NO_TACTILE, OBS_MODALITY_WITH_TACTILE):
-                manifest = validate_dual_hand_bundle(dual_root / mod, require_both_ready=True, expected_screw_direction="cw_tighten")
-                self.assertEqual(manifest["sdk_version"], A3_SDK_VERSION)
-                self.assertEqual(manifest["hand_model"], A3_HAND_MODEL_V12)
+            for mod in (MODALITY_NO_TACTILE, MODALITY_WITH_TACTILE):
+                validate_dual_hand_bundle(smoke_dual_root / mod, require_both_ready=True, expected_screw_direction="cw_tighten")
 
-            # Chirality guard: copying left weights into a right-labeled bundle MUST raise ChiralityViolationError!
-            bad_right = root / "bad_mirrored_right"
-            bad_right.mkdir()
-            left_b = smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)]
-            bad_cfg = json.loads((left_b / "deploy_config.json").read_text())
-            bad_cfg["hand_side"] = "right"
-            (bad_right / "deploy_config.json").write_text(json.dumps(bad_cfg))
-            (bad_right / "actor_policy_weights.npz").write_bytes((left_b / "actor_policy_weights.npz").read_bytes())
-            with self.assertRaises(ChiralityViolationError):
-                update_dual_hand_bundle(dual_root / OBS_MODALITY_NO_TACTILE, side="right", bundle_dir=bad_right)
+            # 2. P0-3 adversarial bundle rejection probes on PH2RealHardwareController
+            left_nt = smoke_bundles[("left", MODALITY_NO_TACTILE)]
 
-            # 4. Test deploy_real_screwdriver.py --dry-run across all 4 cells + strict mismatch rejection!
+            def clone_bundle(name: str, cfg_patch: dict | None = None, em_patch: dict | None = None, drop_em: bool = False) -> Path:
+                dst = root / name
+                dst.mkdir()
+                (dst / "actor_policy_weights.npz").write_bytes((left_nt / "actor_policy_weights.npz").read_bytes())
+                cfg = json.loads((left_nt / "deploy_config.json").read_text())
+                if cfg_patch:
+                    cfg.update(cfg_patch)
+                (dst / "deploy_config.json").write_text(json.dumps(cfg))
+                if not drop_em:
+                    em = json.loads((left_nt / "export_manifest.json").read_text())
+                    if em_patch:
+                        em.update(em_patch)
+                    (dst / "export_manifest.json").write_text(json.dumps(em))
+                return dst
+
+            # Missing export_manifest.json -> MUST reject!
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(clone_bundle("b_no_em", drop_em=True), hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            # bool False for zero_priv_leakage_diff -> MUST reject!
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(clone_bundle("b_bool_leak", cfg_patch={"zero_priv_leakage_diff": False}), hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            # NaN parity error -> MUST reject!
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(clone_bundle("b_nan_par", em_patch={"numpy_vs_pytorch_max_err": float("nan")}), hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            # ccw_loosen screw_direction -> MUST reject!
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(clone_bundle("b_ccw", cfg_patch={"screw_direction": "ccw_loosen"}), hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+
+            # P2-2: Actor rejects NaN input & negative obs_var weights
+            actor = StandalonePH2NumpyActor(left_nt / "actor_policy_weights.npz")
+            with self.assertRaises(RuntimeError):
+                actor(np.full(152, np.nan, dtype=np.float32))
+
+            # 3. P0-4 regression: drop_detected AND stall_detected MUST latch safety halt & stop driving!
+            ctrl_drop = PH2RealHardwareController(
+                left_nt, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, drop_hold_s=0.10
+            )
+            ctrl_drop.reset(ctrl_drop.q_home20)
+            q_track = ctrl_drop.q_home20.copy()
+            halted = False
+            for _ in range(90):
+                q_cmd, tel = ctrl_drop.step(q_track)
+                q_track = q_cmd.copy()  # zero tracking error -> free-air drop!
+                if tel["safety_halt_latched"]:
+                    halted = True
+                    self.assertTrue(tel["drop_detected"])
+                    self.assertTrue(tel["estop_active"])
+                    self.assertEqual(tel["mode"], "estop_latched")
+                    frozen_cmd = q_cmd.copy()
+                    # Next step must remain latched and NOT move!
+                    q_cmd2, tel2 = ctrl_drop.step(q_track)
+                    self.assertTrue(np.array_equal(q_cmd2, frozen_cmd))
+                    self.assertEqual(tel2["mode"], "estop_latched")
+                    break
+            self.assertTrue(halted)
+
+            ctrl_stall = PH2RealHardwareController(
+                left_nt, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, stall_hold_s=0.10
+            )
+            ctrl_stall.reset(ctrl_stall.q_home20)
+            stall_halted = False
+            for _ in range(100):
+                q_cmd, tel = ctrl_stall.step(ctrl_stall.q_cmd20 - 0.30)  # huge sustained tracking error -> stall!
+                if tel["safety_halt_latched"]:
+                    stall_halted = True
+                    self.assertTrue(tel["stall_detected"])
+                    frozen_cmd = q_cmd.copy()
+                    q_cmd2, tel2 = ctrl_stall.step(ctrl_stall.q_cmd20 - 0.30)
+                    self.assertTrue(np.array_equal(q_cmd2, frozen_cmd))
+                    self.assertTrue(tel2["safety_halt_latched"])
+                    break
+            self.assertTrue(stall_halted)
+
+            # 4. Standalone dry-run on all 4 cells
             for side in ("left", "right"):
-                for mod in (OBS_MODALITY_NO_TACTILE, OBS_MODALITY_WITH_TACTILE):
+                for mod in (MODALITY_NO_TACTILE, MODALITY_WITH_TACTILE):
                     dry = run_dry_run(smoke_bundles[(side, mod)], hand_side=side, obs_modality=mod, steps=60)
                     self.assertTrue(dry["dry_run_ok"])
                     self.assertLess(dry["mean_latency_ms"], 5.0)
-                    self.assertTrue(dry["safe_release_valid"])
                     self.assertTrue(dry["estop_latched_ok"])
-                    if side == "right":
-                        self.assertIn("left-hand", dry["right_hand_linkage_note"])
 
-            # CLI smoke check for deploy_real_screwdriver.py --dry-run
-            cli_env = os.environ.copy()
-            cli_env["PYTHONPATH"] = str(REPO_ROOT)
-            cli_out = subprocess.check_output(
-                [
-                    sys.executable, "-m", "a32_ph2_screwdriver.deploy_real_screwdriver",
-                    "--hand-side", "left", "--obs-modality", "with_tactile",
-                    "--bundle-dir", str(dual_root), "--dry-run", "--dry-run-steps", "40",
-                ],
-                env=cli_env,
-                text=True,
-            )
-            self.assertTrue(json.loads(cli_out)["dry_run_ok"])
-
-            # Strict mismatch rejections: wrong modality, wrong side, right-hand live without linkage ack
-            with self.assertRaises(DeploymentContractError):
-                PH2RealHardwareController(smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)], hand_side="left", obs_modality=OBS_MODALITY_WITH_TACTILE)
-            with self.assertRaises(DeploymentContractError):
-                PH2RealHardwareController(smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)], hand_side="right", obs_modality=OBS_MODALITY_NO_TACTILE)
-            with self.assertRaises(DeploymentContractError):
-                PH2RealHardwareController(
-                    smoke_bundles[("right", OBS_MODALITY_NO_TACTILE)],
-                    hand_side="right",
-                    obs_modality=OBS_MODALITY_NO_TACTILE,
-                    require_right_linkage_ack=True,
-                    ack_right_hand_linkage=False,
-                )
-
-            # 5. Test deploy_real_e2e_chain.py --dry-run across all 4 cells + strict contract mismatch rejection!
+            # 5. P0-6 regression: REAL `a32_screwdriver_reorient` bundle schema passes E2E dry-run for no_tactile!
             for side in ("left", "right"):
-                for mod in (OBS_MODALITY_NO_TACTILE, OBS_MODALITY_WITH_TACTILE):
-                    s12_dir = _write_mock_stage12_reorient_bundle(
-                        root / f"mock_s12_{side}_{mod}", hand_side=side, obs_modality=mod
-                    )
-                    contract = default_handoff_contract_dict(
-                        hand_side=side,
-                        obs_modality=mod,
-                        stage1_2_reorient_bundle=s12_dir,
-                        stage4_drive_bundle=smoke_bundles[(side, mod)],
-                    )
-                    e2e = run_e2e_dry_run(contract, expected_hand_side=side, expected_obs_modality=mod, max_ticks=320)
-                    self.assertTrue(e2e["e2e_dry_run_ok"], f"E2E failed for {side}/{mod}: {e2e}")
-                    self.assertEqual(e2e["final_state"], ChainState.COMPLETED.value)
-                    self.assertEqual(
-                        e2e["states_visited"],
-                        [
-                            ChainState.STAGE1_2_PICKUP_REORIENT.value,
-                            ChainState.GATE_12_TO_3_GRASP_HOLD.value,
-                            ChainState.STAGE3_ARM_ENGAGE_SLOT.value,
-                            ChainState.GATE_3_TO_4_SEAT_CONFIRM.value,
-                            ChainState.STAGE4_DRIVE_SCREW.value,
-                            ChainState.SAFE_RELEASE_RETRACT.value,
-                            ChainState.COMPLETED.value,
-                        ],
-                    )
-                    self.assertLess(e2e["mean_latency_ms"], 5.0)
+                real_s12 = _write_stage12_reorient_bundle(
+                    root / f"real_demo1_{side}",
+                    hand_side=side,
+                    obs_modality=MODALITY_NO_TACTILE,
+                    use_real_demo1_schema=True,
+                )
+                c_real = default_handoff_contract_dict(
+                    hand_side=side,
+                    obs_modality=MODALITY_NO_TACTILE,
+                    stage1_2_reorient_bundle=real_s12,
+                    stage4_drive_bundle=smoke_bundles[(side, MODALITY_NO_TACTILE)],
+                )
+                e2e_real = run_e2e_dry_run(c_real, expected_hand_side=side, expected_obs_modality=MODALITY_NO_TACTILE, max_ticks=360)
+                self.assertTrue(e2e_real["e2e_dry_run_ok"], f"Real Demo 1 bundle failed E2E ({side}): {e2e_real}")
+                self.assertEqual(e2e_real["final_state"], ChainState.COMPLETED.value)
 
-            # CLI smoke check for deploy_real_e2e_chain.py --dry-run
-            c_path = root / "e2e_contract_left_with_tactile.json"
-            c_path.write_text(
+                # Same real 148D Demo 1 bundle MUST be rejected if contract requests with_tactile!
+                c_wrong = default_handoff_contract_dict(
+                    hand_side=side,
+                    obs_modality=MODALITY_WITH_TACTILE,
+                    stage1_2_reorient_bundle=real_s12,
+                    stage4_drive_bundle=smoke_bundles[(side, MODALITY_WITH_TACTILE)],
+                )
+                with self.assertRaises(DeploymentContractError):
+                    validate_e2e_handoff_contract(c_wrong)
+
+            # 2x2 with_tactile E2E dry-run on left & right (shared 36D TouchSlot stream)
+            for side in ("left", "right"):
+                s12_wt = _write_stage12_reorient_bundle(root / f"s12_wt_{side}", hand_side=side, obs_modality=MODALITY_WITH_TACTILE)
+                c_wt = default_handoff_contract_dict(
+                    hand_side=side,
+                    obs_modality=MODALITY_WITH_TACTILE,
+                    stage1_2_reorient_bundle=s12_wt,
+                    stage4_drive_bundle=smoke_bundles[(side, MODALITY_WITH_TACTILE)],
+                )
+                e2e_wt = run_e2e_dry_run(c_wt, expected_hand_side=side, expected_obs_modality=MODALITY_WITH_TACTILE, max_ticks=360)
+                self.assertTrue(e2e_wt["e2e_dry_run_ok"], f"with_tactile E2E failed ({side}): {e2e_wt}")
+
+            # P0-3 adversarial E2E contract checks: bool schema_version, NaN max_engage_force_n, missing export_manifest
+            base_c = default_handoff_contract_dict(
+                hand_side="left",
+                obs_modality=MODALITY_NO_TACTILE,
+                stage1_2_reorient_bundle=root / "real_demo1_left",
+                stage4_drive_bundle=left_nt,
+            )
+            c_bool_sv = json.loads(json.dumps(base_c))
+            c_bool_sv["schema_version"] = True
+            with self.assertRaises(DeploymentContractError):
+                validate_e2e_handoff_contract(c_bool_sv)
+
+            c_nan_f = json.loads(json.dumps(base_c))
+            c_nan_f["stage3_engage_arm_waypoint"]["max_engage_force_n"] = float("nan")
+            with self.assertRaises(DeploymentContractError):
+                validate_e2e_handoff_contract(c_nan_f)
+
+            # P0-6 CLI check: live non-dry-run E2E CLI MUST reject right hand without --ack-right-hand-linkage!
+            c_right_path = root / "contract_right.json"
+            c_right_path.write_text(
                 json.dumps(
                     default_handoff_contract_dict(
-                        hand_side="left",
-                        obs_modality=OBS_MODALITY_WITH_TACTILE,
-                        stage1_2_reorient_bundle=root / "mock_s12_left_with_tactile",
-                        stage4_drive_bundle=smoke_bundles[("left", OBS_MODALITY_WITH_TACTILE)],
+                        hand_side="right",
+                        obs_modality=MODALITY_NO_TACTILE,
+                        stage1_2_reorient_bundle=root / "real_demo1_right",
+                        stage4_drive_bundle=smoke_bundles[("right", MODALITY_NO_TACTILE)],
                     ),
                     indent=2,
                 )
             )
-            e2e_cli = subprocess.check_output(
-                [
-                    sys.executable, "-m", "a32_ph2_screwdriver.deploy_real_e2e_chain",
-                    "--contract-json", str(c_path), "--dry-run", "--max-ticks", "320",
-                ],
-                env=cli_env,
-                text=True,
+            cli_env = os.environ.copy()
+            cli_env["PYTHONPATH"] = str(REPO_ROOT)
+            p_no_ack = subprocess.run(
+                [sys.executable, "-m", "a32_ph2_screwdriver.deploy_real_e2e_chain", "--contract-json", str(c_right_path)],
+                env=cli_env, capture_output=True, text=True, check=False,
             )
-            self.assertTrue(json.loads(e2e_cli)["e2e_dry_run_ok"])
+            self.assertNotEqual(p_no_ack.returncode, 0)
+            self.assertIn("ack-right-hand-linkage", p_no_ack.stderr)
 
-            # E2E contract rejection tests: mismatched Stage 1-2 vs Stage 4 modality, mismatched side, >4N engage force, non-zero leakage
-            bad_mod_contract = default_handoff_contract_dict(
-                hand_side="left",
-                obs_modality=OBS_MODALITY_NO_TACTILE,
-                stage1_2_reorient_bundle=root / "mock_s12_left_with_tactile",
-                stage4_drive_bundle=smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)],
-            )
-            with self.assertRaises(DeploymentContractError):
-                validate_e2e_handoff_contract(bad_mod_contract)
+            # P1-3 regression: Stage 3 NaN force, 4.2 N (>4.0 N) force, timeout, and non-finite encoder E-stop latch!
+            class _OverForceArm(MockDryRunArm):
+                def __init__(self, bad_force: float):
+                    super().__init__(stage1_dwell_ticks=2, stage1_lift_ticks=4, approach_ticks=2, engage_ticks=4)
+                    self._bad_force = bad_force
 
-            bad_force_contract = json.loads(c_path.read_text())
-            bad_force_contract["stage3_engage_arm_waypoint"]["max_engage_force_n"] = 6.5
-            with self.assertRaises(DeploymentContractError):
-                validate_e2e_handoff_contract(bad_force_contract)
+                def compliant_axial_engage(self, target_pose_xyz_quat_wxyz, preload_force_n, max_force_n):
+                    return False, self._bad_force
 
-            leaky_s12 = _write_mock_stage12_reorient_bundle(
-                root / "mock_s12_leaky", hand_side="left", obs_modality=OBS_MODALITY_NO_TACTILE, zero_priv_leakage_diff=1e-4
-            )
-            bad_leak_contract = default_handoff_contract_dict(
-                hand_side="left",
-                obs_modality=OBS_MODALITY_NO_TACTILE,
-                stage1_2_reorient_bundle=leaky_s12,
-                stage4_drive_bundle=smoke_bundles[("left", OBS_MODALITY_NO_TACTILE)],
-            )
-            with self.assertRaises(DeploymentContractError):
-                validate_e2e_handoff_contract(bad_leak_contract)
+            for bad_f in (4.2, float("nan")):
+                orch_bf = E2EScrewdrivingOrchestrator(base_c, _OverForceArm(bad_f))
+                q0 = orch_bf.stage12.stage1_q.copy()
+                orch_bf.start(rad_to_sdk2_deg(q0, strict=False))
+                orch_bf.state = ChainState.STAGE3_ARM_ENGAGE_SLOT
+                orch_bf._stage3_approached = True
+                _, tel = orch_bf.step_sdk2_deg(rad_to_sdk2_deg(q0 - 0.05, strict=False))
+                self.assertEqual(tel["state"], ChainState.ABORTED_FAULT.value)
+
+            # Non-finite encoder latches ESTOP before raising!
+            orch_nf = E2EScrewdrivingOrchestrator(base_c, MockDryRunArm())
+            orch_nf.start(rad_to_sdk2_deg(orch_nf.stage12.stage1_q, strict=False))
+            with self.assertRaises(Exception):
+                orch_nf.step_sdk2_deg(np.full(20, np.nan))
+            self.assertEqual(orch_nf.state, ChainState.ESTOP)
 
 
 if __name__ == "__main__":

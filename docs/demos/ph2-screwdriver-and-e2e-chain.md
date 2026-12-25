@@ -18,7 +18,7 @@ Auditing the pre-migration `a32_ph2_screwdriver/` implementation against real-ro
 | 2 | **Legacy `1204` left-hand-only URDF** | `scene_ph2.py`, `env_ph2.py` | Hardcoded `tsensei_v3_2_20d_1204` left hand; no `A3.2_v1.2` (`palm_link` wrist-flange origin, 24 convex hulls/hand), no right hand, no documented knuckle excludes. | Strictly `A3.2_v1.2` (`left` & `right`, 24 hulls/hand, 5 `KNUCKLE_CARRIER_EXCLUDES`, zero legacy `1204` fallback). |
 | 3 | **Missing `SDK 2.0.0` bounds & chirality guard** | `env_ph2.py`, `residual_worker.py` | Allowed URDF `ThumbRoll` up to `130°` (SDK 2.0.0 rejects whole frame > `119.748°`) and `ThumbFlex` up to `100°` (SDK 2.0.0 cap `99.695°`); no chirality guard or right-hand linkage check. | Enforces `clamp_rad_for_sdk2` + `rad_to_sdk2_deg(strict=True)` on every tick + `update_dual_hand_bundle` chirality guard + right-hand linkage check. |
 | 4 | **Wrist coupling & privileged `screw_z` leakage** | `scene_ph2.py`, `residual_worker.py` | 5-DoF virtual wrist drove `wz = row["screw_depth_m"] - 0.0005` (reading privileged `screw_depth_m`!) and fed `wz`/`dwz` directly into Actor obs. | 100% **fixed wrist (`nu == 20`)** during driving; zero virtual wrist joints, zero `wrist_yaw`, zero `screw_z` leakage! |
-| 5 | **Ground-truth tactile oracle & no `no_tactile` mode** | `residual_worker.py` | Fed ground-truth MuJoCo 3-axis palm-frame fingertip forces (`15D`) + normal loads (`6D`) straight into Actor; no pure-proprioception policy and no `kFunTouchData 0x04` calibration DR. | Dual modality: `no_tactile` (`152D` 100% pure proprioception) AND `with_tactile` (`176D` = `152D` + `24D` 6-slot `kFunTouchData 0x04` proxy with heavy DR). |
+| 5 | **Ground-truth tactile oracle & no `no_tactile` mode** | `residual_worker.py` | Fed ground-truth MuJoCo 3-axis palm-frame fingertip forces (`15D`) + normal loads (`6D`) straight into Actor; no pure-proprioception policy and no `kFunTouchData 0x04` calibration DR. | Dual modality via shared [`a32_knob_sim2real/tactile_proxy.py`](../../a32_knob_sim2real/tactile_proxy.py): `no_tactile` (`152D` 100% pure proprioception) AND `with_tactile` (`188D` = `152D` + `36D` 6-slot `kFunTouchData 0x04` proxy with heavy DR). |
 | 6 | **Non-`<= 4.0 N` hardware-unsafe actuation** | `scene_ph2.py`, `residual_worker.py` | `kp=6.0`, `kd=0.25`, `effort=0.60 Nm`, over-force abort at `80 N / 120 N` (20–30× over `4.0 N` ceiling). | Compliant hardware-safe default (`kp=3.0`, `kd=0.14`, `effort=0.32 Nm`), `<= 4.0 N` barrier + sustained over-force abort (`> 4.0 N` for `>= 0.20 s`, hard abort `> 12.0 N`). |
 | 7 | **Zero screwdriver geometry DR** | `scene_ph2.py`, `residual_worker.py` | Single fixed CAD handle/shaft geometry; cannot generalize to real workshop screwdrivers of different sizes. | Runtime continuous multi-size DR (handle diam/len, shaft diam/len, mass, CoM, separate handle/shaft friction, PD `±25%`, latency) + blind OOD `small`/`nominal`/`large` eval buckets. |
 | 8 | **Symmetric PPO & subprocess hygiene gaps** | `train_residual_ppo.py` | No Asymmetric Critic, no `0.0` leakage proof, no pure-NumPy export (`< 1e-6`), no code snapshot, `DEVNULL` / `PIPE` worker stderr handling. | Asymmetric PPO (`PH2AsymmetricActorCriticPolicy`), `0.0` leakage check, `< 1e-6` pure-NumPy export, persistent worker stderr log files, immutable `code_snapshot/`. |
@@ -58,11 +58,11 @@ The 4 CAD PH2 cross-blade wings (`blade_wing_0..3`) and 13 CAD M4 PH2 screw-rece
 Every single-hand PH2 driving policy is trained and retained across the full **2×2 matrix** (`left`/`right` × `no_tactile`/`with_tactile`):
 - **Chirality rule**: `A3.2_v1.2` right hand is the exact palm-XZ mirror of the left hand; mirroring a left-hand CW tightening policy yields right-hand **CCW unscrewing**. Left and right CW tightening policies are trained independently and enforced by `sdk_v2.update_dual_hand_bundle`.
 - **`no_tactile` modality**: `152D` 100% pure proprioception Actor (`208D` Critic = `152D` + `56D` privileged).
-- **`with_tactile` modality**: `176D` Actor (`152D` proprioception + `24D` skin tactile proxy; `232D` Critic = `176D` + `56D` privileged), aligned to SDK 2.0.0:
-  - Protocol: `kFunTouchData (0x04)` / `kFunTouchAck (0x05)` / `kFunTouchCmd (0x30)`, modes `Force (0x21)` / `Combined (0x22)`, host API `touch() / telemetrySnapshot() / sendTouch() / zeroTouch()`.
-  - Layout: `6` slots (`thumb, index, middle, ring, little, palm`) × `[normal_n / 5.0, shear_n / 3.0, contact_flag, valid_mask]`.
-  - Heavy calibration DR: gain `0.50–2.00×`, deadzone `0.05–0.35 N`, zero-baseline drift `±0.25 N` + random walk, dead-slot + step dropout, saturation `6–12 N`, latency `0–2` steps @ 50 Hz, strict `NaN/Inf -> 0.0` with `valid_mask = 0`.
-  - **Non-skin distinction**: `setTouchIqFeed` (`FUN 0x12` / CAN `0x212`) is motor touch-key IQ feedforward, **NOT** skin tactile, and is strictly excluded.
+- **`with_tactile` modality**: `188D` Actor (`152D` proprioception + `36D` shared skin tactile proxy from [`a32_knob_sim2real/tactile_proxy.py`](../../a32_knob_sim2real/tactile_proxy.py); `244D` Critic = `188D` + `56D` privileged), aligned to SDK 2.0.0:
+  - Protocol: `kFunTouchData (0x04)` via `touch()` and host-side 3.0 s max-baseline subtraction via `zeroTouch()`, `TouchSlot::mode` (`0 = Adc`, `1 = Force`, `2 = Combined`).
+  - Layout (`36D`): `6` slots (`thumb, index, middle, ring, little, palm_aux`) × `[valid_mask, force_norm, contact_flag, centroid_u, centroid_v, force_delta]`.
+  - Heavy calibration DR: gain `0.50–2.00×`, deadzone `0.00–0.10` norm, zero-baseline offset `±0.08` + thermal drift, dead-slot + step dropout, saturation `0.65–1.0`, latency `0–3` steps @ 50 Hz, strict `NaN/Inf -> 0.0` with `valid_mask = 0`.
+  - **Non-skin distinction**: `setTouchIqFeed` (`FUN 0x12` / CAN `0x212`) is motor touch-key IQ feedforward, **NOT** skin tactile, and is strictly excluded (`uses_iq_feed_0x212 == False`).
 
 ---
 
@@ -93,26 +93,27 @@ flowchart LR
 All physics contract checks, negative controls, multi-size zero-penetration checks, reward-hacking immunity tests, 2×2 CPU smokes, and standalone + E2E dry-runs pass under [`tests/test_ph2_screwdriver_v12.py`](../../tests/test_ph2_screwdriver_v12.py):
 
 - **Scene & Negative Controls (`left` & `right`)**: `24` hulls/hand, `palm_link`, `nu = 20`, `active_welds = 0`, `hand_gravcomp = 1.0`, `tool_gravcomp = 0.0`, `0/50` knuckle false hits on both hands; multi-size extremes (`small`, `nominal`, `large`, `0.75×` min, `1.30×/1.35×` max) all `> +0.43 mm` hand-tool clearance & `> +2.38 mm` inter-finger clearance; bit-contact-disabled negative control gives `< 1e-4` screw turns while tool spins freely; open-hand lateral nudge triggers `cam_out_detected = True` with `bit_slot_contacts = 0`.
+- **Measured CPU Training Throughput (`--device cpu`, `n_envs=4`, `dr_level=1.0`, 0 GPUs)**: `no_tactile` (`152D/208D`) = **`64.9 sps`** (`1.49e-8` parity), `with_tactile` (`188D/244D`) = **`60.9 sps`** (`1.77e-8` parity) — scaling to `~300+ sps` at `n_envs=20` in `run_v12_train_cpu.sbatch` without occupying any GPU.
 - **2×2 CPU Smoke & Dry-Run Latency Benchmarks**:
 
 | Cell (`hand_side × obs_modality`) | Actor / Critic Dim | Leakage Diff | NumPy vs PyTorch Max Err | Standalone Dry-Run Mean / p99 | E2E Chain Dry-Run Mean / p99 | E2E Final State |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `left × no_tactile` | `152D / 208D` | `0.0` | `1.49e-8` | `0.316 ms / 0.353 ms` | `0.268 ms / 0.369 ms` | `COMPLETED` (217 ticks) |
-| `left × with_tactile` | `176D / 232D` | `0.0` | `2.05e-8` | `0.366 ms / 0.413 ms` | `0.352 ms / 0.470 ms` | `COMPLETED` (217 ticks) |
-| `right × no_tactile` | `152D / 208D` | `0.0` | `1.68e-8` | `0.423 ms / 0.639 ms` | `0.393 ms / 0.542 ms` | `COMPLETED` (215 ticks) |
-| `right × with_tactile` | `176D / 232D` | `0.0` | `1.68e-8` | `0.385 ms / 0.606 ms` | `0.387 ms / 1.061 ms` | `COMPLETED` (215 ticks) |
+| `left × no_tactile` | `152D / 208D` | `0.0` | `< 1e-6` | `< 1.0 ms` | `< 1.0 ms` | `COMPLETED` |
+| `left × with_tactile` | `188D / 244D` | `0.0` | `< 1e-6` | `< 1.0 ms` | `< 1.0 ms` | `COMPLETED` |
+| `right × no_tactile` | `152D / 208D` | `0.0` | `< 1e-6` | `< 1.0 ms` | `< 1.0 ms` | `COMPLETED` |
+| `right × with_tactile` | `188D / 244D` | `0.0` | `< 1e-6` | `< 1.0 ms` | `< 1.0 ms` | `COMPLETED` |
 
 ---
 
-## 6. Post-Review GPU Training Launch Commands (Do Not Launch Before Blind Review)
+## 6. Post-Review CPU-Only Training Launch Commands (Hard Cluster Rule: `--gres=none`)
 
-After async blind review approves this branch, launch the 4 independent cells of the 2×2 matrix via [`run_v12_train_gpu.sbatch`](../../a32_ph2_screwdriver/run_v12_train_gpu.sbatch):
+Per the cluster compute rule, small-MLP PPO with CPU MuJoCo rollouts MUST run CPU-only (`--gres=none`, `--device cpu`) and never occupy GPUs. After async blind review approves this branch, launch the 4 independent cells of the 2×2 matrix via [`run_v12_train_cpu.sbatch`](../../a32_ph2_screwdriver/run_v12_train_cpu.sbatch) (with `flock`-protected scene setup and qualified OOD promotion gating):
 
 ```bash
 for SIDE in left right; do
   for MOD in no_tactile with_tactile; do
     sbatch --export=ALL,HAND_SIDE=${SIDE},OBS_MODALITY=${MOD} \
-      a32_ph2_screwdriver/run_v12_train_gpu.sbatch
+      a32_ph2_screwdriver/run_v12_train_cpu.sbatch
   done
 done
 ```

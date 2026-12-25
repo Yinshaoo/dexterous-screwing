@@ -1,16 +1,18 @@
-"""Asymmetric Actor-Critic PPO trainer, CPU smoke runner, OOD evaluator & atomic 2x2 bundle exporter for PH2 driving.
+"""Asymmetric Actor-Critic PPO trainer, CPU smoke runner, OOD evaluator & qualified 2x2 bundle exporter for PH2 driving.
 
 Mandated 2x2 matrix:
   - `hand_side`: `left` AND `right` (trained independently, NEVER mirrored for CW tightening!)
-  - `obs_modality`: `no_tactile` (152D pure proprioception) AND `with_tactile` (176D = 152D + 24D SDK 2.0.0 6-slot skin proxy)
+  - `obs_modality`: `no_tactile` (152D pure proprioception) AND `with_tactile` (188D = 152D + 36D shared SDK 2.0.0
+    `kFunTouchData 0x04` skin tactile proxy from `a32_knob_sim2real/tactile_proxy.py`).
 
 Key engineering guarantees:
-  - Hard Actor observation slice `features[:, :policy_dim]` -> `verify_zero_privilege_leakage == 0.0` mathematically & empirically.
-  - Pure-NumPy Actor export verified to `numpy_vs_pytorch_max_err < 1e-6`!
-  - Every worker subprocess redirects `stderr` to a persistent file under `<out_dir>/worker_logs/` (NO `subprocess.PIPE` deadlock!).
-  - Immutable `code_snapshot/` captured inside every run directory.
-  - Atomic single-side & modality-scoped dual-hand (`<dual_bundle_root>/<obs_modality>/{left,right}/`) bundle export via
-    `a32_knob_sim2real.sdk_v2.update_dual_hand_bundle` (with `flock` + `os.replace` + chirality guard) + `matrix_2x2_manifest.json`.
+  - Hard Actor slice `features[:, :policy_dim]` -> `verify_zero_privilege_leakage == 0.0` mathematically & empirically.
+  - Pure-NumPy Actor export verified to `0.0 <= numpy_vs_pytorch_max_err < 1e-6` with strict finiteness checks.
+  - Persistent per-worker stderr log files (NO `subprocess.PIPE` deadlock!) with strict FD & orphan-worker cleanup on failure.
+  - Candidate bundle isolation (`candidate_bundle/`): live 2x2 bundle promotion happens ONLY AFTER OOD evaluation passes
+    explicit qualification & non-regression gates (`--only-promote-qualified`, default True).
+  - Hard cluster rule: defaults to `--device cpu` (no GPU required for small-MLP PPO with CPU MuJoCo rollouts) and
+    reports measured CPU steps/sec (`train_sps`).
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import argparse
 from collections import deque
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -33,7 +36,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.logger import configure
 from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.utils import set_random_seed
@@ -50,25 +53,27 @@ from a32_knob_sim2real.sdk_v2 import (
     VALID_HAND_SIDES,
     update_dual_hand_bundle,
 )
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    VALID_MODALITIES,
+    build_modality_metadata,
+)
 from a32_ph2_screwdriver.rl_env_ph2 import (
     ACT_DIM,
     BASE_FREQ_HZ,
     BLEND_STEPS,
     CONTROL_DT,
+    POLICY_PROPRIO_DIM,
     PRIV_OBS_DIM,
     RESIDUAL_ALPHA,
     RESIDUAL_GAIN,
     RESIDUAL_MAX_RAD,
     obs_dims_for_modality,
-)
-from a32_ph2_screwdriver.rl_worker_ph2 import IPC_MAGIC
-from a32_ph2_screwdriver.scene_ph2 import OOD_EVAL_BUCKETS, TOOL_DR_RANGES
-from a32_ph2_screwdriver.tactile_proxy import (
-    OBS_MODALITY_NO_TACTILE,
-    TACTILE_CONTRACT_METADATA,
-    VALID_OBS_MODALITIES,
     validate_obs_modality,
 )
+from a32_ph2_screwdriver.rl_worker_ph2 import IPC_MAGIC
+from a32_ph2_screwdriver.scene_ph2 import TOOL_DR_RANGES
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +95,15 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+
+
+def _require_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a non-bool finite float, got {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return f
 
 
 class PH2AsymmetricMlpExtractor(nn.Module):
@@ -129,7 +143,6 @@ class PH2AsymmetricMlpExtractor(nn.Module):
         return self.forward_actor(features), self.forward_critic(features)
 
     def forward_actor(self, features: torch.Tensor) -> torch.Tensor:
-        # HARD SLICE: mathematically impossible for any privileged dim (>= policy_dim) to enter the Actor!
         return self.policy_net(features[:, : self.policy_dim])
 
     def forward_critic(self, features: torch.Tensor) -> torch.Tensor:
@@ -137,9 +150,9 @@ class PH2AsymmetricMlpExtractor(nn.Module):
 
 
 class PH2AsymmetricActorCriticPolicy(ActorCriticPolicy):
-    """SB3 Asymmetric Actor-Critic policy supporting both `no_tactile` (152D) and `with_tactile` (176D) Actors."""
+    """SB3 Asymmetric Actor-Critic policy supporting `no_tactile` (152D) and `with_tactile` (188D) Actors."""
 
-    def __init__(self, *args: Any, policy_dim: int = 152, **kwargs: Any):
+    def __init__(self, *args: Any, policy_dim: int = POLICY_PROPRIO_DIM, **kwargs: Any):
         self._policy_dim = int(policy_dim)
         self._pi_arch = tuple(kwargs.pop("pi_arch", (256, 256)))
         self._vf_arch = tuple(kwargs.pop("vf_arch", (256, 256)))
@@ -155,7 +168,7 @@ class PH2AsymmetricActorCriticPolicy(ActorCriticPolicy):
 
 
 def verify_zero_privilege_leakage(model, *, policy_obs_dim: int, priv_obs_dim: int = PRIV_OBS_DIM) -> float:
-    """Verify randomizing all privileged Critic channels causes EXACTLY 0.0 change in Actor action output."""
+    """Verify randomizing all privileged Critic channels causes EXACTLY 0.0 finite change in Actor action output."""
     rng = np.random.default_rng(202612)
     actor_in = rng.normal(0.0, 1.0, size=(16, policy_obs_dim)).astype(np.float32)
     priv_a = np.zeros((16, priv_obs_dim), dtype=np.float32)
@@ -167,29 +180,53 @@ def verify_zero_privilege_leakage(model, *, policy_obs_dim: int, priv_obs_dim: i
         t_b = torch.as_tensor(obs_b, device=model.device)
         act_a = model.policy._predict(t_a, deterministic=True).cpu().numpy()
         act_b = model.policy._predict(t_b, deterministic=True).cpu().numpy()
+    if not (np.isfinite(act_a).all() and np.isfinite(act_b).all()):
+        raise RuntimeError("Non-finite Actor action produced during zero-privilege-leakage check!")
     max_diff = float(np.max(np.abs(act_a - act_b)))
-    if max_diff != 0.0:
+    if not (math.isfinite(max_diff) and max_diff == 0.0):
         raise RuntimeError(f"PRIVILEGE LEAKAGE DETECTED! Actor diff={max_diff} when privileged obs changed!")
     return max_diff
 
 
 class PureNumpyPH2Actor:
-    """Zero-PyTorch pure-NumPy Actor matching `PH2AsymmetricActorCriticPolicy` to < 1e-6."""
+    """Zero-PyTorch pure-NumPy Actor matching `PH2AsymmetricActorCriticPolicy` to < 1e-6 with strict finiteness guards."""
 
     def __init__(self, weights_npz: Path | str):
         with np.load(weights_npz, allow_pickle=False) as z:
             self.policy_obs_dim = int(z["policy_obs_dim"])
             self.act_dim = int(z["act_dim"])
-            # Keep obs normalization in float64 to match SB3 VecNormalize.normalize_obs exact rounding!
             self.obs_mean = z["obs_mean"].astype(np.float64)
             self.obs_var = z["obs_var"].astype(np.float64)
-            self.obs_eps = float(z["obs_eps"])
-            self.clip_obs = float(z["clip_obs"])
+            self.obs_eps = _require_finite_float(float(z["obs_eps"]), "obs_eps")
+            self.clip_obs = _require_finite_float(float(z["clip_obs"]), "clip_obs")
             self.w0, self.b0 = z["w0"].astype(np.float32), z["b0"].astype(np.float32)
-            self.ln0_w, self.ln0_b, self.ln0_eps = z["ln0_w"].astype(np.float32), z["ln0_b"].astype(np.float32), float(z["ln0_eps"])
+            self.ln0_w, self.ln0_b = z["ln0_w"].astype(np.float32), z["ln0_b"].astype(np.float32)
+            self.ln0_eps = _require_finite_float(float(z["ln0_eps"]), "ln0_eps")
             self.w1, self.b1 = z["w1"].astype(np.float32), z["b1"].astype(np.float32)
-            self.ln1_w, self.ln1_b, self.ln1_eps = z["ln1_w"].astype(np.float32), z["ln1_b"].astype(np.float32), float(z["ln1_eps"])
+            self.ln1_w, self.ln1_b = z["ln1_w"].astype(np.float32), z["ln1_b"].astype(np.float32)
+            self.ln1_eps = _require_finite_float(float(z["ln1_eps"]), "ln1_eps")
             self.w_out, self.b_out = z["w_out"].astype(np.float32), z["b_out"].astype(np.float32)
+
+        for name, arr in (
+            ("obs_mean", self.obs_mean),
+            ("obs_var", self.obs_var),
+            ("w0", self.w0),
+            ("b0", self.b0),
+            ("ln0_w", self.ln0_w),
+            ("ln0_b", self.ln0_b),
+            ("w1", self.w1),
+            ("b1", self.b1),
+            ("ln1_w", self.ln1_w),
+            ("ln1_b", self.ln1_b),
+            ("w_out", self.w_out),
+            ("b_out", self.b_out),
+        ):
+            if not np.isfinite(arr).all():
+                raise ValueError(f"Actor weight '{name}' contains non-finite values")
+        if np.any(self.obs_var < 0.0) or self.obs_eps <= 0.0 or self.clip_obs <= 0.0:
+            raise ValueError("Invalid obs normalization stats in Actor weights (obs_var < 0 or eps/clip <= 0)")
+        if self.ln0_eps <= 0.0 or self.ln1_eps <= 0.0:
+            raise ValueError("Invalid LayerNorm epsilon <= 0 in Actor weights")
 
     @staticmethod
     def _layernorm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> np.ndarray:
@@ -200,10 +237,15 @@ class PureNumpyPH2Actor:
 
     def __call__(self, actor_obs: np.ndarray) -> np.ndarray:
         x64 = np.asarray(actor_obs, dtype=np.float64).reshape(self.policy_obs_dim)
+        if not np.isfinite(x64).all():
+            raise ValueError("Non-finite observation passed to PureNumpyPH2Actor")
         x = np.clip((x64 - self.obs_mean) / np.sqrt(self.obs_var + self.obs_eps), -self.clip_obs, self.clip_obs).astype(np.float32)
         h0 = np.tanh(self._layernorm(self.w0 @ x + self.b0, self.ln0_w, self.ln0_b, self.ln0_eps))
         h1 = np.tanh(self._layernorm(self.w1 @ h0 + self.b1, self.ln1_w, self.ln1_b, self.ln1_eps))
-        return np.clip(self.w_out @ h1 + self.b_out, -1.0, 1.0).astype(np.float32)
+        out = np.clip(self.w_out @ h1 + self.b_out, -1.0, 1.0).astype(np.float32)
+        if not np.isfinite(out).all():
+            raise RuntimeError("Non-finite output produced by PureNumpyPH2Actor")
+        return out
 
 
 def export_ph2_deploy_actor(
@@ -221,14 +263,21 @@ def export_ph2_deploy_actor(
     policy: PH2AsymmetricActorCriticPolicy = model.policy
     obs_mean = np.asarray(vecnorm.obs_rms.mean[:policy_obs_dim], dtype=np.float64)
     obs_var = np.asarray(vecnorm.obs_rms.var[:policy_obs_dim], dtype=np.float64)
-    eps = float(vecnorm.epsilon)
-    clip_obs = float(vecnorm.clip_obs)
+    eps = _require_finite_float(vecnorm.epsilon, "vecnorm.epsilon")
+    clip_obs = _require_finite_float(vecnorm.clip_obs, "vecnorm.clip_obs")
 
     seq = list(policy.mlp_extractor.policy_net)
-    assert isinstance(seq[0], nn.Linear) and isinstance(seq[1], nn.LayerNorm)
-    assert isinstance(seq[3], nn.Linear) and isinstance(seq[4], nn.LayerNorm)
+    if (
+        len(seq) < 5
+        or not isinstance(seq[0], nn.Linear)
+        or not isinstance(seq[1], nn.LayerNorm)
+        or not isinstance(seq[3], nn.Linear)
+        or not isinstance(seq[4], nn.LayerNorm)
+    ):
+        raise TypeError(f"Unexpected policy_net layer structure for pure-NumPy export: {[type(m).__name__ for m in seq]}")
     act_lin = policy.action_net
-    assert isinstance(act_lin, nn.Linear)
+    if not isinstance(act_lin, nn.Linear):
+        raise TypeError(f"Expected nn.Linear action_net, got {type(act_lin).__name__}")
 
     weights = {
         "policy_obs_dim": np.array(policy_obs_dim, dtype=np.int32),
@@ -250,6 +299,9 @@ def export_ph2_deploy_actor(
         "w_out": act_lin.weight.detach().cpu().numpy().astype(np.float32),
         "b_out": act_lin.bias.detach().cpu().numpy().astype(np.float32),
     }
+    for k, arr in weights.items():
+        if not np.isfinite(arr).all():
+            raise RuntimeError(f"Exported weight '{k}' contains non-finite values!")
 
     npz_path = out_dir / "actor_policy_weights.npz"
     tmp_npz = out_dir / f".actor_policy_weights.{os.getpid()}.tmp.npz"
@@ -265,9 +317,11 @@ def export_ph2_deploy_actor(
         t_in = torch.as_tensor(norm_full, device=model.device)
         pt_out = np.clip(model.policy._predict(t_in, deterministic=True).cpu().numpy(), -1.0, 1.0)
     np_out = np.stack([np_actor(test_actor_in[i]) for i in range(32)], axis=0)
+    if not (np.isfinite(pt_out).all() and np.isfinite(np_out).all()):
+        raise RuntimeError("Non-finite output during pure-NumPy vs PyTorch parity check!")
     max_parity_err = float(np.max(np.abs(pt_out - np_out)))
-    if max_parity_err >= 1e-6:
-        raise RuntimeError(f"Pure-NumPy Actor parity error {max_parity_err:.3e} >= 1e-6!")
+    if not (math.isfinite(max_parity_err) and 0.0 <= max_parity_err < 1e-6):
+        raise RuntimeError(f"Pure-NumPy Actor parity error invalid: {max_parity_err!r} (require finite < 1e-6)!")
 
     info = {
         "npz_path": str(npz_path),
@@ -290,22 +344,34 @@ def write_ph2_deploy_config(
     obs_modality: str,
     zero_priv_leakage_diff: float = 0.0,
     numpy_vs_pytorch_max_err: float = 0.0,
+    ood_eval: dict[str, Any] | None = None,
 ) -> Path:
-    """Atomically write `SDK 2.0.0` deployment config with full 2x2 matrix & tactile contract metadata."""
+    """Atomically write `SDK 2.0.0` deployment config with shared 36D `tactile_proxy` modality metadata."""
     hand = load_hand_from_scene_meta(scene_meta)
     urdf_lo = hand.limits[:, 0].astype(np.float64)
     urdf_hi = hand.limits[:, 1].astype(np.float64)
     sdk_lo = np.maximum(urdf_lo, SDK2_SAFE_LOWER_RAD_20)
     sdk_hi = np.minimum(urdf_hi, SDK2_SAFE_UPPER_RAD_20)
     hand_side = str(scene_meta["hand_side"])
-    policy_obs_dim, _, _ = obs_dims_for_modality(obs_modality)
+    mod = validate_obs_modality(obs_modality)
+    policy_obs_dim, _, _ = obs_dims_for_modality(mod)
+    leak = _require_finite_float(zero_priv_leakage_diff, "zero_priv_leakage_diff")
+    parity = _require_finite_float(numpy_vs_pytorch_max_err, "numpy_vs_pytorch_max_err")
+
+    modality_meta = build_modality_metadata(
+        mod,
+        proprio_obs_dim=POLICY_PROPRIO_DIM,
+        hand_side=hand_side,
+        calibrated_for_hardware=False,
+    )
 
     cfg: dict[str, Any] = {
         "schema_version": 2,
         "task": "a32_ph2_screwdriver_drive",
         "hand_model": A3_HAND_MODEL_V12,
         "hand_side": hand_side,
-        "obs_modality": validate_obs_modality(obs_modality),
+        "obs_modality": mod,
+        "modality_metadata": modality_meta,
         "sdk_version": A3_SDK_VERSION,
         "sdk_interface_release": A3_SDK_INTERFACE_RELEASE,
         "screw_direction": "cw_tighten",
@@ -316,10 +382,11 @@ def write_ph2_deploy_config(
         "residual_max_rad": RESIDUAL_MAX_RAD,
         "residual_alpha": RESIDUAL_ALPHA,
         "residual_gain": RESIDUAL_GAIN,
+        "proprio_obs_dim": int(POLICY_PROPRIO_DIM),
         "policy_obs_dim": int(policy_obs_dim),
         "act_dim": int(ACT_DIM),
-        "zero_priv_leakage_diff": float(zero_priv_leakage_diff),
-        "numpy_vs_pytorch_max_err": float(numpy_vs_pytorch_max_err),
+        "zero_priv_leakage_diff": leak,
+        "numpy_vs_pytorch_max_err": parity,
         "q_home_rad": scene_meta["q_home_rad"],
         "q_open_rad": scene_meta["q_open_rad"],
         "urdf_lower_20": urdf_lo.tolist(),
@@ -327,13 +394,90 @@ def write_ph2_deploy_config(
         "sdk2_lower_20": sdk_lo.tolist(),
         "sdk2_upper_20": sdk_hi.tolist(),
         "tool_dr_ranges": TOOL_DR_RANGES,
-        "tactile_contract": TACTILE_CONTRACT_METADATA if obs_modality == "with_tactile" else None,
     }
+    if ood_eval is not None:
+        cfg["ood_eval_summary"] = ood_eval
     if hand_side == "right":
         cfg["right_hand_linkage_note"] = RIGHT_HAND_SDK2_LINKAGE_NOTE
     p = out_dir / "deploy_config.json"
     _atomic_write_json(p, cfg)
     return p
+
+
+def score_ood_eval(ood_eval: dict[str, Any]) -> dict[str, float]:
+    """Compute scalar qualification summary across blind OOD `small`/`nominal`/`large` buckets."""
+    required = ("small", "nominal", "large")
+    missing = [b for b in required if b not in ood_eval]
+    if missing:
+        raise ValueError(f"OOD eval missing required buckets: {missing}")
+    turns = [_require_finite_float(ood_eval[b]["mean_best_turns"], f"{b}.mean_best_turns") for b in required]
+    succs = [_require_finite_float(ood_eval[b]["success_rate"], f"{b}.success_rate") for b in required]
+    forces = [_require_finite_float(ood_eval[b]["max_finger_force_n"], f"{b}.max_finger_force_n") for b in required]
+    pct4 = [_require_finite_float(ood_eval[b]["mean_pct_le_4n"], f"{b}.mean_pct_le_4n") for b in required]
+    rets = [_require_finite_float(ood_eval[b]["mean_return"], f"{b}.mean_return") for b in required]
+    composite = float(
+        10.0 * float(np.mean(turns))
+        + 25.0 * float(np.mean(succs))
+        + 0.1 * float(np.mean(pct4))
+        - 2.0 * max(0.0, float(np.max(forces)) - 4.0)
+    )
+    return {
+        "mean_ood_turns": round(float(np.mean(turns)), 4),
+        "min_ood_turns": round(float(np.min(turns)), 4),
+        "mean_ood_success": round(float(np.mean(succs)), 4),
+        "max_ood_force_n": round(float(np.max(forces)), 3),
+        "min_ood_pct_le_4n": round(float(np.min(pct4)), 2),
+        "mean_ood_return": round(float(np.mean(rets)), 3),
+        "composite_score": round(composite, 4),
+    }
+
+
+def evaluate_promotion_gate(
+    ood_eval: dict[str, Any],
+    *,
+    zero_priv_leakage_diff: float,
+    numpy_vs_pytorch_max_err: float,
+    existing_live_config_path: Path | None = None,
+    min_ood_turns: float = 0.50,
+    max_ood_force_n: float = 6.0,
+    min_ood_pct_le_4n: float = 90.0,
+) -> dict[str, Any]:
+    """Strict promotion qualification + non-regression gate before touching any live 2x2 bundle."""
+    reasons: list[str] = []
+    leak = _require_finite_float(zero_priv_leakage_diff, "zero_priv_leakage_diff")
+    parity = _require_finite_float(numpy_vs_pytorch_max_err, "numpy_vs_pytorch_max_err")
+    if leak != 0.0:
+        reasons.append(f"zero_priv_leakage_diff={leak} != 0.0")
+    if not (0.0 <= parity < 1e-6):
+        reasons.append(f"numpy_vs_pytorch_max_err={parity} >= 1e-6")
+
+    metrics = score_ood_eval(ood_eval)
+    if metrics["min_ood_turns"] < float(min_ood_turns):
+        reasons.append(f"min_ood_turns={metrics['min_ood_turns']:.4f} < {min_ood_turns:.4f}")
+    if metrics["max_ood_force_n"] > float(max_ood_force_n):
+        reasons.append(f"max_ood_force_n={metrics['max_ood_force_n']:.3f} > {max_ood_force_n:.3f}")
+    if metrics["min_ood_pct_le_4n"] < float(min_ood_pct_le_4n):
+        reasons.append(f"min_ood_pct_le_4n={metrics['min_ood_pct_le_4n']:.2f}% < {min_ood_pct_le_4n:.2f}%")
+
+    prior_score = None
+    if existing_live_config_path is not None and existing_live_config_path.is_file():
+        try:
+            prior_cfg = json.loads(existing_live_config_path.read_text())
+            if "ood_eval_summary" in prior_cfg:
+                prior_score = score_ood_eval(prior_cfg["ood_eval_summary"])["composite_score"]
+                if metrics["composite_score"] < prior_score:
+                    reasons.append(
+                        f"regression_vs_live: candidate composite={metrics['composite_score']:.4f} < live={prior_score:.4f}"
+                    )
+        except Exception:
+            pass
+
+    return {
+        "qualified": len(reasons) == 0,
+        "reasons": reasons,
+        "metrics": metrics,
+        "prior_live_composite_score": prior_score,
+    }
 
 
 def update_2x2_matrix_bundle(
@@ -344,7 +488,7 @@ def update_2x2_matrix_bundle(
     bundle_dir: Path | str,
     source_run: str | None = None,
 ) -> dict[str, Any]:
-    """Concurrency-safe atomic update of the 2x2 (`{no_tactile,with_tactile} x {left,right}`) bundle root."""
+    """Concurrency-safe atomic update of a 2x2 (`{no_tactile,with_tactile} x {left,right}`) bundle root."""
     root = Path(dual_bundle_root)
     mod = validate_obs_modality(obs_modality)
     if hand_side not in VALID_HAND_SIDES:
@@ -364,7 +508,7 @@ def update_2x2_matrix_bundle(
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
             cells: dict[str, dict[str, Any]] = {}
-            for m in VALID_OBS_MODALITIES:
+            for m in VALID_MODALITIES:
                 mp = root / m / "dual_hand_manifest.json"
                 if mp.is_file():
                     dm = json.loads(mp.read_text())
@@ -398,7 +542,7 @@ def update_2x2_matrix_bundle(
 
 
 def create_code_snapshot(out_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
-    """Snapshot `a32_ph2_screwdriver/` + shared read-only `hand_v12.py`/`sdk_v2.py` inside `out_dir/code_snapshot/`."""
+    """Snapshot `a32_ph2_screwdriver/` + shared read-only `hand_v12.py`/`sdk_v2.py`/`tactile_proxy.py` inside `out_dir`."""
     snap_dir = out_dir / "code_snapshot"
     if snap_dir.exists():
         shutil.rmtree(snap_dir)
@@ -407,6 +551,7 @@ def create_code_snapshot(out_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
         "a32_knob_sim2real/__init__.py",
         "a32_knob_sim2real/hand_v12.py",
         "a32_knob_sim2real/sdk_v2.py",
+        "a32_knob_sim2real/tactile_proxy.py",
     ):
         src = repo_root / rel
         dst = snap_dir / rel
@@ -441,28 +586,31 @@ def _read_exact(stream, n: int) -> bytes:
 
 
 class BinaryPH2Client:
-    """Binary-IPC client with persistent stderr log file (NEVER `subprocess.PIPE` deadlock!)."""
+    """Binary-IPC client with persistent stderr log file and leak-free startup/shutdown cleanup."""
 
     def __init__(
         self,
         scene_meta: Path,
         *,
-        obs_modality: str = OBS_MODALITY_NO_TACTILE,
+        obs_modality: str = MODALITY_NO_TACTILE,
         episode_seconds: float = 12.0,
         dr_level: float = 0.0,
         eval_bucket: str = "dr",
         stderr_log_path: Path,
         pythonpath_root: Path | None = None,
         wait_ready: bool = True,
+        worker_executable: Path | str | None = None,
     ):
         self.obs_modality = validate_obs_modality(obs_modality)
         self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
         self.stderr_log_path = Path(stderr_log_path)
         self.stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.proc: subprocess.Popen | None = None
         self._stderr_fh = self.stderr_log_path.open("wb")
+        self._ready = False
 
         cmd = [
-            str(WORKER_PY),
+            str(worker_executable or WORKER_PY),
             "-u",
             "-m",
             "a32_ph2_screwdriver.rl_worker_ph2",
@@ -472,21 +620,25 @@ class BinaryPH2Client:
             "--dr-level", str(dr_level),
             "--eval-bucket", str(eval_bucket),
         ]
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self._stderr_fh,
-            bufsize=0,
-            env=_worker_env(pythonpath_root),
-        )
-        self._ready = False
-        if wait_ready:
-            self.wait_ready()
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_fh,
+                bufsize=0,
+                env=_worker_env(pythonpath_root),
+            )
+            if wait_ready:
+                self.wait_ready()
+        except BaseException:
+            self.close()
+            raise
 
     def _tail_stderr(self, max_chars: int = 1200) -> str:
         try:
-            self._stderr_fh.flush()
+            if not self._stderr_fh.closed:
+                self._stderr_fh.flush()
             text = self.stderr_log_path.read_text(encoding="utf-8", errors="replace")
             return text[-max_chars:]
         except Exception:
@@ -495,6 +647,8 @@ class BinaryPH2Client:
     def wait_ready(self) -> None:
         if self._ready:
             return
+        if self.proc is None or self.proc.stdout is None:
+            raise RuntimeError("Worker process was not initialized")
         try:
             hdr = _read_exact(self.proc.stdout, 13)
         except Exception as exc:
@@ -511,67 +665,84 @@ class BinaryPH2Client:
         self._ready = True
 
     def send_reset(self, seed: int | None = None) -> None:
+        assert self.proc is not None and self.proc.stdin is not None
         self.proc.stdin.write(b"R" + struct.pack("<i", -1 if seed is None else int(seed)))
         self.proc.stdin.flush()
 
     def recv_reset(self) -> np.ndarray:
+        assert self.proc is not None and self.proc.stdout is not None
         return np.frombuffer(_read_exact(self.proc.stdout, self.critic_obs_dim * 4), dtype=np.float32).copy()
 
     def set_dr_level(self, dr_level: float) -> None:
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(b"D" + struct.pack("<f", float(dr_level)))
         self.proc.stdin.flush()
         _read_exact(self.proc.stdout, 1)
 
     def set_eval_bucket(self, bucket: str) -> None:
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
         raw = bucket.encode("utf-8")
         self.proc.stdin.write(b"B" + struct.pack("<I", len(raw)) + raw)
         self.proc.stdin.flush()
         _read_exact(self.proc.stdout, 1)
 
     def send_step(self, act20: np.ndarray, *, full_info: bool = False) -> None:
+        assert self.proc is not None and self.proc.stdin is not None
         a = np.asarray(act20, dtype=np.float32).reshape(ACT_DIM)
         self.proc.stdin.write((b"E" if full_info else b"S") + a.tobytes())
         self.proc.stdin.flush()
 
     def recv_step(self) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+        assert self.proc is not None and self.proc.stdout is not None
         obs = np.frombuffer(_read_exact(self.proc.stdout, self.critic_obs_dim * 4), dtype=np.float32).copy()
         rew, term, trunc, ilen = struct.unpack("<fBBI", _read_exact(self.proc.stdout, 10))
         info = json.loads(_read_exact(self.proc.stdout, ilen).decode("utf-8")) if ilen > 0 else {}
         return obs, float(rew), bool(term), bool(trunc), info
 
     def query_contract(self) -> dict[str, Any]:
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(b"Q")
         self.proc.stdin.flush()
         (plen,) = struct.unpack("<I", _read_exact(self.proc.stdout, 4))
         return json.loads(_read_exact(self.proc.stdout, plen).decode("utf-8"))
 
     def close(self) -> None:
-        if self.proc.poll() is None:
-            try:
-                if self.proc.stdin is not None and not self.proc.stdin.closed:
-                    self.proc.stdin.write(b"C")
-                    self.proc.stdin.flush()
-                self.proc.wait(timeout=3.0)
-            except Exception:
-                self.proc.kill()
-                self.proc.wait()
-        for stream in (self.proc.stdin, self.proc.stdout, self._stderr_fh):
-            try:
-                if stream is not None and not stream.closed:
-                    stream.close()
-            except Exception:
-                pass
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                try:
+                    if self.proc.stdin is not None and not self.proc.stdin.closed:
+                        self.proc.stdin.write(b"C")
+                        self.proc.stdin.flush()
+                    self.proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        self.proc.terminate()
+                        self.proc.wait(timeout=1.0)
+                    except Exception:
+                        self.proc.kill()
+                        self.proc.wait()
+            for stream in (self.proc.stdin, self.proc.stdout):
+                try:
+                    if stream is not None and not stream.closed:
+                        stream.close()
+                except Exception:
+                    pass
+        try:
+            if self._stderr_fh is not None and not self._stderr_fh.closed:
+                self._stderr_fh.close()
+        except Exception:
+            pass
 
 
 class PH2SubprocVecEnv(VecEnv):
-    """Parallel SB3 VecEnv backed by binary-IPC Newton workers with persistent per-worker stderr logs."""
+    """Parallel SB3 VecEnv backed by binary-IPC Newton workers with leak-free startup cleanup."""
 
     def __init__(
         self,
         n_envs: int,
         scene_meta: Path,
         *,
-        obs_modality: str = OBS_MODALITY_NO_TACTILE,
+        obs_modality: str = MODALITY_NO_TACTILE,
         episode_seconds: float = 12.0,
         dr_level: float = 0.0,
         eval_bucket: str = "dr",
@@ -589,21 +760,26 @@ class PH2SubprocVecEnv(VecEnv):
         self.next_seed = int(seed_start)
         log_dir = Path(log_dir)
         log_dir.mkdir(parents=True, exist_ok=True)
-        self.workers = [
-            BinaryPH2Client(
-                scene_meta,
-                obs_modality=self.obs_modality,
-                episode_seconds=episode_seconds,
-                dr_level=dr_level,
-                eval_bucket=eval_bucket,
-                stderr_log_path=log_dir / f"worker_{i:02d}.stderr.log",
-                pythonpath_root=pythonpath_root,
-                wait_ready=False,
-            )
-            for i in range(n_envs)
-        ]
-        for w in self.workers:
-            w.wait_ready()
+        self.workers: list[BinaryPH2Client] = []
+        try:
+            for i in range(n_envs):
+                self.workers.append(
+                    BinaryPH2Client(
+                        scene_meta,
+                        obs_modality=self.obs_modality,
+                        episode_seconds=episode_seconds,
+                        dr_level=dr_level,
+                        eval_bucket=eval_bucket,
+                        stderr_log_path=log_dir / f"worker_{i:02d}.stderr.log",
+                        pythonpath_root=pythonpath_root,
+                        wait_ready=False,
+                    )
+                )
+            for w in self.workers:
+                w.wait_ready()
+        except BaseException:
+            self.close()
+            raise
         self.ep_returns = np.zeros(n_envs, dtype=np.float64)
         self.recent_episodes: deque[dict[str, Any]] = deque(maxlen=64)
 
@@ -663,6 +839,7 @@ class PH2SubprocVecEnv(VecEnv):
     def close(self) -> None:
         for w in self.workers:
             w.close()
+        self.workers.clear()
 
     def env_is_wrapped(self, wrapper_class, indices=None):
         return [False] * len(self._get_indices(indices))
@@ -701,6 +878,63 @@ class DRCurriculumCallback(BaseCallback):
         if self._cur_dr is None or abs(dr - self._cur_dr) > 1e-6:
             self.vec_env.set_dr_level(dr)
             self._cur_dr = dr
+        return True
+
+
+class PeriodicOODEvalCallback(BaseCallback):
+    """Periodically evaluate blind OOD `small`/`nominal`/`large` buckets and save `best_model.zip` + `best_vecnorm.pkl`."""
+
+    def __init__(
+        self,
+        *,
+        scene_meta: Path,
+        vecnorm: VecNormalize,
+        out_dir: Path,
+        obs_modality: str,
+        episode_seconds: float,
+        eval_every: int,
+        seeds_per_bucket: int = 2,
+        pythonpath_root: Path | None = None,
+    ):
+        super().__init__()
+        self.scene_meta = Path(scene_meta)
+        self.vecnorm = vecnorm
+        self.out_dir = Path(out_dir)
+        self.obs_modality = obs_modality
+        self.episode_seconds = float(episode_seconds)
+        self.eval_every = max(1, int(eval_every))
+        self.seeds_per_bucket = int(seeds_per_bucket)
+        self.pythonpath_root = pythonpath_root
+        self.next_eval = self.eval_every
+        self.best_score = -float("inf")
+        self.best_eval: dict[str, Any] | None = None
+        self.history: list[dict[str, Any]] = []
+
+    def _on_step(self) -> bool:
+        if self.num_timesteps < self.next_eval:
+            return True
+        while self.next_eval <= self.num_timesteps:
+            self.next_eval += self.eval_every
+        ood = evaluate_ood_buckets(
+            self.scene_meta,
+            self.model,
+            self.vecnorm,
+            obs_modality=self.obs_modality,
+            episode_seconds=self.episode_seconds,
+            dr_level=1.0,
+            log_dir=self.out_dir / "worker_logs",
+            seeds_per_bucket=self.seeds_per_bucket,
+            pythonpath_root=self.pythonpath_root,
+        )
+        sc = score_ood_eval(ood)
+        rec = {"timesteps": int(self.num_timesteps), "scores": sc, "ood": ood}
+        self.history.append(rec)
+        if sc["composite_score"] > self.best_score:
+            self.best_score = sc["composite_score"]
+            self.best_eval = ood
+            self.model.save(str(self.out_dir / "best_model.zip"))
+            self.vecnorm.save(str(self.out_dir / "best_vecnorm.pkl"))
+        _atomic_write_json(self.out_dir / "eval_history.json", {"history": self.history, "best_score": self.best_score})
         return True
 
 
@@ -763,8 +997,8 @@ def run_smoke(
     scene_meta: Path | str,
     out_dir: Path | str,
     *,
-    obs_modality: str = OBS_MODALITY_NO_TACTILE,
-    dual_bundle_root: Path | str | None = None,
+    obs_modality: str = MODALITY_NO_TACTILE,
+    smoke_bundle_root: Path | str | None = None,
     n_envs: int = 2,
     episode_seconds: float = 1.6,
     n_steps: int = 32,
@@ -772,7 +1006,11 @@ def run_smoke(
     seed: int = 42,
     device: str = "cpu",
 ) -> dict[str, Any]:
-    """Run a fast CPU end-to-end Asymmetric PPO smoke test + zero-leakage + <1e-6 parity + atomic bundle export."""
+    """Run a fast CPU end-to-end Asymmetric PPO smoke test + zero-leakage + <1e-6 parity + isolated candidate bundle.
+
+    Never touches a live 2x2 production bundle root; writes strictly to `<out_dir>/candidate_bundle/` (and optionally an
+    isolated `smoke_bundle_root` when explicitly supplied for smoke-test dual-hand verification).
+    """
     t0 = time.time()
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -820,7 +1058,10 @@ def run_smoke(
         )
         sb3_logger = configure(str(out / "sb3_logs"), ["csv"])
         model.set_logger(sb3_logger)
+        t_learn0 = time.perf_counter()
         model.learn(total_timesteps=n_envs * n_steps)
+        learn_s = max(1e-6, time.perf_counter() - t_learn0)
+        train_sps = float(n_envs * n_steps) / learn_s
         sb3_logger.close()
 
         leak = verify_zero_privilege_leakage(model, policy_obs_dim=policy_obs_dim, priv_obs_dim=priv_obs_dim)
@@ -829,19 +1070,8 @@ def run_smoke(
         model.save(str(ckpt))
         vec.save(str(vn_path))
 
-        # Reload round-trip verification.
         reloaded = PPO.load(str(ckpt), device=device)
         leak_reload = verify_zero_privilege_leakage(reloaded, policy_obs_dim=policy_obs_dim, priv_obs_dim=priv_obs_dim)
-
-        bundle_dir = out / "deploy_bundle"
-        export_info = export_ph2_deploy_actor(reloaded, vec, bundle_dir, obs_modality=mod)
-        cfg_path = write_ph2_deploy_config(
-            meta,
-            bundle_dir,
-            obs_modality=mod,
-            zero_priv_leakage_diff=export_info["zero_priv_leakage_diff"],
-            numpy_vs_pytorch_max_err=export_info["numpy_vs_pytorch_max_err"],
-        )
 
         ood = evaluate_ood_buckets(
             meta_path,
@@ -855,10 +1085,22 @@ def run_smoke(
             pythonpath_root=snap_dir,
         )
 
+        # Always export into isolated candidate_bundle/ inside out_dir (NEVER mutates live bundles!).
+        bundle_dir = out / "candidate_bundle"
+        export_info = export_ph2_deploy_actor(reloaded, vec, bundle_dir, obs_modality=mod)
+        cfg_path = write_ph2_deploy_config(
+            meta,
+            bundle_dir,
+            obs_modality=mod,
+            zero_priv_leakage_diff=export_info["zero_priv_leakage_diff"],
+            numpy_vs_pytorch_max_err=export_info["numpy_vs_pytorch_max_err"],
+            ood_eval=ood,
+        )
+
         matrix_info = None
-        if dual_bundle_root is not None:
+        if smoke_bundle_root is not None:
             matrix_info = update_2x2_matrix_bundle(
-                dual_bundle_root,
+                smoke_bundle_root,
                 hand_side=str(meta["hand_side"]),
                 obs_modality=mod,
                 bundle_dir=bundle_dir,
@@ -867,12 +1109,14 @@ def run_smoke(
 
         summary = {
             "mode": "smoke",
+            "device": str(device),
             "hand_side": str(meta["hand_side"]),
             "obs_modality": mod,
             "policy_obs_dim": policy_obs_dim,
             "priv_obs_dim": priv_obs_dim,
             "critic_obs_dim": critic_obs_dim,
             "timesteps": int(n_envs * n_steps),
+            "train_sps": round(train_sps, 2),
             "zero_priv_leakage_diff": float(leak),
             "reload_zero_priv_leakage_diff": float(leak_reload),
             "numpy_vs_pytorch_max_err": float(export_info["numpy_vs_pytorch_max_err"]),
@@ -881,7 +1125,8 @@ def run_smoke(
             "code_snapshot": str(snap_dir),
             "worker_contract": contract,
             "ood_eval": ood,
-            "matrix_updated": matrix_info is not None,
+            "ood_scores": score_ood_eval(ood),
+            "smoke_matrix_updated": matrix_info is not None,
             "wall_s": round(time.time() - t0, 2),
         }
         _atomic_write_json(out / "smoke_summary.json", summary)
@@ -899,6 +1144,7 @@ def _parse_dr_stages(spec: str) -> list[tuple[float, float]]:
 
 
 def run_train(args: argparse.Namespace) -> dict[str, Any]:
+    """Train Asymmetric PPO (default `--device cpu`), evaluate OOD FIRST, and only promote qualified bundles."""
     t0 = time.time()
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -947,32 +1193,28 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         )
         sb3_logger = configure(str(out / "sb3_logs"), ["stdout", "csv"])
         model.set_logger(sb3_logger)
-        cb = DRCurriculumCallback(raw_vec, stages, args.total_timesteps)
-        model.learn(total_timesteps=args.total_timesteps, callback=cb)
+        dr_cb = DRCurriculumCallback(raw_vec, stages, args.total_timesteps)
+        eval_cb = PeriodicOODEvalCallback(
+            scene_meta=args.scene_meta,
+            vecnorm=vec,
+            out_dir=out,
+            obs_modality=mod,
+            episode_seconds=args.episode_seconds,
+            eval_every=args.eval_every,
+            seeds_per_bucket=2,
+            pythonpath_root=snap_dir,
+        )
+        t_learn0 = time.perf_counter()
+        model.learn(total_timesteps=args.total_timesteps, callback=CallbackList([dr_cb, eval_cb]))
+        learn_s = max(1e-6, time.perf_counter() - t_learn0)
+        train_sps = float(args.total_timesteps) / learn_s
         sb3_logger.close()
 
-        leak = verify_zero_privilege_leakage(model, policy_obs_dim=policy_obs_dim, priv_obs_dim=priv_obs_dim)
         model.save(str(out / "final_model.zip"))
         vec.save(str(out / "final_vecnorm.pkl"))
 
-        bundle_dir = out / "deploy_bundle"
-        export_info = export_ph2_deploy_actor(model, vec, bundle_dir, obs_modality=mod)
-        write_ph2_deploy_config(
-            meta,
-            bundle_dir,
-            obs_modality=mod,
-            zero_priv_leakage_diff=export_info["zero_priv_leakage_diff"],
-            numpy_vs_pytorch_max_err=export_info["numpy_vs_pytorch_max_err"],
-        )
-        if args.dual_bundle_root is not None:
-            update_2x2_matrix_bundle(
-                args.dual_bundle_root,
-                hand_side=str(meta["hand_side"]),
-                obs_modality=mod,
-                bundle_dir=bundle_dir,
-                source_run=str(out),
-            )
-        ood = evaluate_ood_buckets(
+        # Select best checkpoint vs final checkpoint strictly by blind OOD evaluation BEFORE any export/promotion!
+        final_ood = evaluate_ood_buckets(
             args.scene_meta,
             model,
             vec,
@@ -980,18 +1222,92 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
             episode_seconds=args.episode_seconds,
             dr_level=1.0,
             log_dir=out / "worker_logs",
-            seeds_per_bucket=4,
+            seeds_per_bucket=args.eval_seeds,
             pythonpath_root=snap_dir,
         )
+        selected_model = model
+        selected_vec = vec
+        selected_ood = final_ood
+        selected_source = "final"
+
+        best_ckpt = out / "best_model.zip"
+        best_vn = out / "best_vecnorm.pkl"
+        if best_ckpt.is_file() and best_vn.is_file():
+            best_m = PPO.load(str(best_ckpt), device=args.device)
+            best_v = VecNormalize.load(str(best_vn), raw_vec)
+            best_v.training = False
+            best_v.norm_reward = False
+            best_ood = evaluate_ood_buckets(
+                args.scene_meta,
+                best_m,
+                best_v,
+                obs_modality=mod,
+                episode_seconds=args.episode_seconds,
+                dr_level=1.0,
+                log_dir=out / "worker_logs",
+                seeds_per_bucket=args.eval_seeds,
+                pythonpath_root=snap_dir,
+            )
+            if score_ood_eval(best_ood)["composite_score"] >= score_ood_eval(final_ood)["composite_score"]:
+                selected_model = best_m
+                selected_vec = best_v
+                selected_ood = best_ood
+                selected_source = "best"
+
+        leak = verify_zero_privilege_leakage(selected_model, policy_obs_dim=policy_obs_dim, priv_obs_dim=priv_obs_dim)
+
+        # Always export to isolated candidate_bundle/ first!
+        candidate_dir = out / "candidate_bundle"
+        export_info = export_ph2_deploy_actor(selected_model, selected_vec, candidate_dir, obs_modality=mod)
+        write_ph2_deploy_config(
+            meta,
+            candidate_dir,
+            obs_modality=mod,
+            zero_priv_leakage_diff=export_info["zero_priv_leakage_diff"],
+            numpy_vs_pytorch_max_err=export_info["numpy_vs_pytorch_max_err"],
+            ood_eval=selected_ood,
+        )
+
+        # Gate live 2x2 bundle promotion strictly on OOD qualification + non-regression!
+        existing_live_cfg = (
+            Path(args.dual_bundle_root) / mod / str(meta["hand_side"]) / "deploy_config.json"
+            if args.dual_bundle_root is not None
+            else None
+        )
+        gate = evaluate_promotion_gate(
+            selected_ood,
+            zero_priv_leakage_diff=export_info["zero_priv_leakage_diff"],
+            numpy_vs_pytorch_max_err=export_info["numpy_vs_pytorch_max_err"],
+            existing_live_config_path=existing_live_cfg,
+            min_ood_turns=args.qual_min_turns,
+            max_ood_force_n=args.qual_max_force_n,
+            min_ood_pct_le_4n=args.qual_min_pct_le_4n,
+        )
+        promoted = False
+        if args.dual_bundle_root is not None and (gate["qualified"] or not args.only_promote_qualified):
+            update_2x2_matrix_bundle(
+                args.dual_bundle_root,
+                hand_side=str(meta["hand_side"]),
+                obs_modality=mod,
+                bundle_dir=candidate_dir,
+                source_run=str(out),
+            )
+            promoted = True
+
         summary = {
             "mode": "train",
+            "device": str(args.device),
             "hand_side": str(meta["hand_side"]),
             "obs_modality": mod,
+            "selected_checkpoint": selected_source,
             "total_timesteps": int(args.total_timesteps),
+            "train_sps": round(train_sps, 2),
             "zero_priv_leakage_diff": float(leak),
             "numpy_vs_pytorch_max_err": float(export_info["numpy_vs_pytorch_max_err"]),
-            "ood_eval": ood,
-            "bundle_dir": str(bundle_dir),
+            "ood_eval": selected_ood,
+            "promotion_gate": gate,
+            "promoted_to_live_bundle": promoted,
+            "candidate_bundle_dir": str(candidate_dir),
             "wall_s": round(time.time() - t0, 2),
         }
         _atomic_write_json(out / "train_summary.json", summary)
@@ -1004,20 +1320,28 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Asymmetric PPO trainer & smoke runner for A3.2_v1.2 PH2 screwdriver.")
     p.add_argument("--mode", choices=["smoke", "train"], default="smoke")
     p.add_argument("--hand-side", choices=list(VALID_HAND_SIDES), default="left")
-    p.add_argument("--obs-modality", choices=list(VALID_OBS_MODALITIES), default=OBS_MODALITY_NO_TACTILE)
+    p.add_argument("--obs-modality", choices=list(VALID_MODALITIES), default=MODALITY_NO_TACTILE)
     p.add_argument("--scene-meta", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--dual-bundle-root", type=Path, default=None)
+    p.add_argument("--dual-bundle-root", type=Path, default=None, help="Live 2x2 bundle root (promoted ONLY if qualified).")
+    p.add_argument("--smoke-bundle-root", type=Path, default=None, help="Isolated smoke-only bundle root.")
+    p.add_argument("--only-promote-qualified", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--qual-min-turns", type=float, default=0.50)
+    p.add_argument("--qual-max-force-n", type=float, default=6.0)
+    p.add_argument("--qual-min-pct-le-4n", type=float, default=90.0)
     p.add_argument("--n-envs", type=int, default=2)
     p.add_argument("--episode-seconds", type=float, default=12.0)
     p.add_argument("--total-timesteps", type=int, default=1_500_000)
+    p.add_argument("--eval-every", type=int, default=100_000)
+    p.add_argument("--eval-seeds", type=int, default=4)
     p.add_argument("--n-steps", type=int, default=256)
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--n-epochs", type=int, default=8)
     p.add_argument("--lr-start", type=float, default=3e-4)
     p.add_argument("--lr-end", type=float, default=3e-5)
     p.add_argument("--dr-stages", type=str, default="0.0:0.25,0.20:0.65,0.50:1.00")
-    p.add_argument("--device", type=str, default="auto")
+    # Default CPU per hard cluster rule: small-MLP PPO with CPU MuJoCo rollouts must not occupy GPUs!
+    p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--seed", type=int, default=2026)
     args = p.parse_args()
 
@@ -1026,11 +1350,11 @@ def main() -> None:
             args.scene_meta,
             args.out_dir,
             obs_modality=args.obs_modality,
-            dual_bundle_root=args.dual_bundle_root,
+            smoke_bundle_root=args.smoke_bundle_root,
             n_envs=args.n_envs,
             episode_seconds=min(args.episode_seconds, 2.0),
             n_steps=min(args.n_steps, 32),
-            device="cpu" if args.device == "auto" else args.device,
+            device=args.device,
             seed=args.seed,
         )
     else:

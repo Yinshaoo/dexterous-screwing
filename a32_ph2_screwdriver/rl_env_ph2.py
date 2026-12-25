@@ -41,13 +41,30 @@ from a32_ph2_screwdriver.scene_ph2 import (
     TOOL_DR_RANGES,
     ToolGeometrySpec,
 )
-from a32_ph2_screwdriver.tactile_proxy import (
-    OBS_MODALITY_NO_TACTILE,
-    OBS_MODALITY_WITH_TACTILE,
-    TACTILE_PROXY_DIM,
-    TactileProxyCalibrationDR,
-    validate_obs_modality,
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    TACTILE_FEATURE_DIM,
+    TactileDRParams,
+    TactileLatencyBuffer,
+    TactileProxyConfig,
+    VALID_MODALITIES,
+    apply_tactile_dr,
+    assemble_actor_observation,
+    sample_tactile_dr_params,
+    tactile_feature_dim_for_modality,
 )
+
+# Backwards-compatible aliases within package
+OBS_MODALITY_NO_TACTILE = MODALITY_NO_TACTILE
+OBS_MODALITY_WITH_TACTILE = MODALITY_WITH_TACTILE
+VALID_OBS_MODALITIES = VALID_MODALITIES
+TACTILE_FULL_SCALE_N: float = 4.0
+
+
+def validate_obs_modality(obs_modality: str) -> str:
+    tactile_feature_dim_for_modality(obs_modality)
+    return str(obs_modality)
 
 
 ACT_DIM: int = 20
@@ -69,9 +86,9 @@ CONTACT_LOSS_ABORT_STEPS: int = 12     # 0.24 s without hand-tool or bit-slot co
 
 
 def obs_dims_for_modality(obs_modality: str = OBS_MODALITY_NO_TACTILE) -> tuple[int, int, int]:
-    """Return `(policy_obs_dim, priv_obs_dim, critic_obs_dim)` for `no_tactile` (152/56/208) or `with_tactile` (176/56/232)."""
-    mod = validate_obs_modality(obs_modality)
-    policy_dim = POLICY_PROPRIO_DIM + (TACTILE_PROXY_DIM if mod == OBS_MODALITY_WITH_TACTILE else 0)
+    """Return `(policy_obs_dim, priv_obs_dim, critic_obs_dim)` for `no_tactile` (152/56/208) or `with_tactile` (188/56/244)."""
+    t_dim = tactile_feature_dim_for_modality(obs_modality)
+    policy_dim = POLICY_PROPRIO_DIM + t_dim
     return policy_dim, PRIV_OBS_DIM, policy_dim + PRIV_OBS_DIM
 
 
@@ -192,6 +209,33 @@ class PH2RewardTracker:
     ) -> tuple[float, bool, bool, str]:
         """Return `(reward, terminated, succeeded, status_reason)`."""
         forces = np.asarray(peak_finger_forces_n, dtype=np.float64).reshape(5)
+        a_cur = np.asarray(act20, dtype=np.float64).reshape(ACT_DIM)
+        a_prev = np.asarray(prev_act20, dtype=np.float64).reshape(ACT_DIM)
+        a_pprev = np.asarray(prev_prev_act20, dtype=np.float64).reshape(ACT_DIM)
+        scalars_ok = all(
+            math.isfinite(float(x))
+            for x in (
+                screw_turns,
+                supported_forward_turns,
+                tool_tilt_deg,
+                tip_xy_err_mm,
+                tip_z_lift_mm,
+                remaining_frac,
+            )
+        ) and (thumb_opp_cos is None or math.isfinite(float(thumb_opp_cos)))
+        inputs_finite = (
+            bool(all_finite)
+            and scalars_ok
+            and bool(np.isfinite(forces).all())
+            and bool(np.isfinite(a_cur).all())
+            and bool(np.isfinite(a_prev).all())
+            and bool(np.isfinite(a_pprev).all())
+        )
+        if not inputs_finite:
+            revoked = -(self.earned_pos_reward + 25.0)
+            self.earned_pos_reward = 0.0
+            return float(revoked), True, False, "non_finite"
+
         max_f = float(np.max(forces))
         self.total_steps += 1
         if max_f <= GENTLE_FORCE_LIMIT_N:
@@ -235,8 +279,8 @@ class PH2RewardTracker:
         )
         tilt_pen = 0.03 * max(0.0, float(tool_tilt_deg) - 2.0) + 0.08 * max(0.0, float(tool_tilt_deg) - 8.0)
         tip_pen = 0.25 * max(0.0, float(tip_xy_err_mm) - 0.5) + 0.25 * max(0.0, float(tip_z_lift_mm) - 0.5)
-        da = act20 - prev_act20
-        dda = act20 - 2.0 * prev_act20 + prev_prev_act20
+        da = a_cur - a_prev
+        dda = a_cur - 2.0 * a_prev + a_pprev
         smooth_pen = 0.015 * float(np.dot(da, da)) + 0.008 * float(np.dot(dda, dda))
 
         reward = prog_rew + step_shaping - self.STEP_COST - bwd_pen - force_pen - tilt_pen - tip_pen - smooth_pen
@@ -245,9 +289,7 @@ class PH2RewardTracker:
 
         # 4. Hard safety & failure checks -> 100% progress revocation + deterrent!
         fail_reason: str | None = None
-        if not all_finite:
-            fail_reason = "non_finite"
-        elif max_f > HARD_OVER_FORCE_ABORT_N:
+        if max_f > HARD_OVER_FORCE_ABORT_N:
             fail_reason = f"hard_over_force_{max_f:.1f}N"
         elif self.sustained_over_force_steps >= SUSTAINED_OVER_FORCE_STEPS:
             fail_reason = f"sustained_over_force_{max_f:.1f}N"
@@ -408,7 +450,9 @@ class A32PH2RLEnv:
         self.hi20 = np.minimum(self.sim.hand.limits[:, 1], SDK2_SAFE_UPPER_RAD_20)
 
         self.rng = np.random.default_rng(0)
-        self.tactile_dr = TactileProxyCalibrationDR()
+        self.tactile_cfg = TactileProxyConfig()
+        self.tactile_dr_params = TactileDRParams.nominal()
+        self.tactile_buf = TactileLatencyBuffer(max_delay_steps=8)
         self.reward_tracker = PH2RewardTracker()
 
         self.steps = 0
@@ -542,14 +586,34 @@ class A32PH2RLEnv:
             blend_alpha=blend_alpha,
         )
         if self.obs_modality == OBS_MODALITY_WITH_TACTILE:
-            tac24 = self.tactile_dr.observe(
-                np.asarray(raw["touch_slot_normal_n"], dtype=np.float64),
-                np.asarray(raw["touch_slot_shear_n"], dtype=np.float64),
-                self.rng,
+            raw_f_norm = np.clip(
+                np.asarray(raw["touch_slot_normal_n"], dtype=np.float64) / TACTILE_FULL_SCALE_N,
+                0.0,
+                1.0,
             )
-            actor_obs = np.concatenate([proprio, tac24])
+            raw_uv = np.asarray(raw.get("touch_slot_centroid_uv", np.zeros((6, 2))), dtype=np.float64).reshape(6, 2)
+            t_frame = apply_tactile_dr(
+                raw_f_norm,
+                dr_params=self.tactile_dr_params,
+                config=self.tactile_cfg,
+                raw_centroid_uv=raw_uv,
+                elapsed_s=float(self.steps) * self.dt,
+                latency_buffer=self.tactile_buf,
+                rng=self.rng,
+            )
+            actor_obs = assemble_actor_observation(
+                proprio,
+                t_frame,
+                modality=OBS_MODALITY_WITH_TACTILE,
+                expected_proprio_dim=POLICY_PROPRIO_DIM,
+            )
         else:
-            actor_obs = proprio
+            actor_obs = assemble_actor_observation(
+                proprio,
+                None,
+                modality=OBS_MODALITY_NO_TACTILE,
+                expected_proprio_dim=POLICY_PROPRIO_DIM,
+            )
 
         priv = self._priv_obs(raw, active_push)
         full = np.concatenate([actor_obs, priv])
@@ -572,7 +636,7 @@ class A32PH2RLEnv:
             self.eval_bucket = str(eval_bucket)
 
         self.geom_spec, self.phys_dr = sample_tool_dr(self.rng, self.dr_level, eval_bucket=self.eval_bucket)
-        self.sim.reset(geom_spec=self.geom_spec, disable_bit_contacts=self.disable_bit_contacts)
+        self.sim.reset(apply_geometry=False)
         clear_info = self.sim.apply_tool_geometry_and_physics(
             self.geom_spec,
             handle_mu=self.phys_dr["handle_mu"],
@@ -587,7 +651,13 @@ class A32PH2RLEnv:
             mount_offset_xyz_m=self.phys_dr["mount_offset_xyz_m"],
             disable_bit_contacts=self.disable_bit_contacts,
         )
-        tactile_summary = self.tactile_dr.reset(self.rng, self.dr_level) if self.obs_modality == OBS_MODALITY_WITH_TACTILE else {}
+        self.tactile_buf.reset()
+        if self.obs_modality == OBS_MODALITY_WITH_TACTILE:
+            self.tactile_dr_params = sample_tactile_dr_params(self.tactile_cfg, self.rng, dr_scale=self.dr_level)
+            tactile_summary = self.tactile_dr_params.to_dict()
+        else:
+            self.tactile_dr_params = TactileDRParams.nominal()
+            tactile_summary = {}
 
         self.steps = 0
         self.phi = 0.0

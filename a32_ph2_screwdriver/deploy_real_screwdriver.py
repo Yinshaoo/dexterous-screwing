@@ -1,23 +1,26 @@
 """Standalone zero-PyTorch/zero-MuJoCo `SDK 2.0.0` real-robot deployer for `A3.2_v1.2` PH2 screwdriver driving.
 
 Requires ONLY Python 3 + NumPy (zero PyTorch, zero SB3, zero Newton, zero MuJoCo!).
-Supports the full 2x2 policy matrix:
+Supports the full 2x2 policy matrix using the approved shared 36D `a32_knob_sim2real/tactile_proxy.py`:
   - `--hand-side {left,right}` (strict mismatch rejection + right-hand linkage check)
-  - `--obs-modality {no_tactile,with_tactile}` (strict mismatch rejection; `with_tactile` uses SDK 2.0.0
-    `kFunTouchData 0x04` 6-slot skin tactile proxy with `NaN -> 0.0` + `valid_mask=0` sanitization, NEVER `0x212`!)
+  - `--obs-modality {no_tactile,with_tactile}` (strict mismatch rejection; `no_tactile`=152D pure proprioception,
+    `with_tactile`=188D = 152D + 36D SDK 2.0.0 `kFunTouchData 0x04 / touch() / zeroTouch()` skin tactile proxy;
+    strictly NOT `setTouchIqFeed` CAN `0x212`!)
 
 Safety & Hardware Guardrails:
-  - Rejects any non-`A3.2_v1.2` or non-`SDK 2.0.0` bundle, or any bundle with `zero_priv_leakage_diff != 0.0`.
-  - Enforces `rad_to_sdk2_deg(q_cmd_rad, strict=True)` on EVERY 50 Hz tick (`ThumbRoll <= 119.748 deg`,
-    `ThumbFlex <= 99.695 deg`, 4-finger yaw `+/-20.0 deg`, float32 round-trip safe).
-  - Pure-proprioception (+ optional skin tactile) stall/bottom-out detector, drop/grasp-loss detector,
-    smooth cosine startup ramp, safe release posture, and immediate hardware E-stop!
+  - Unconditionally requires `export_manifest.json` + `deploy_config.json` + `actor_policy_weights.npz`.
+  - Rejects any non-`A3.2_v1.2`, non-`SDK 2.0.0`, non-`cw_tighten` (e.g. `ccw_loosen`), `bool`-coerced or `NaN`
+    metadata, non-zero privilege leakage, or `numpy_vs_pytorch_max_err >= 1e-6`.
+  - Enforces `rad_to_sdk2_deg(q_cmd_rad, strict=True)` on EVERY 50 Hz tick.
+  - **Latches safety halt / E-stop immediately** on `drop_detected` or `stall_detected`: stops policy execution and
+    holds safe clamped pose until explicit `reset()`.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
+from collections.abc import Sequence
 import json
 import math
 from pathlib import Path
@@ -37,14 +40,21 @@ from a32_knob_sim2real.sdk_v2 import (
     sdk2_deg_to_rad,
     validate_dual_hand_bundle,
 )
-from a32_ph2_screwdriver.tactile_proxy import (
-    OBS_MODALITY_NO_TACTILE,
-    OBS_MODALITY_WITH_TACTILE,
-    SDK2_TOUCH_SLOT_NUM,
-    TACTILE_PROXY_DIM,
-    VALID_OBS_MODALITIES,
-    sanitize_and_encode_tactile_24,
-    validate_obs_modality,
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    TACTILE_FEATURE_DIM,
+    TOUCH_MODE_FORCE,
+    TOUCH_SLOT_COUNT,
+    TactileContractError,
+    TactileFrame,
+    TactileProxyConfig,
+    TouchSlotReading,
+    VALID_MODALITIES,
+    assemble_actor_observation,
+    decode_sdk2_touch_slots,
+    tactile_contract_check,
+    tactile_feature_dim_for_modality,
 )
 
 
@@ -55,27 +65,66 @@ A32_JOINT_ORDER = A32_URDF_JOINT_ORDER
 
 
 class DeploymentContractError(ValueError):
-    """Raised when a bundle fails A3.2_v1.2, SDK 2.0.0, hand-side, obs-modality, or zero-leakage validation."""
+    """Raised when a bundle fails A3.2_v1.2, SDK 2.0.0, chirality, modality, or zero-leakage validation."""
+
+
+def require_strict_float(val: Any, name: str) -> float:
+    """Reject `bool`, non-numeric, `NaN`, and `Inf` values (eliminates `float(False)==0.0` & `NaN` bypasses)."""
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise DeploymentContractError(f"{name} must be a non-bool finite float, got {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise DeploymentContractError(f"{name} must be finite, got {val!r}")
+    return f
+
+
+def require_strict_int(val: Any, name: str) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise DeploymentContractError(f"{name} must be a non-bool int, got {val!r}")
+    return int(val)
 
 
 class StandalonePH2NumpyActor:
-    """Zero-dependency pure-NumPy MLP Actor (`152D` or `176D` -> `20D`) matching exported PyTorch weights."""
+    """Zero-dependency pure-NumPy MLP Actor (`152D` or `188D` -> `20D`) with strict finiteness validation."""
 
     def __init__(self, weights_npz: Path | str):
         with np.load(weights_npz, allow_pickle=False) as z:
-            self.policy_obs_dim = int(z["policy_obs_dim"])
-            self.act_dim = int(z["act_dim"])
+            self.policy_obs_dim = require_strict_int(int(z["policy_obs_dim"]), "policy_obs_dim")
+            self.act_dim = require_strict_int(int(z["act_dim"]), "act_dim")
             if self.act_dim != ACT_DIM:
                 raise DeploymentContractError(f"Expected act_dim={ACT_DIM}, got {self.act_dim}")
             self.obs_mean = z["obs_mean"].astype(np.float64)
             self.obs_var = z["obs_var"].astype(np.float64)
-            self.obs_eps = float(z["obs_eps"])
-            self.clip_obs = float(z["clip_obs"])
+            self.obs_eps = require_strict_float(float(z["obs_eps"]), "obs_eps")
+            self.clip_obs = require_strict_float(float(z["clip_obs"]), "clip_obs")
             self.w0, self.b0 = z["w0"].astype(np.float32), z["b0"].astype(np.float32)
-            self.ln0_w, self.ln0_b, self.ln0_eps = z["ln0_w"].astype(np.float32), z["ln0_b"].astype(np.float32), float(z["ln0_eps"])
+            self.ln0_w, self.ln0_b = z["ln0_w"].astype(np.float32), z["ln0_b"].astype(np.float32)
+            self.ln0_eps = require_strict_float(float(z["ln0_eps"]), "ln0_eps")
             self.w1, self.b1 = z["w1"].astype(np.float32), z["b1"].astype(np.float32)
-            self.ln1_w, self.ln1_b, self.ln1_eps = z["ln1_w"].astype(np.float32), z["ln1_b"].astype(np.float32), float(z["ln1_eps"])
+            self.ln1_w, self.ln1_b = z["ln1_w"].astype(np.float32), z["ln1_b"].astype(np.float32)
+            self.ln1_eps = require_strict_float(float(z["ln1_eps"]), "ln1_eps")
             self.w_out, self.b_out = z["w_out"].astype(np.float32), z["b_out"].astype(np.float32)
+
+        for name, arr in (
+            ("obs_mean", self.obs_mean),
+            ("obs_var", self.obs_var),
+            ("w0", self.w0),
+            ("b0", self.b0),
+            ("ln0_w", self.ln0_w),
+            ("ln0_b", self.ln0_b),
+            ("w1", self.w1),
+            ("b1", self.b1),
+            ("ln1_w", self.ln1_w),
+            ("ln1_b", self.ln1_b),
+            ("w_out", self.w_out),
+            ("b_out", self.b_out),
+        ):
+            if not np.isfinite(arr).all():
+                raise DeploymentContractError(f"Corrupted Actor weight '{name}' contains non-finite values")
+        if np.any(self.obs_var < 0.0) or self.obs_eps <= 0.0 or self.clip_obs <= 0.0:
+            raise DeploymentContractError("Corrupted Actor obs normalization stats (obs_var < 0 or eps/clip <= 0)")
+        if self.ln0_eps <= 0.0 or self.ln1_eps <= 0.0:
+            raise DeploymentContractError("Corrupted Actor LayerNorm epsilon <= 0")
 
     @staticmethod
     def _layernorm(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> np.ndarray:
@@ -86,10 +135,15 @@ class StandalonePH2NumpyActor:
 
     def __call__(self, actor_obs: np.ndarray) -> np.ndarray:
         x64 = np.asarray(actor_obs, dtype=np.float64).reshape(self.policy_obs_dim)
+        if not np.isfinite(x64).all():
+            raise RuntimeError("WATCHDOG: non-finite Actor observation passed to StandalonePH2NumpyActor")
         x = np.clip((x64 - self.obs_mean) / np.sqrt(self.obs_var + self.obs_eps), -self.clip_obs, self.clip_obs).astype(np.float32)
         h0 = np.tanh(self._layernorm(self.w0 @ x + self.b0, self.ln0_w, self.ln0_b, self.ln0_eps))
         h1 = np.tanh(self._layernorm(self.w1 @ h0 + self.b1, self.ln1_w, self.ln1_b, self.ln1_eps))
-        return np.clip(self.w_out @ h1 + self.b_out, -1.0, 1.0).astype(np.float32)
+        out = np.clip(self.w_out @ h1 + self.b_out, -1.0, 1.0).astype(np.float32)
+        if not np.isfinite(out).all():
+            raise RuntimeError("WATCHDOG: non-finite Actor output produced")
+        return out
 
 
 def _normalize_q20(q20: np.ndarray, lo20: np.ndarray, hi20: np.ndarray) -> np.ndarray:
@@ -151,10 +205,13 @@ def resolve_ph2_bundle_dir(
     """Resolve a single bundle, dual-hand (`left/`+`right/`), or 2x2 matrix bundle root with strict verification."""
     if hand_side not in VALID_HAND_SIDES:
         raise DeploymentContractError(f"Invalid hand_side={hand_side!r}; expected one of {VALID_HAND_SIDES}")
-    mod = validate_obs_modality(obs_modality)
+    try:
+        tactile_feature_dim_for_modality(obs_modality)
+    except TactileContractError as exc:
+        raise DeploymentContractError(str(exc)) from exc
     bdir = Path(bundle_dir)
     if (bdir / "matrix_2x2_manifest.json").is_file():
-        bdir = bdir / mod
+        bdir = bdir / obs_modality
     if (bdir / "dual_hand_manifest.json").is_file():
         manifest = validate_dual_hand_bundle(bdir, require_both_ready=False, expected_screw_direction="cw_tighten")
         entry = manifest["sides"][hand_side]
@@ -163,13 +220,14 @@ def resolve_ph2_bundle_dir(
                 f"Dual-hand bundle {bdir} side '{hand_side}' status={entry['status']!r} ({entry.get('note', '')})"
             )
         bdir = bdir / entry["subdir"]
-    if not (bdir / "deploy_config.json").is_file() or not (bdir / "actor_policy_weights.npz").is_file():
-        raise DeploymentContractError(f"Missing deploy_config.json or actor_policy_weights.npz in {bdir}")
+    for req in ("deploy_config.json", "actor_policy_weights.npz", "export_manifest.json"):
+        if not (bdir / req).is_file():
+            raise DeploymentContractError(f"Missing required bundle artifact '{req}' in {bdir}")
     return bdir
 
 
 class PH2RealHardwareController:
-    """50 Hz `A3.2_v1.2` + `SDK 2.0.0` real-robot screwdriver driving controller (zero sim oracle)."""
+    """50 Hz `A3.2_v1.2` + `SDK 2.0.0` real-robot screwdriver driving controller (latches safety halt on drop/stall)."""
 
     def __init__(
         self,
@@ -187,12 +245,15 @@ class PH2RealHardwareController:
         max_episode_s: float = 12.0,
         require_right_linkage_ack: bool = False,
         ack_right_hand_linkage: bool = False,
+        require_tactile_calibrated: bool = False,
+        tactile_config: TactileProxyConfig | None = None,
     ):
         bdir = resolve_ph2_bundle_dir(bundle_dir, hand_side=hand_side, obs_modality=obs_modality)
         self.bundle_dir = bdir
         self.cfg = json.loads((bdir / "deploy_config.json").read_text())
+        self.export_manifest = json.loads((bdir / "export_manifest.json").read_text())
 
-        # Strict deployment contract verification (ZERO legacy fallback, ZERO mismatch tolerance!).
+        # Strict deployment contract checks (zero legacy fallback, zero NaN/bool/direction bypasses!).
         if self.cfg.get("hand_model") != A3_HAND_MODEL_V12:
             raise DeploymentContractError(
                 f"Legacy hand_model={self.cfg.get('hand_model')!r} forbidden; expected {A3_HAND_MODEL_V12!r}"
@@ -205,29 +266,52 @@ class PH2RealHardwareController:
             raise DeploymentContractError(
                 f"Hand side mismatch: bundle declares hand_side={self.cfg.get('hand_side')!r}, requested {hand_side!r}"
             )
+        if self.cfg.get("screw_direction") != "cw_tighten":
+            raise DeploymentContractError(
+                f"Chirality mismatch: expected screw_direction='cw_tighten', got {self.cfg.get('screw_direction')!r}"
+            )
         if self.cfg.get("obs_modality") != obs_modality:
             raise DeploymentContractError(
                 f"Modality mismatch: bundle declares obs_modality={self.cfg.get('obs_modality')!r}, requested {obs_modality!r}"
             )
-        if float(self.cfg.get("zero_priv_leakage_diff", 1.0)) != 0.0:
+
+        cfg_leak = require_strict_float(self.cfg.get("zero_priv_leakage_diff"), "deploy_config.zero_priv_leakage_diff")
+        em_leak = require_strict_float(self.export_manifest.get("zero_priv_leakage_diff"), "export_manifest.zero_priv_leakage_diff")
+        if cfg_leak != 0.0 or em_leak != 0.0:
             raise DeploymentContractError(
-                f"Bundle failed zero-privilege-leakage check: {self.cfg.get('zero_priv_leakage_diff')}"
+                f"Non-zero privilege leakage rejected: deploy_config={cfg_leak}, export_manifest={em_leak}"
             )
-        exp_manifest_p = bdir / "export_manifest.json"
-        if exp_manifest_p.is_file():
-            em = json.loads(exp_manifest_p.read_text())
-            if float(em.get("zero_priv_leakage_diff", 1.0)) != 0.0:
-                raise DeploymentContractError("export_manifest.json reports non-zero privilege leakage!")
-            if float(em.get("numpy_vs_pytorch_max_err", 1.0)) >= 1e-6:
-                raise DeploymentContractError("export_manifest.json reports numpy_vs_pytorch_max_err >= 1e-6!")
+
+        em_parity = require_strict_float(
+            self.export_manifest.get("numpy_vs_pytorch_max_err"), "export_manifest.numpy_vs_pytorch_max_err"
+        )
+        if not (0.0 <= em_parity < 1e-6):
+            raise DeploymentContractError(f"export_manifest numpy_vs_pytorch_max_err={em_parity!r} must be in [0, 1e-6)")
+        if "numpy_vs_pytorch_max_err" in self.cfg:
+            cfg_parity = require_strict_float(self.cfg["numpy_vs_pytorch_max_err"], "deploy_config.numpy_vs_pytorch_max_err")
+            if not (0.0 <= cfg_parity < 1e-6):
+                raise DeploymentContractError(f"deploy_config numpy_vs_pytorch_max_err={cfg_parity!r} must be in [0, 1e-6)")
 
         self.hand_side = hand_side
         self.obs_modality = obs_modality
-        self.expected_obs_dim = POLICY_PROPRIO_DIM + (TACTILE_PROXY_DIM if obs_modality == OBS_MODALITY_WITH_TACTILE else 0)
-        if int(self.cfg.get("policy_obs_dim", -1)) != self.expected_obs_dim:
-            raise DeploymentContractError(
-                f"policy_obs_dim mismatch: config has {self.cfg.get('policy_obs_dim')}, expected {self.expected_obs_dim}"
+        self.expected_obs_dim = POLICY_PROPRIO_DIM + tactile_feature_dim_for_modality(obs_modality)
+        cfg_pdim = require_strict_int(self.cfg.get("policy_obs_dim"), "deploy_config.policy_obs_dim")
+        if cfg_pdim != self.expected_obs_dim:
+            raise DeploymentContractError(f"policy_obs_dim mismatch: config={cfg_pdim}, expected={self.expected_obs_dim}")
+
+        mod_meta = self.cfg.get("modality_metadata")
+        if not isinstance(mod_meta, dict):
+            raise DeploymentContractError("deploy_config.json missing shared 'modality_metadata' block")
+        try:
+            tactile_contract_check(
+                mod_meta,
+                expected_modality=obs_modality,
+                expected_hand_side=hand_side,
+                actor_obs_dim=self.expected_obs_dim,
+                require_hardware_calibrated=(require_tactile_calibrated and obs_modality == MODALITY_WITH_TACTILE),
             )
+        except TactileContractError as exc:
+            raise DeploymentContractError(str(exc)) from exc
 
         if self.hand_side == "right":
             self.right_hand_linkage_note = self.cfg.get("right_hand_linkage_note", RIGHT_HAND_SDK2_LINKAGE_NOTE)
@@ -245,6 +329,7 @@ class PH2RealHardwareController:
                 f"Weight file policy_obs_dim={self.actor.policy_obs_dim} != expected {self.expected_obs_dim}"
             )
 
+        self.tactile_cfg = tactile_config if tactile_config is not None else TactileProxyConfig(force_full_scale=4.0)
         self.q_home20 = np.asarray(self.cfg["q_home_rad"], dtype=np.float64)
         self.q_open20 = np.asarray(self.cfg["q_open_rad"], dtype=np.float64)
         self.urdf_lo20 = np.asarray(self.cfg["urdf_lower_20"], dtype=np.float64)
@@ -283,6 +368,8 @@ class PH2RealHardwareController:
         self.res20 = np.zeros(ACT_DIM, dtype=np.float64)
         self.prev_act20 = np.zeros(ACT_DIM, dtype=np.float64)
         self.prev_prev_act20 = np.zeros(ACT_DIM, dtype=np.float64)
+        self._prev_tactile_force: np.ndarray | None = None
+        self._prev_tactile_valid: np.ndarray | None = None
         self.phi = 0.0
         self.step_idx = 0
         self.policy_step_idx = 0
@@ -292,13 +379,17 @@ class PH2RealHardwareController:
         self.stall_detected = False
         self.drop_detected = False
         self.estop_active = False
+        self.safety_halt_latched = False
+        self.safety_halt_reason = ""
 
     def reset_sdk2_deg(self, q20_current_deg: np.ndarray | None = None) -> None:
         self.reset(None if q20_current_deg is None else sdk2_deg_to_rad(q20_current_deg))
 
-    def trigger_estop(self) -> np.ndarray:
+    def trigger_estop(self, reason: str = "manual_estop") -> np.ndarray:
         """Immediately latch E-stop and return current safe clamped pose in SDK 2.0.0 degrees."""
         self.estop_active = True
+        self.safety_halt_latched = True
+        self.safety_halt_reason = str(reason)
         return rad_to_sdk2_deg(self._clamp_target20(self.q_cmd20), strict=True)
 
     def safe_release_target_rad(self) -> np.ndarray:
@@ -307,32 +398,50 @@ class PH2RealHardwareController:
     def safe_release_target_sdk2_deg(self) -> np.ndarray:
         return rad_to_sdk2_deg(self.safe_release_target_rad(), strict=True)
 
+    def _decode_tactile(self, touch_slots: Sequence[TouchSlotReading | dict[str, Any]] | TactileFrame | None) -> TactileFrame:
+        if isinstance(touch_slots, TactileFrame):
+            frame = touch_slots
+        elif touch_slots is not None:
+            frame = decode_sdk2_touch_slots(
+                touch_slots,
+                config=self.tactile_cfg,
+                prev_force_norm=self._prev_tactile_force,
+                prev_valid_mask=self._prev_tactile_valid,
+            )
+        else:
+            raise DeploymentContractError(
+                "Missing SDK 2.0.0 kFunTouchData (0x04) TouchSlot stream for obs_modality='with_tactile'"
+            )
+        self._prev_tactile_force = frame.force_norm.astype(np.float64).copy()
+        self._prev_tactile_valid = frame.valid_mask.astype(np.float64).copy()
+        return frame
+
     def step(
         self,
         q20_meas_rad: np.ndarray,
         qd20_meas_rad_s: np.ndarray | None = None,
         *,
-        touch_normal_6: np.ndarray | None = None,
-        touch_shear_6: np.ndarray | None = None,
-        touch_valid_6: np.ndarray | None = None,
+        touch_slots: Sequence[TouchSlotReading | dict[str, Any]] | TactileFrame | None = None,
         apply_slew_clamp: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Run one 50 Hz control tick in radians (pure proprioception + optional 6-slot skin tactile)."""
+        """Run one 50 Hz control tick in radians (latches safe halt immediately on drop/stall/E-stop)."""
         q_meas = np.asarray(q20_meas_rad, dtype=np.float64).reshape(20)
         if not np.isfinite(q_meas).all():
-            self.estop_active = True
+            self.trigger_estop("non_finite_joint_encoder")
             raise RuntimeError("WATCHDOG: non-finite joint encoder reading!")
 
-        if self.estop_active:
+        if self.estop_active or self.safety_halt_latched:
             return self.q_cmd20.copy(), {
-                "mode": "estop_latched",
+                "mode": "estop_latched" if self.estop_active else "safety_halt_latched",
                 "hand_side": self.hand_side,
                 "obs_modality": self.obs_modality,
                 "sdk_version": A3_SDK_VERSION,
                 "step": self.step_idx,
-                "stall_detected": self.stall_detected,
-                "drop_detected": self.drop_detected,
-                "estop_active": True,
+                "stall_detected": bool(self.stall_detected),
+                "drop_detected": bool(self.drop_detected),
+                "estop_active": bool(self.estop_active),
+                "safety_halt_latched": True,
+                "safety_halt_reason": self.safety_halt_reason,
             }
 
         if qd20_meas_rad_s is None:
@@ -342,12 +451,11 @@ class PH2RealHardwareController:
         else:
             qd_meas = np.asarray(qd20_meas_rad_s, dtype=np.float64).reshape(20)
             if not np.isfinite(qd_meas).all():
-                self.estop_active = True
+                self.trigger_estop("non_finite_joint_velocity")
                 raise RuntimeError("WATCHDOG: non-finite joint velocity reading!")
         self._q_prev_meas = q_meas.copy()
         self.q_hist.append(q_meas.copy())
 
-        # Smooth cosine startup ramp from arbitrary initial pose -> q_home20.
         if self.step_idx < self.startup_ramp_steps:
             alpha = 0.5 - 0.5 * math.cos(math.pi * (self.step_idx + 1) / self.startup_ramp_steps)
             q_des = self._clamp_target20((1.0 - alpha) * self._q_init_hw + alpha * self.q_home20)
@@ -367,6 +475,7 @@ class PH2RealHardwareController:
                 "stall_detected": False,
                 "drop_detected": False,
                 "estop_active": False,
+                "safety_halt_latched": False,
             }
 
         if self.blend_steps > 0 and self.policy_step_idx < self.blend_steps:
@@ -389,12 +498,70 @@ class PH2RealHardwareController:
             blend_alpha=blend_alpha,
         )
         tactile_active_slots = 0
-        if self.obs_modality == OBS_MODALITY_WITH_TACTILE:
-            tac24 = sanitize_and_encode_tactile_24(touch_normal_6, touch_shear_6, touch_valid_6)
-            tactile_active_slots = int(np.sum(tac24[12:18] > 0.5))
-            actor_in = np.concatenate([proprio152, tac24])
+        if self.obs_modality == MODALITY_WITH_TACTILE:
+            t_frame = self._decode_tactile(touch_slots)
+            tactile_active_slots = int(np.sum(t_frame.contact_flag > 0.5))
+            actor_in = assemble_actor_observation(
+                proprio152,
+                t_frame,
+                modality=MODALITY_WITH_TACTILE,
+                expected_proprio_dim=POLICY_PROPRIO_DIM,
+            )
         else:
-            actor_in = proprio152
+            if touch_slots is not None:
+                raise DeploymentContractError("Zero-leakage violation: touch_slots passed to obs_modality='no_tactile'")
+            actor_in = assemble_actor_observation(
+                proprio152,
+                None,
+                modality=MODALITY_NO_TACTILE,
+                expected_proprio_dim=POLICY_PROPRIO_DIM,
+            )
+
+        # Pure-proprioception (+ optional tactile) stall & drop monitors evaluated BEFORE issuing new motion!
+        err_rms = float(np.sqrt(np.mean((self.q_cmd20[:16] - q_meas[:16]) ** 2)))
+        self.err_ema = 0.88 * self.err_ema + 0.12 * err_rms
+        if self.policy_step_idx > self.blend_steps + 25:
+            if self.err_ema >= self.stall_err_thresh:
+                self.stall_counter += 1
+            else:
+                self.stall_counter = max(0, self.stall_counter - 1)
+            if self.stall_counter >= self.stall_hold_steps:
+                self.stall_detected = True
+                self.safety_halt_latched = True
+                self.safety_halt_reason = "stall_detected"
+
+            free_air_collapse = self.err_ema < self.drop_err_thresh
+            if self.obs_modality == MODALITY_WITH_TACTILE:
+                free_air_collapse = free_air_collapse and (tactile_active_slots == 0)
+            if free_air_collapse:
+                self.drop_counter += 1
+            else:
+                self.drop_counter = max(0, self.drop_counter - 1)
+            if self.drop_counter >= self.drop_hold_steps:
+                self.drop_detected = True
+                self.estop_active = True
+                self.safety_halt_latched = True
+                self.safety_halt_reason = "drop_detected"
+
+        # Immediately latch halt: NEVER advance actor motion once stall or drop is latched!
+        if self.safety_halt_latched or self.estop_active:
+            self.step_idx += 1
+            return self.q_cmd20.copy(), {
+                "mode": "estop_latched" if self.estop_active else "safety_halt_latched",
+                "hand_side": self.hand_side,
+                "obs_modality": self.obs_modality,
+                "sdk_version": A3_SDK_VERSION,
+                "step": self.step_idx,
+                "policy_step": self.policy_step_idx,
+                "err_rms_rad": round(err_rms, 4),
+                "err_ema_rad": round(self.err_ema, 4),
+                "tactile_active_slots": tactile_active_slots,
+                "stall_detected": bool(self.stall_detected),
+                "drop_detected": bool(self.drop_detected),
+                "estop_active": bool(self.estop_active),
+                "safety_halt_latched": True,
+                "safety_halt_reason": self.safety_halt_reason,
+            }
 
         act20 = self.actor(actor_in).astype(np.float64)
         self.res20 = np.clip(self.res_alpha * self.res20 + self.res_gain * act20, -self.res_max, self.res_max)
@@ -405,29 +572,6 @@ class PH2RealHardwareController:
             q_out = self._clamp_target20(self.q_cmd20 + np.clip(q_des - self.q_cmd20, -dq_max, dq_max))
         else:
             q_out = q_des
-
-        # Pure-proprioception (+ optional tactile) stall/bottom-out and drop/grasp-loss monitors (ZERO sim oracle!).
-        err_rms = float(np.sqrt(np.mean((self.q_cmd20[:16] - q_meas[:16]) ** 2)))
-        self.err_ema = 0.88 * self.err_ema + 0.12 * err_rms
-        if self.policy_step_idx > self.blend_steps + 25:
-            if self.err_ema >= self.stall_err_thresh:
-                self.stall_counter += 1
-            else:
-                self.stall_counter = max(0, self.stall_counter - 1)
-            if self.stall_counter >= self.stall_hold_steps:
-                self.stall_detected = True
-
-            # Drop detector: active 4-finger tracking deflection collapses to free-air (~0) while fingers close past grasp
-            # (or, in `with_tactile`, zero skin tactile slots report contact alongside collapsed tracking deflection).
-            free_air_collapse = self.err_ema < self.drop_err_thresh
-            if self.obs_modality == OBS_MODALITY_WITH_TACTILE and touch_normal_6 is not None:
-                free_air_collapse = free_air_collapse and (tactile_active_slots == 0)
-            if free_air_collapse:
-                self.drop_counter += 1
-            else:
-                self.drop_counter = max(0, self.drop_counter - 1)
-            if self.drop_counter >= self.drop_hold_steps:
-                self.drop_detected = True
 
         self.prev_prev_act20 = self.prev_act20.copy()
         self.prev_act20 = act20.copy()
@@ -447,9 +591,10 @@ class PH2RealHardwareController:
             "err_rms_rad": round(err_rms, 4),
             "err_ema_rad": round(self.err_ema, 4),
             "tactile_active_slots": tactile_active_slots,
-            "stall_detected": bool(self.stall_detected),
-            "drop_detected": bool(self.drop_detected),
+            "stall_detected": False,
+            "drop_detected": False,
             "estop_active": False,
+            "safety_halt_latched": False,
         }
 
     def step_sdk2_deg(
@@ -457,24 +602,36 @@ class PH2RealHardwareController:
         q20_meas_deg: np.ndarray,
         qd20_meas_deg_s: np.ndarray | None = None,
         *,
-        touch_normal_6: np.ndarray | None = None,
-        touch_shear_6: np.ndarray | None = None,
-        touch_valid_6: np.ndarray | None = None,
+        touch_slots: Sequence[TouchSlotReading | dict[str, Any]] | TactileFrame | None = None,
         apply_slew_clamp: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Run one 50 Hz control tick in native `SDK 2.0.0` degree units (`setJointAnglesDeg` ready, strict=True)."""
-        q_rad = sdk2_deg_to_rad(q20_meas_deg)
-        qd_rad_s = None if qd20_meas_deg_s is None else sdk2_deg_to_rad(qd20_meas_deg_s)
+        try:
+            q_rad = sdk2_deg_to_rad(q20_meas_deg)
+            qd_rad_s = None if qd20_meas_deg_s is None else sdk2_deg_to_rad(qd20_meas_deg_s)
+        except Exception:
+            self.trigger_estop("non_finite_sdk2_feedback")
+            raise
         q_cmd_rad, tel = self.step(
             q_rad,
             qd_rad_s,
-            touch_normal_6=touch_normal_6,
-            touch_shear_6=touch_shear_6,
-            touch_valid_6=touch_valid_6,
+            touch_slots=touch_slots,
             apply_slew_clamp=apply_slew_clamp,
         )
         q_cmd_deg = rad_to_sdk2_deg(q_cmd_rad, strict=True)
         return q_cmd_deg, tel
+
+
+def make_synthetic_touch_slots(slot_forces_n: Sequence[float], *, inject_nan_slot: int | None = None) -> list[TouchSlotReading]:
+    """Build 6 valid SDK 2.0.0 `TouchSlotReading` (`mode=1 Force`, 2x2 grid) entries for dry-run / tests."""
+    slots: list[TouchSlotReading] = []
+    for i in range(TOUCH_SLOT_COUNT):
+        f_val = float(slot_forces_n[i])
+        vals = np.full((2, 2), f_val, dtype=np.float64)
+        if inject_nan_slot is not None and i == inject_nan_slot:
+            vals[:] = np.nan
+        slots.append(TouchSlotReading(rows=2, cols=2, mode=TOUCH_MODE_FORCE, valid=True, vals=vals, slot_index=i))
+    return slots
 
 
 def run_dry_run(
@@ -485,7 +642,7 @@ def run_dry_run(
     steps: int = 150,
     ack_right_hand_linkage: bool = False,
 ) -> dict[str, Any]:
-    """Run an offline synthetic 50 Hz SDK 2.0.0 dry-run measuring latency, limit clamping, stall/drop & E-stop."""
+    """Run an offline synthetic 50 Hz SDK 2.0.0 dry-run measuring latency, limit clamping, safe release & E-stop."""
     ctrl = PH2RealHardwareController(
         bundle_dir,
         hand_side=hand_side,
@@ -503,26 +660,22 @@ def run_dry_run(
     last_tel: dict[str, Any] = {}
 
     for k in range(int(steps)):
-        t_normal = np.array([1.8, 1.4, 1.5, 1.2, 0.0, 0.3], dtype=np.float64) if obs_modality == OBS_MODALITY_WITH_TACTILE else None
-        t_shear = np.array([0.4, 0.3, 0.3, 0.2, 0.0, 0.1], dtype=np.float64) if obs_modality == OBS_MODALITY_WITH_TACTILE else None
-        # Inject NaN on slot 4 periodically to exercise NaN -> 0.0 sanitization on dry-run!
-        if t_normal is not None and k % 17 == 0:
-            t_normal[4] = np.nan
-
+        t_slots = (
+            make_synthetic_touch_slots([1.8, 1.4, 1.5, 1.2, 0.0, 0.3], inject_nan_slot=(4 if k % 17 == 0 else None))
+            if obs_modality == MODALITY_WITH_TACTILE
+            else None
+        )
         t0 = time.perf_counter()
         q_cmd_deg, tel = ctrl.step_sdk2_deg(
             rad_to_sdk2_deg(q_meas, strict=False),
-            touch_normal_6=t_normal,
-            touch_shear_6=t_shear,
+            touch_slots=t_slots,
         )
         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
-        # Re-verify strict SDK 2.0.0 round-trip on output degrees!
         _ = rad_to_sdk2_deg(sdk2_deg_to_rad(q_cmd_deg), strict=True)
         max_abs_deg_step = max(max_abs_deg_step, float(np.max(np.abs(q_cmd_deg - prev_deg))))
         prev_deg = q_cmd_deg.copy()
-        # Synthetic compliant plant with mild contact resistance (0.04 rad tracking lag).
         q_target_rad = sdk2_deg_to_rad(q_cmd_deg)
-        q_meas = q_meas + 0.55 * (q_target_rad - q_meas) - 0.015 * np.sign(q_target_rad - q_meas) * (np.abs(q_target_rad - q_meas) > 0.02)
+        q_meas = q_meas + 0.55 * (q_target_rad - q_meas) - 0.018 * np.sign(q_target_rad - q_meas) * (np.abs(q_target_rad - q_meas) > 0.02)
         last_tel = tel
 
     rel_deg = ctrl.safe_release_target_sdk2_deg()
@@ -536,13 +689,14 @@ def run_dry_run(
         "sdk_version": A3_SDK_VERSION,
         "hand_side": hand_side,
         "obs_modality": obs_modality,
+        "tactile_feature_dim": tactile_feature_dim_for_modality(obs_modality),
         "steps": int(steps),
         "mean_latency_ms": round(float(np.mean(lat)), 4),
         "p99_latency_ms": round(float(np.percentile(lat, 99)), 4),
         "max_latency_ms": round(float(np.max(lat)), 4),
         "max_abs_deg_step": round(max_abs_deg_step, 3),
         "safe_release_valid": bool(np.isfinite(rel_deg).all()),
-        "estop_latched_ok": bool(tel_estop["estop_active"] and np.isfinite(estop_deg).all()),
+        "estop_latched_ok": bool(tel_estop["estop_active"] and tel_estop["safety_halt_latched"] and np.isfinite(estop_deg).all()),
         "right_hand_linkage_note": ctrl.right_hand_linkage_note,
         "last_telemetry": last_tel,
     }
@@ -551,11 +705,12 @@ def run_dry_run(
 def main() -> None:
     p = argparse.ArgumentParser(description="Standalone SDK 2.0.0 real-robot PH2 screwdriver deployer.")
     p.add_argument("--hand-side", choices=list(VALID_HAND_SIDES), required=True)
-    p.add_argument("--obs-modality", choices=list(VALID_OBS_MODALITIES), required=True)
+    p.add_argument("--obs-modality", choices=list(VALID_MODALITIES), required=True)
     p.add_argument("--bundle-dir", type=Path, required=True)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--dry-run-steps", type=int, default=150)
     p.add_argument("--ack-right-hand-linkage", action="store_true")
+    p.add_argument("--require-tactile-calibrated", action="store_true")
     args = p.parse_args()
 
     if args.dry_run:
@@ -574,6 +729,7 @@ def main() -> None:
             obs_modality=args.obs_modality,
             require_right_linkage_ack=True,
             ack_right_hand_linkage=args.ack_right_hand_linkage,
+            require_tactile_calibrated=args.require_tactile_calibrated,
         )
         raise SystemExit(
             f"Controller initialized and verified for {ctrl.hand_side}/{ctrl.obs_modality} (SDK {A3_SDK_VERSION}). "

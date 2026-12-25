@@ -165,6 +165,12 @@ class A32PH2ScrewdriverEnv:
         self._body_f_buf = np.zeros((self.model.body_count, 6), dtype=np.float32)
         self.screw_body = mjc_body("screw")
         self.palm_body = mjc_body("palm_link")
+        self.palm_newton_body = int(self.body_mapping[self.palm_body])
+        self.palm_mocap_id = int(model.body_mocapid[self.palm_body])
+        palm_j_hits = np.flatnonzero(self.model.joint_child.numpy() == self.palm_newton_body)
+        if len(palm_j_hits) != 1:
+            raise ValueError(f"Expected 1 Newton root joint for palm_link body {self.palm_newton_body}, found {palm_j_hits}")
+        self.palm_newton_joint = int(palm_j_hits[0])
 
         # Verify gravcomp: hand links == 1.0, screwdriver == 0.0 (full gravity).
         if float(model.body_gravcomp[self.tool_body]) != 0.0:
@@ -326,6 +332,8 @@ class A32PH2ScrewdriverEnv:
         self.nom_body_inertia = m.body_inertia.copy()
         self.nom_body_ipos = m.body_ipos.copy()
         self.nom_body_pos = m.body_pos.copy()
+        self.nom_joint_X_p = self.model.joint_X_p.numpy().copy()
+        self.nom_palm_world_pos = self.nom_joint_X_p[self.palm_newton_joint, :3].astype(np.float64).copy()
         self.nom_dof_frictionloss = m.dof_frictionloss.copy()
         self.nom_dof_damping = m.dof_damping.copy()
         self.nom_act_gainprm = m.actuator_gainprm.copy()
@@ -426,6 +434,16 @@ class A32PH2ScrewdriverEnv:
             "pitch_m": self.pitch,
         }
 
+    def _set_palm_world_pos(self, pos3: np.ndarray) -> None:
+        """Update fixed-root `palm_link` world position across BOTH Newton `joint_X_p` and MuJoCo mocap/body pos."""
+        p = np.asarray(pos3, dtype=np.float64).reshape(3)
+        j_xp = self.nom_joint_X_p.copy()
+        j_xp[self.palm_newton_joint, :3] = p.astype(np.float32)
+        self.model.joint_X_p.assign(j_xp)
+        self.native.body_pos[self.palm_body] = p
+        if self.palm_mocap_id >= 0:
+            self.data.mocap_pos[self.palm_mocap_id] = p
+
     def apply_tool_geometry_and_physics(
         self,
         geom_spec: ToolGeometrySpec,
@@ -512,14 +530,14 @@ class A32PH2ScrewdriverEnv:
             m.actuator_forcerange[ai] = self.nom_act_forcerange[ai] * float(effort_scale)
 
         # 6. Align fixed palm mount Z to scaled handle waist center + random mounting perturbation (Actor is blind!).
+        #    Updates Newton `joint_X_p` AND MuJoCo `body_pos` + `mocap_pos` so `palm_link` ACTUALLY moves in SolverMuJoCo!
         dz_handle = float(geom_spec.handle_center_z_m - self.nom_handle_center_z)
-        # Radial palm backoff scales gently when handle diameter > 1.0x so palm shell never clips oversized handles.
         extra_diam_r = max(0.0, (float(geom_spec.handle_diam_scale) - 1.0) * 0.0185)
-        palm_pos = self.nom_body_pos[self.palm_body].copy()
+        palm_pos = self.nom_palm_world_pos.copy()
         palm_pos[0] += extra_diam_r + float(mount_offset_xyz_m[0])
         palm_pos[1] += float(mount_offset_xyz_m[1])
         palm_pos[2] += dz_handle + float(mount_offset_xyz_m[2])
-        m.body_pos[self.palm_body] = palm_pos
+        self._set_palm_world_pos(palm_pos)
 
         mujoco.mj_setConst(m, d)
         self.solver.reset(self.state_in)
@@ -533,7 +551,6 @@ class A32PH2ScrewdriverEnv:
         q[self.newton_tool_q0 + 3 : self.newton_tool_q0 + 7] = rot_yaw.as_quat()
 
         q_hand = self.initial_command.copy()
-        # Start slightly wider if handle is oversized so convergence takes only a few polish steps.
         if geom_spec.handle_diam_scale > 1.08:
             alpha = min(0.55, (float(geom_spec.handle_diam_scale) - 1.05) * 1.4)
             q_hand = clamp_rad_for_sdk2(
@@ -568,11 +585,14 @@ class A32PH2ScrewdriverEnv:
             if not changed:
                 break
 
-        # Final safety fallback if palm or extreme finger still within 0.2 mm: shift palm +X slightly away from handle.
+        # Final safety fallback if palm or extreme finger still within 0.3 mm: shift palm +X via Newton+mocap sync!
         for _ in range(10):
             if self.min_hand_tool_distance() >= 0.0003:
                 break
-            m.body_pos[self.palm_body, 0] += 0.0025
+            palm_pos[0] += 0.0025
+            self._set_palm_world_pos(palm_pos)
+            newton.eval_fk(self.model, self.state_in.joint_q, self.state_in.joint_qd, self.state_in)
+            self.state_out.assign(self.state_in)
             mujoco.mj_setConst(m, d)
             self.solver._update_mjc_data(self.data, self.model, self.state_in)
             mujoco.mj_forward(m, d)
@@ -588,6 +608,7 @@ class A32PH2ScrewdriverEnv:
         return {
             "min_hand_tool_dist_mm": round(self.min_hand_tool_distance() * 1000.0, 3),
             "min_interfinger_dist_mm": round(self.min_interfinger_distance() * 1000.0, 3),
+            "palm_world_pos_m": [round(float(x), 5) for x in self.data.xpos[self.palm_body]],
             "init_q_hand_rad": q_hand.tolist(),
         }
 
@@ -596,21 +617,25 @@ class A32PH2ScrewdriverEnv:
         *,
         geom_spec: ToolGeometrySpec | None = None,
         disable_bit_contacts: bool = False,
+        apply_geometry: bool = True,
     ) -> dict[str, Any]:
         self.state_in.clear_forces()
         self.state_in.joint_q.assign(self.initial_state_q)
         self.state_in.joint_qd.zero_()
-        newton.eval_fk(self.model, self.state_in.joint_q, self.state_in.joint_qd, self.state_in)
-        self.state_out.assign(self.state_in)
-        self.targets = self.initial_targets.copy()
-        self.command = self.initial_command.copy()
-        self.control.joint_target_q.assign(self.targets)
-        self.solver.reset(self.state_in)
-        self.apply_tool_geometry_and_physics(
-            geom_spec or ToolGeometrySpec(),
-            disable_bit_contacts=disable_bit_contacts,
-        )
-        return self.observe()
+        if apply_geometry:
+            self._set_palm_world_pos(self.nom_palm_world_pos)
+            newton.eval_fk(self.model, self.state_in.joint_q, self.state_in.joint_qd, self.state_in)
+            self.state_out.assign(self.state_in)
+            self.targets = self.initial_targets.copy()
+            self.command = self.initial_command.copy()
+            self.control.joint_target_q.assign(self.targets)
+            self.solver.reset(self.state_in)
+            self.apply_tool_geometry_and_physics(
+                geom_spec or ToolGeometrySpec(),
+                disable_bit_contacts=disable_bit_contacts,
+            )
+            return self.observe()
+        return {}
 
     def _tool_yaw_rad(self) -> float:
         R = self.data.xmat[self.tool_body].reshape(3, 3)
@@ -650,6 +675,7 @@ class A32PH2ScrewdriverEnv:
         peak_finger_f = np.zeros(5, dtype=np.float64)
         peak_touch_norm = np.zeros(6, dtype=np.float64)
         peak_touch_shear = np.zeros(6, dtype=np.float64)
+        last_touch_uv = np.zeros((6, 2), dtype=np.float64)
         slot_impulse = 0.0
         coupled_substeps = 0
         supported_advance = 0.0
@@ -657,29 +683,33 @@ class A32PH2ScrewdriverEnv:
 
         fx_ext, fy_ext = float(external_tool_xy_force_n[0]), float(external_tool_xy_force_n[1])
         has_ext_xy = (fx_ext != 0.0) or (fy_ext != 0.0)
+        has_mech_t = mechanism_test_torque_nm != 0.0
         for _ in range(self.substeps):
             self.state_in.clear_forces()
-            if has_ext_xy:
-                self._body_f_buf[self.tool_newton_body, 0] = fx_ext
-                self._body_f_buf[self.tool_newton_body, 1] = fy_ext
+            if has_ext_xy or has_mech_t:
+                if has_ext_xy:
+                    self._body_f_buf[self.tool_newton_body, 0] = fx_ext
+                    self._body_f_buf[self.tool_newton_body, 1] = fy_ext
+                if has_mech_t:
+                    self._body_f_buf[self.tool_newton_body, 5] = -float(mechanism_test_torque_nm)
                 self.state_in.body_f.assign(self._body_f_buf)
                 self._body_f_buf[self.tool_newton_body, 0] = 0.0
                 self._body_f_buf[self.tool_newton_body, 1] = 0.0
-            if mechanism_test_torque_nm != 0.0:
-                self._body_f_buf[self.tool_newton_body, 5] = -float(mechanism_test_torque_nm)
-                self.state_in.body_f.assign(self._body_f_buf)
                 self._body_f_buf[self.tool_newton_body, 5] = 0.0
             self.solver.step(self.state_in, self.state_out, self.control, None, self.sim_dt)
             self.state_in, self.state_out = self.state_out, self.state_in
             self._update_tool_spin()
 
-            hc, bc, hf, bf, torque, _, _, t_norm6, t_shear6 = self._contacts()
+            hc, bc, hf, bf, torque, _, _, t_norm6, t_shear6, t_uv6 = self._contacts()
             max_hand, max_bit = max(max_hand, hc), max(max_bit, bc)
             peak_hand_f = max(peak_hand_f, hf)
             peak_bit_f = max(peak_bit_f, bf)
             peak_finger_f = np.maximum(peak_finger_f, t_norm6[:5])
             peak_touch_norm = np.maximum(peak_touch_norm, t_norm6)
             peak_touch_shear = np.maximum(peak_touch_shear, t_shear6)
+            for si in range(6):
+                if t_norm6[si] > 0.0:
+                    last_touch_uv[si] = t_uv6[si]
             slot_impulse += torque * self.sim_dt
             coupled = hc > 0 and bc > 0
             coupled_substeps += int(coupled)
@@ -699,6 +729,7 @@ class A32PH2ScrewdriverEnv:
             peak_finger_forces_n=peak_finger_f.tolist(),
             touch_slot_normal_n=peak_touch_norm.tolist(),
             touch_slot_shear_n=peak_touch_shear.tolist(),
+            touch_slot_centroid_uv=last_touch_uv.tolist(),
             simultaneous_contact_substep_fraction=coupled_substeps / self.substeps,
             supported_forward_turns=supported_advance,
         )
@@ -714,6 +745,7 @@ class A32PH2ScrewdriverEnv:
         locs: dict[str, np.ndarray] = {}
         touch_norm6 = np.zeros(6, dtype=np.float64)
         touch_shear6 = np.zeros(6, dtype=np.float64)
+        touch_uv_sum = np.zeros((6, 2), dtype=np.float64)
         force = np.zeros(6, dtype=np.float64)
         axis = data.xmat[self.screw_body].reshape(3, 3) @ np.array([0.0, 0.0, -1.0])
 
@@ -735,16 +767,27 @@ class A32PH2ScrewdriverEnv:
                 loads[link] = loads.get(link, 0.0) + f_n
                 locs[link] = locs.get(link, np.zeros(3)) + f_n * con.pos
                 f_idx = self.body_finger_idx[other]
-                slot = f_idx if 0 <= f_idx < 5 else 5  # slot 5 = palm!
+                slot = f_idx if 0 <= f_idx < 5 else 5  # slot 5 = palm_aux
                 touch_norm6[slot] += f_n
                 touch_shear6[slot] += f_s
+                # Express contact position in link-local frame to derive normalized 2D pad centroid (u, v) in [-1, 1].
+                p_local = data.xmat[other].reshape(3, 3).T @ (con.pos - data.xpos[other])
+                scale_m = 0.045 if slot == 5 else 0.018
+                u = float(np.clip(p_local[0] / scale_m, -1.0, 1.0))
+                v = float(np.clip(p_local[2] / scale_m, -1.0, 1.0))
+                touch_uv_sum[slot, 0] += f_n * u
+                touch_uv_sum[slot, 1] += f_n * v
             elif other == self.screw_body:
                 bit_c += 1
                 bit_f += f_n
                 direction = 1.0 if b2 == self.screw_body else -1.0
                 world_f = direction * (con.frame.reshape(3, 3).T @ force[:3])
                 slot_torque += float(np.cross(con.pos - data.xpos[other], world_f) @ axis)
-        return hand_c, bit_c, hand_f, bit_f, slot_torque, loads, locs, touch_norm6, touch_shear6
+        touch_uv6 = np.zeros((6, 2), dtype=np.float64)
+        for si in range(6):
+            if touch_norm6[si] > 1e-9:
+                touch_uv6[si] = np.clip(touch_uv_sum[si] / touch_norm6[si], -1.0, 1.0)
+        return hand_c, bit_c, hand_f, bit_f, slot_torque, loads, locs, touch_norm6, touch_shear6, touch_uv6
 
     def tip_slot_error_m(self) -> np.ndarray:
         data = self.data
@@ -757,7 +800,7 @@ class A32PH2ScrewdriverEnv:
 
     def observe(self) -> dict[str, Any]:
         data = self.data
-        hc, bc, hf, bf, torque, loads, locs, t_norm6, t_shear6 = self._contacts()
+        hc, bc, hf, bf, torque, loads, locs, t_norm6, t_shear6, t_uv6 = self._contacts()
         groups: dict[str, float] = {}
         centers: dict[str, np.ndarray] = {}
         for link, fn in loads.items():
@@ -811,6 +854,7 @@ class A32PH2ScrewdriverEnv:
             "peak_finger_forces_n": t_norm6[:5].tolist(),
             "touch_slot_normal_n": t_norm6.tolist(),
             "touch_slot_shear_n": t_shear6.tolist(),
+            "touch_slot_centroid_uv": t_uv6.tolist(),
             "thumb_opposition_cosine": opposed,
             "numerical_warnings": [int(w.number) for w in data.warning],
             "finite": bool(np.isfinite(data.qpos).all() and np.isfinite(data.qvel).all()),

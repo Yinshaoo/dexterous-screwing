@@ -20,9 +20,13 @@ export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 
+mkdir -p "${OUT_BASE}"
 for SIDE in left right; do
-  "${DATA_ROOT}/platform-migration/env-ae4adf9-mjcf/bin/python" -c \
-    "from pathlib import Path; from a32_ph2_screwdriver.scene_ph2 import build_and_save_v12_scene; build_and_save_v12_scene(Path('${OUT_BASE}/scene_${SIDE}'), hand_side='${SIDE}')"
+  flock "${OUT_BASE}/.scene_${SIDE}.lock" bash -c "
+    set -euo pipefail
+    '${DATA_ROOT}/platform-migration/env-ae4adf9-mjcf/bin/python' -c \
+      \"from pathlib import Path; from a32_ph2_screwdriver.scene_ph2 import build_and_save_v12_scene; build_and_save_v12_scene(Path('${OUT_BASE}/scene_${SIDE}'), hand_side='${SIDE}')\"
+  "
   for MOD in no_tactile with_tactile; do
     "${DATA_ROOT}/envs/rl/bin/python" -u -m a32_ph2_screwdriver.train_ph2_ppo \
       --mode smoke \
@@ -30,7 +34,7 @@ for SIDE in left right; do
       --obs-modality "${MOD}" \
       --scene-meta "${OUT_BASE}/scene_${SIDE}/scene_meta.json" \
       --out-dir "${OUT_BASE}/smoke_${SIDE}_${MOD}" \
-      --dual-bundle-root "${OUT_BASE}/bundles_2x2" \
+      --smoke-bundle-root "${OUT_BASE}/smoke_bundles_2x2" \
       --n-envs 2 \
       --episode-seconds 1.2 \
       --n-steps 24 \

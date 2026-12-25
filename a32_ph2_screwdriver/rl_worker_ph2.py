@@ -16,8 +16,12 @@ import sys
 
 import numpy as np
 
+from a32_knob_sim2real.tactile_proxy import MODALITY_NO_TACTILE, VALID_MODALITIES
 from a32_ph2_screwdriver.rl_env_ph2 import ACT_DIM, A32PH2RLEnv
-from a32_ph2_screwdriver.tactile_proxy import OBS_MODALITY_NO_TACTILE, VALID_OBS_MODALITIES
+
+
+OBS_MODALITY_NO_TACTILE = MODALITY_NO_TACTILE
+VALID_OBS_MODALITIES = VALID_MODALITIES
 
 
 IPC_MAGIC: int = 0xAC

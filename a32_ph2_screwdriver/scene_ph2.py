@@ -21,7 +21,9 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 import xml.etree.ElementTree as ET
 
@@ -50,7 +52,10 @@ from a32_knob_sim2real.sdk_v2 import (
     clamp_rad_for_sdk2,
     rad_to_sdk2_deg,
 )
-from a32_ph2_screwdriver.tactile_proxy import TACTILE_CONTRACT_METADATA
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_WITH_TACTILE,
+    build_modality_metadata,
+)
 
 try:
     import mujoco
@@ -684,7 +689,11 @@ def build_ph2_scene(
         "hand_position_m": np.asarray(hand_pos, dtype=float).tolist(),
         "hand_quaternion_wxyz": quat(hand_rot).tolist(),
         "tool_geometry": geom_spec.to_dict(),
-        "tactile_contract": TACTILE_CONTRACT_METADATA,
+        "tactile_contract": build_modality_metadata(
+            MODALITY_WITH_TACTILE,
+            proprio_obs_dim=152,
+            hand_side=hand.side,
+        ),
         "physics": cfg,
     }
     if hand.side == "right":
@@ -744,7 +753,7 @@ def fit_overhead_grasp(
     geom_spec = tool_geom or ToolGeometrySpec()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    tmp_xml = output_dir / f"_tmp_fit_{hand.side}.xml"
+    tmp_xml = output_dir / f"_tmp_fit_{hand.side}_{os.getpid()}.xml"
 
     sign = 1.0 if hand.side == "left" else -1.0
     tool_z0 = float(DEFAULT_PHYSICS["screw_z_origin_m"]) + float(DEFAULT_PHYSICS["tool_seated_offset_m"])
@@ -955,8 +964,9 @@ def build_and_save_v12_scene(
     rot = Rotation.from_quat(np.asarray(grasp["mount_quaternion_wxyz"], dtype=np.float64)[[1, 2, 3, 0]])
 
     scene_xml = out / f"a32_v12_ph2_{hand.side}.xml"
+    tmp_scene_xml = out / f".a32_v12_ph2_{hand.side}.{os.getpid()}.tmp.xml"
     meta = build_ph2_scene(
-        scene_xml,
+        tmp_scene_xml,
         hand=hand,
         hand_pos=pos,
         hand_rot=rot,
@@ -964,6 +974,9 @@ def build_and_save_v12_scene(
         disable_screw_contacts=disable_screw_contacts,
         data_root=data_root,
     )
+    os.replace(tmp_scene_xml, scene_xml)
+    meta["scene_xml"] = str(scene_xml)
+    meta["scene_sha256"] = sha256(scene_xml)
     meta["q_home_rad"] = grasp["joint_position_rad"]
     meta["q_open_rad"] = grasp["open_clear_q_rad"]
     meta["grasp_audit"] = {
@@ -975,7 +988,17 @@ def build_and_save_v12_scene(
     meta["belly_zones"] = grasp["belly_zones"]
 
     meta_path = out / "scene_meta.json"
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    fd, tmp_meta = tempfile.mkstemp(prefix=".scene_meta.", suffix=".tmp", dir=str(out))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(meta, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_meta, meta_path)
+    except BaseException:
+        if os.path.exists(tmp_meta):
+            os.unlink(tmp_meta)
+        raise
     return scene_xml, meta_path, meta
 
 
