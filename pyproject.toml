@@ -18,4 +18,4 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["a32_knob_sim2real*", "a32_multi_knob*", "a32_knob_board*", "a32_ph2_screwdriver*", "a32_screwdriver_reorient*"]
+include = ["a32_knob_sim2real*", "a32_multi_knob*", "a32_knob_board*", "a32_ph2_screwdriver*", "a32_screwdriver_reorient*", "a32_switch_bank*"]
