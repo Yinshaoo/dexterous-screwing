@@ -21,7 +21,7 @@ Compact single-page index for orientation before reading or modifying code. Alwa
 | Path | Role |
 | :--- | :--- |
 | [`README.md`](../README.md) | Public overview, benchmark table, inline GIF previews, and Release download links |
-| [`pyproject.toml`](../pyproject.toml) | Package metadata and setuptools discovery (`a32_knob_sim2real`, `a32_multi_knob`, `a32_knob_board`, `a32_ph2_screwdriver`) |
+| [`pyproject.toml`](../pyproject.toml) | Package metadata and setuptools discovery (`a32_knob_sim2real`, `a32_multi_knob`, `a32_knob_board`, `a32_ph2_screwdriver`, `a32_screwdriver_reorient`) |
 | [`scripts/repo_guard.py`](../scripts/repo_guard.py) | Zero-dependency hygiene check (secrets/IPs, forbidden files, stale legacy paths, oversize binaries, Markdown links, Python syntax) |
 | [`tests/test_v12_sdk200_dual_hand.py`](../tests/test_v12_sdk200_dual_hand.py) | CPU unit tests for `A3.2_v1.2` left/right symmetry, SDK `2.0.0` rotary limits/stroke kinematics, chirality guard & dual-hand bundle validation |
 | [`tests/test_screwdriver_reorient.py`](../tests/test_screwdriver_reorient.py) | CPU unit tests for Demo 1 PH2 asset provenance, bistable CoM pivot, `a32_ph2_screwdriver` handoff gate, SDK `2.0.0` caps & chirality guard |

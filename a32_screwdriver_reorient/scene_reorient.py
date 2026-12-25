@@ -69,9 +69,19 @@ except ImportError:  # pragma: no cover - optional for pure-NumPy unit tests
 STAGE1_WRIST_JOINTS: tuple[str, ...] = ("wrist_z", "wrist_pitch")
 FINGER_PREFIXES: tuple[str, ...] = ("thumb", "index", "middle", "ring", "little")
 
+# Explicit knuckle-carrier exclusion (ONLY the 5 co-located 2-axis carrier-bridged knuckle pairs,
+# matching `a32_knob_sim2real/scene_sim2real.py`). All finger-to-finger and fingernail collisions remain intact.
+KNUCKLE_CARRIER_EXCLUDES: tuple[tuple[str, str], ...] = (
+    ("palm_link", "thumb_metacarpal_link"),
+    ("palm_link", "index_proximal_phalanx_link"),
+    ("palm_link", "middle_proximal_phalanx_link"),
+    ("palm_link", "ring_proximal_phalanx_link"),
+    ("palm_link", "little_proximal_phalanx_link"),
+)
+
 # CoM DR range spanning the verified 126.09 mm bistable front-bulge resting pivot.
 COM_Z_DR_RANGE_M: tuple[float, float] = (0.115, 0.145)
-STAGE1_LIFT_Z_M: float = 0.185
+STAGE1_LIFT_Z_M: float = 0.250
 STAGE1_PITCH_DELTA_RAD: float = math.radians(36.0)  # 66 deg tabletop approach -> 30 deg operating tilt
 
 # Handoff gate thresholds matching `a32_ph2_screwdriver` operating grasp & `<= 4.0 N` hardware safety.
@@ -105,8 +115,8 @@ DEFAULT_PHYSICS: dict[str, Any] = {
     "stage1_wrist": {
         "joints": list(STAGE1_WRIST_JOINTS),
         "bounds_lo": [-0.020, -0.200],  # wrist_z (m), wrist_pitch (rad); strictly NO wrist_yaw!
-        "bounds_hi": [0.220, 0.800],
-        "rates": [0.18, 1.20],
+        "bounds_hi": [0.280, 0.800],
+        "rates": [0.22, 1.20],
         "kp": [2500.0, 45.0],
         "kd": [100.0, 2.5],
         "effort": [45.0, 6.0],
@@ -115,9 +125,12 @@ DEFAULT_PHYSICS: dict[str, Any] = {
         "lift_z_target_m": STAGE1_LIFT_Z_M,
         "pitch_target_rad": STAGE1_PITCH_DELTA_RAD,
     },
+    "hand_wrist_gravcomp": 1.0,
     "parameter_status": (
         "All PD gains (kp=3.0, kd=0.14), effort caps (0.32 Nm), slew limits (4.5 rad/s), friction coefficients, "
-        "tool mass (65 g nominal), and CoM DR ([115, 145] mm) are explicit simulation assumptions, not factory specs."
+        "tool nominal mass (0.065 kg matching a32_ph2_screwdriver; DR spans 0.055..0.125 kg), CoM DR ([115, 145] mm), "
+        "and hand/wrist gravcomp=1.0 (while screwdriver experiences full -9.81 m/s^2 gravity) are explicit simulation "
+        "assumptions, not factory-calibrated hardware specs."
     ),
 }
 
@@ -173,7 +186,7 @@ def _flat_tool_pose(z_offset_m: float = 0.0) -> tuple[np.ndarray, Rotation]:
     return tool_pos, tool_rot
 
 
-def _operating_tool_pose(blade_tip_z_m: float = 0.080) -> tuple[np.ndarray, Rotation]:
+def _operating_tool_pose(blade_tip_z_m: float = 0.099) -> tuple[np.ndarray, Rotation]:
     """Vertical blade-down PH2 screwdriver matching `a32_ph2_screwdriver` operating axis (local +Z -> world +Z)."""
     return np.array([0.0, 0.0, float(blade_tip_z_m)], dtype=np.float64), Rotation.identity()
 
@@ -290,6 +303,12 @@ def _write_scene_xml(
 
     # Mount `A3.2_v1.2` hand with ALL 24 convex collision hulls and self-collision intact.
     append_hand_mjcf(root, hand, np.asarray(hand_pos, dtype=np.float64), hand_rot)
+    contact_el = root.find("contact")
+    if contact_el is None:
+        contact_el = ET.SubElement(root, "contact")
+    for b1, b2 in KNUCKLE_CARRIER_EXCLUDES:
+        ET.SubElement(contact_el, "exclude", body1=b1, body2=b2)
+
     for g in root.findall(".//geom"):
         if g.get("name", "").startswith("a32_") and g.get("group") == "3":
             g.set("contype", "1")
@@ -298,16 +317,20 @@ def _write_scene_xml(
             g.set("solref", "0.004 1")
             g.set("solimp", "0.95 0.99 0.0002")
 
-    # Optional Stage 1 bounded 2-DoF wrist (wrist_z lift + wrist_pitch; strictly NO wrist_yaw!).
+    # Optional Stage 1 bounded 2-DoF wrist (wrist_z lift + pure horizontal wrist_pitch; strictly NO wrist_yaw!).
     if include_stage1_wrist:
         ws = cfg["stage1_wrist"]
         mount = world.find(f"body[@name='{hand.base}']")
         assert mount is not None
         world.remove(mount)
         origin = mount.attrib.pop("pos")
-        # Local Y-axis of palm in world frame after Rz(-90*sign)*Ry(180-pitch) is [+sign, 0, 0].
+        # Project local Y-axis into horizontal XY plane (`z = 0`) so wrist_pitch has strictly zero world-Z yaw coupling.
         pitch_axis = hand_rot.apply(np.array([0.0, 1.0, 0.0], dtype=np.float64))
-        pitch_axis /= max(float(np.linalg.norm(pitch_axis)), 1e-9)
+        pitch_axis[2] = 0.0
+        pa_norm = float(np.linalg.norm(pitch_axis))
+        if pa_norm < 1e-9:
+            raise ValueError("Degenerate horizontal wrist_pitch axis")
+        pitch_axis /= pa_norm
 
         z_body = ET.SubElement(world, "body", name="wrist_z_support", pos=origin)
         ET.SubElement(
@@ -467,11 +490,14 @@ def _fit_stage_poses(
         urdf_hi20=hand.limits[:, 1],
     )
 
-    # 2. Fit Stage 2 vertical blade-down operating grasp matching `a32_ph2_screwdriver` (blade tip at z=0.080 m -> >=40 mm table clearance!)
-    t2_pos, t2_rot = _operating_tool_pose(blade_tip_z_m=0.080)
+    # 2. Fit Stage 2 vertical blade-down operating grasp matching `a32_ph2_screwdriver`
+    # Derive blade_tip_z directly from Stage 1 lifted palm height (`s1_pos[2] + STAGE1_LIFT_Z_M`) so Stage 1->2
+    # palm_z continuity holds cleanly (< 5 mm) across MuJoCo versions while guaranteeing blade_tip_z >= 60 mm.
+    stage2_blade_tip_z_m = max(0.060, float(s1_pos[2]) + STAGE1_LIFT_Z_M - 0.310)
+    t2_pos, t2_rot = _operating_tool_pose(blade_tip_z_m=stage2_blade_tip_z_m)
     # Keep world yaw consistent with Stage 1 (Rz(-90*sign)) so wrist_yaw == 0.0 deg across the entire Stage 1 -> Stage 2 lift!
     rot2_0 = Rotation.from_euler("z", np.deg2rad(-90.0 * sign)) * Rotation.from_euler("y", np.deg2rad(180.0 - 30.0))
-    pos2_0 = np.array([0.0, 0.0, 0.080 + 0.146]) - rot2_0.apply(np.array([0.072, -0.005 * sign, 0.145]))
+    pos2_0 = np.array([0.0, 0.0, stage2_blade_tip_z_m + 0.146]) - rot2_0.apply(np.array([0.072, -0.005 * sign, 0.145]))
     _write_scene_xml(tmp_xml, hand, ph2_info, hand_pos=pos2_0, hand_rot=rot2_0, tool_pos=t2_pos, tool_rot=t2_rot, include_stage1_wrist=False, cfg=cfg)
 
     m2 = mujoco.MjModel.from_xml_path(str(tmp_xml))
@@ -487,11 +513,11 @@ def _fit_stage_poses(
     # Rotate operating azimuths by -90*sign around world Z so targets align with Stage 1 palm orientation (zero yaw!).
     az_base = math.radians(-90.0 * sign)
     specs2 = (
-        (0.080 + 0.174, az_base + math.radians(180.0), 0.0005),
-        (0.080 + 0.137, az_base + math.radians(-48.0 * sign), 0.0005),
-        (0.080 + 0.134, az_base + math.radians(0.0), 0.0005),
-        (0.080 + 0.142, az_base + math.radians(+48.0 * sign), 0.0005),
-        (0.080 + 0.152, az_base + math.radians(+80.0 * sign), 0.0080),
+        (stage2_blade_tip_z_m + 0.174, az_base + math.radians(180.0), 0.0005),
+        (stage2_blade_tip_z_m + 0.137, az_base + math.radians(-48.0 * sign), 0.0005),
+        (stage2_blade_tip_z_m + 0.134, az_base + math.radians(0.0), 0.0005),
+        (stage2_blade_tip_z_m + 0.142, az_base + math.radians(+48.0 * sign), 0.0005),
+        (stage2_blade_tip_z_m + 0.152, az_base + math.radians(+80.0 * sign), 0.0080),
     )
     t_pts2, t_nrms2 = [], []
     for hz, az, gap in specs2:
@@ -627,6 +653,7 @@ def build_reorient_scene(
         "include_stage1_wrist": include_stage1_wrist,
         "wrist_joints": list(STAGE1_WRIST_JOINTS) if include_stage1_wrist else [],
         "wrist_yaw_present": False,
+        "knuckle_carrier_excludes": [list(p) for p in KNUCKLE_CARRIER_EXCLUDES],
         "ph2_manifest_sha256": ph2_info["manifest_sha256"],
         "hand_pos_m": np.asarray(hand_pos, dtype=np.float64).tolist(),
         "hand_quat_wxyz": quat(hand_rot).tolist(),
@@ -660,18 +687,26 @@ def evaluate_handoff_to_ph2(
     contact_z_tool_m: np.ndarray | None,
     q20_cmd_rad: np.ndarray,
     hand_side: str,
+    source_side: str | None = None,
+    is_mirrored_copy: bool = False,
+    source_screw_direction: str = "cw_tighten",
+    target_screw_direction: str = "cw_tighten",
     require_contact: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate quantitative handoff readiness into `a32_ph2_screwdriver` operating grasp."""
+    """Evaluate quantitative handoff readiness into `a32_ph2_screwdriver` operating grasp.
+
+    `contact_z_tool_m` must contain ONLY distal belly-pad contact Z heights in tool frame (never palm/dorsal contacts).
+    """
     if hand_side not in VALID_HAND_SIDES:
         raise ValueError(f"Invalid hand_side={hand_side!r}")
-    # Enforce chirality contract explicitly: never allow mirror fabrication for right-hand CW handoff.
+    src_side = hand_side if source_side is None else source_side
+    # Enforce chirality contract using caller-provided policy provenance (never a self-pass no-op).
     assert_no_chiral_mirror_fabrication(
-        source_side=hand_side,
+        source_side=src_side,
         target_side=hand_side,
-        source_screw_direction="cw_tighten",
-        target_screw_direction="cw_tighten",
-        is_mirrored_copy=False,
+        source_screw_direction=source_screw_direction,
+        target_screw_direction=target_screw_direction,
+        is_mirrored_copy=is_mirrored_copy,
     )
 
     q_wxyz = np.asarray(tool_quat_wxyz, dtype=np.float64).reshape(4)
@@ -811,6 +846,7 @@ class ReorientPhysicsEnv:
         self.native, self.data = self.solver.mj_model, self.solver.mj_data
         self.initial_state_q = self.state_in.joint_q.numpy().copy()
         self.initial_targets = self.model.joint_target_q.numpy().copy()
+        self.pads_local, self.pad_normals_local = pad_frames(self.hand)
         self._resolve_and_verify()
         self._snapshot_nominal_model()
         self.reset()
@@ -857,6 +893,15 @@ class ReorientPhysicsEnv:
         self.native_hand_dof = m.jnt_dofadr[self.native_hand_joints]
         self.native_wrist_joints = driven_joints[20:]
         self.native_wrist_q = m.jnt_qposadr[self.native_wrist_joints]
+
+        self.wrist_pitch_axis_z: float | None = None
+        if self.include_stage1_wrist:
+            wp_jid = int(self.native_wrist_joints[1])
+            self.wrist_pitch_axis_z = float(m.jnt_axis[wp_jid, 2])
+            if abs(self.wrist_pitch_axis_z) >= 1e-9:
+                raise ValueError(
+                    f"wrist_pitch axis has non-zero world-Z yaw component: {m.jnt_axis[wp_jid].tolist()}"
+                )
 
         expected_nu = 22 if self.include_stage1_wrist else 20
         allowed = set(driven_joints.tolist())
@@ -936,8 +981,10 @@ class ReorientPhysicsEnv:
             "include_stage1_wrist": self.include_stage1_wrist,
             "nu": int(m.nu),
             "wrist_yaw_present": False,
+            "wrist_pitch_axis_z": self.wrist_pitch_axis_z,
             "hand_collision_hulls": len(self.hand_collision_geoms),
             "tool_collision_hulls": len(self.tool_geoms),
+            "knuckle_carrier_excludes": [list(p) for p in KNUCKLE_CARRIER_EXCLUDES],
             "active_welds": int(sum(int(m.eq_active0[i]) != 0 for i in range(m.neq))),
             "max_abs_geom_gap": float(np.max(np.abs(m.geom_gap))),
         }
@@ -1063,13 +1110,14 @@ class ReorientPhysicsEnv:
         blade_tip_world = tool_pos + rot_t.apply(np.array([0.0, 0.0, 0.0014]))
         handle_butt_world = tool_pos + rot_t.apply(np.array([0.0, 0.0, 0.205]))
 
-        # Contact accounting
+        # Contact accounting (separate belly-pad-only contact Z heights from all hand-tool contacts!)
         hand_tool_contacts = 0
         hand_table_contacts = 0
         tool_table_contacts = 0
         finger_forces = np.zeros(5, dtype=np.float64)
         belly_mask = np.zeros(5, dtype=bool)
-        contact_z_tool_list: list[float] = []
+        belly_pad_z_tool_list: list[float] = []
+        all_contact_z_tool_list: list[float] = []
         cf = np.zeros(6, dtype=np.float64)
 
         for ci in range(int(d.ncon)):
@@ -1081,6 +1129,8 @@ class ReorientPhysicsEnv:
                 f_mag = float(np.linalg.norm(cf[:3]))
                 hb = b1 if b1 in self.hand_bodies else b2
                 fi = self.body_finger_idx[hb]
+                p_tool_local = rot_t.inv().apply(con.pos - tool_pos)
+                all_contact_z_tool_list.append(float(p_tool_local[2]))
                 if fi >= 0:
                     finger_forces[fi] += f_mag
                     # Check belly pad zone for distal phalanx
@@ -1090,8 +1140,7 @@ class ReorientPhysicsEnv:
                         zone = self.belly_zones[self.hand.fingers[fi]]
                         if p_local[0] <= zone["x_max_m"] and zone["y_min_m"] <= p_local[1] <= zone["y_max_m"]:
                             belly_mask[fi] = True
-                p_tool_local = rot_t.inv().apply(con.pos - tool_pos)
-                contact_z_tool_list.append(float(p_tool_local[2]))
+                            belly_pad_z_tool_list.append(float(p_tool_local[2]))
             elif (b1 in self.hand_bodies and b2 == 0) or (b2 in self.hand_bodies and b1 == 0):
                 hand_table_contacts += 1
             elif (b1 == self.tool_body and b2 == 0) or (b2 == self.tool_body and b1 == 0):
@@ -1100,19 +1149,33 @@ class ReorientPhysicsEnv:
         q_hand = d.qpos[self.native_hand_q].copy()
         finite_ok = bool(np.isfinite(d.qpos).all() and np.isfinite(d.qvel).all() and np.isfinite(d.qacc).all())
 
-        # Kinetic + potential energy of screwdriver (sanity check for numerical blow-up)
+        # True CoM kinetic energy of screwdriver using MuJoCo spatial velocity `d.cvel` at CoM (`xipos`)
+        mujoco.mj_comVel(m, d)
         mass_t = float(m.body_mass[self.tool_body])
-        ke_t = 0.5 * mass_t * float(np.dot(tool_lin_vel, tool_lin_vel)) + 0.5 * float(np.dot(tool_ang_vel, m.body_inertia[self.tool_body] * tool_ang_vel))
+        cvel_t = d.cvel[self.tool_body]  # [omega_world(3), v_com_world(3)]
+        omega_w = cvel_t[:3]
+        v_com_w = cvel_t[3:]
+        R_i = d.ximat[self.tool_body].reshape(3, 3)
+        omega_i = R_i.T @ omega_w
+        ke_t = 0.5 * mass_t * float(np.dot(v_com_w, v_com_w)) + 0.5 * float(np.dot(omega_i, m.body_inertia[self.tool_body] * omega_i))
+
+        # Distal belly-pad world positions (for Stage 1 lift clearance & Stage 2 handoff telemetry)
+        pad_world_m = np.array(
+            [d.xpos[int(self.finger_body_ids[i])] + d.xmat[int(self.finger_body_ids[i])].reshape(3, 3) @ self.pads_local[i] for i in range(5)],
+            dtype=np.float64,
+        )
 
         return {
             "time_s": float(self.time_s),
             "q_hand_rad": q_hand,
             "q_hand_cmd_rad": self.current_hand_cmd.copy(),
             "wrist_q": d.qpos[self.native_wrist_q].copy() if self.include_stage1_wrist else np.empty(0, dtype=np.float64),
+            "palm_pos_m": d.xpos[self.base_body].copy(),
+            "pad_world_m": pad_world_m,
             "tool_pos_m": tool_pos,
             "tool_quat_wxyz": tool_quat,
-            "tool_lin_vel_mps": tool_lin_vel,
-            "tool_ang_vel_rps": tool_ang_vel,
+            "tool_lin_vel_mps": v_com_w.copy(),
+            "tool_ang_vel_rps": omega_w.copy(),
             "tool_com_z_actual_m": float(m.body_ipos[self.tool_body, 2]),
             "horiz_tilt_deg": float(horiz_tilt_deg),
             "blade_tip_z_m": float(blade_tip_world[2]),
@@ -1122,7 +1185,8 @@ class ReorientPhysicsEnv:
             "tool_table_contacts": tool_table_contacts,
             "finger_forces_n": finger_forces,
             "belly_pad_contact_mask": belly_mask,
-            "contact_z_tool_m": np.asarray(contact_z_tool_list, dtype=np.float64),
+            "belly_pad_contact_z_tool_m": np.asarray(belly_pad_z_tool_list, dtype=np.float64),
+            "contact_z_tool_m": np.asarray(all_contact_z_tool_list, dtype=np.float64),
             "tool_kinetic_energy_j": float(ke_t),
             "all_finite": finite_ok,
         }

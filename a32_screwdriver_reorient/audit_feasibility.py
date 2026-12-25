@@ -1,17 +1,14 @@
 """CPU-only static geometry, workspace, SDK 2.0.0, and hygiene audit for PH2 screwdriver pickup + in-hand reorientation.
 
-Standalone zero-`robot_sim`-dependency audit covering:
+Reuses `a32_knob_sim2real.{hand_v12,sdk_v2}` and `scripts.repo_guard.scan_text_content` (zero duplication,
+zero `robot_sim` dependency) to verify:
   1. PH2 Phillips screwdriver CAD provenance (SHA-256), dimensions, inertia, and bistable flat-table resting equilibria.
   2. Official `A3.2_v1.2` left + right URDF asset checks (21 links, 20 revolute joints, 24 convex hulls/hand),
      exact palm-XZ mirror symmetry, and `A3 C++ Control SDK 2.0.0` safe rotary limits.
   3. Kinematic workspace reachability, quantitative fixed-wrist vs. wrist-lift clearance proof, and zero-penetration
-     SDK-2.0.0-valid IK verification for Stage 1 (flat tabletop grasp) and Stage 2 (`a32_ph2_screwdriver` operating grasp)
-     on both left and right `A3.2_v1.2` hands.
-  4. Public-safety hygiene check across this package and `docs/demos/screwdriver-inhand-reorient.md`
-     (zero secrets/tokens, zero IPv4 addresses, zero personal home paths, zero legacy repo slugs, zero broken links).
-
-Run with the Newton/MuJoCo CPU environment:
-    python -m a32_screwdriver_reorient.audit_feasibility
+     `rad_to_sdk2_deg(strict=True)`-validated IK for Stage 1 (flat tabletop grasp) and Stage 2 (`a32_ph2_screwdriver`
+     operating grasp) on both left and right `A3.2_v1.2` hands.
+  4. Public-safety hygiene check across this package and `docs/demos/screwdriver-inhand-reorient.md`.
 """
 
 from __future__ import annotations
@@ -19,12 +16,10 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import importlib.util
 import json
 import math
-import os
-import re
 import struct
-import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -33,120 +28,59 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
+from a32_knob_sim2real.hand_v12 import (
+    DEFAULT_DATA_ROOT,
+    DISTAL_FINGER_LINKS,
+    HandAsset,
+    append_hand_mjcf,
+    fmt,
+    load_hand_asset,
+    pad_frames,
+    quat,
+)
+from a32_knob_sim2real.sdk_v2 import (
+    A3_HAND_MODEL_V12,
+    A32_URDF_JOINT_ORDER,
+    SDK2_SAFE_LOWER_RAD_20,
+    SDK2_SAFE_UPPER_RAD_20,
+    rad_to_sdk2_deg,
+)
+
 try:
     import mujoco
-except ImportError:  # pragma: no cover - optional when running hygiene-only on system python
+except ImportError:  # pragma: no cover - optional when running hygiene/asset unit tests
     mujoco = None
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA_ROOT = Path(os.environ.get("DATA_ROOT", "/data/shared/yinsh/dexterous-screwing"))
 
-# Exact 20-channel `a3::Joint` URDF order shared by `A3.2_v1.2` left/right and `SDK 2.0.0`.
-A32_URDF_JOINT_ORDER: tuple[str, ...] = (
-    "thumb_base_rotation_axis1_joint",
-    "thumb_base_rotation_axis2_joint",
-    "thumb_mcp_flexion_extension_joint",
-    "thumb_ip_flexion_extension_joint",
-    "index_mcp_flexion_extension_joint",
-    "index_mcp_abduction_adduction_joint",
-    "index_pip_flexion_extension_joint",
-    "index_dip_flexion_extension_joint",
-    "middle_mcp_flexion_extension_joint",
-    "middle_mcp_abduction_adduction_joint",
-    "middle_pip_flexion_extension_joint",
-    "middle_dip_flexion_extension_joint",
-    "ring_mcp_flexion_extension_joint",
-    "ring_mcp_abduction_adduction_joint",
-    "ring_pip_flexion_extension_joint",
-    "ring_dip_flexion_extension_joint",
-    "little_mcp_flexion_extension_joint",
-    "little_mcp_abduction_adduction_joint",
-    "little_pip_flexion_extension_joint",
-    "little_dip_flexion_extension_joint",
-)
-
-DISTAL_FINGER_LINKS: tuple[str, ...] = (
-    "thumb_distal_phalanx_link",
-    "index_distal_phalanx_link",
-    "middle_distal_phalanx_link",
-    "ring_distal_phalanx_link",
-    "little_distal_phalanx_link",
-)
-
-# Intersection of URDF mechanical limits and `A3 C++ Control SDK 2.0.0` (`src/Stroke.cpp`) rotary caps.
-URDF_YAW_RAD = math.radians(20.0)
-SDK2_SAFE_LOWER_RAD = np.array(
-    [
-        0.0, 0.0, 0.0, 0.0,
-        0.0, -URDF_YAW_RAD, 0.0, 0.0,
-        0.0, -URDF_YAW_RAD, 0.0, 0.0,
-        0.0, -URDF_YAW_RAD, 0.0, 0.0,
-        0.0, -URDF_YAW_RAD, 0.0, 0.0,
-    ],
-    dtype=np.float64,
-)
-SDK2_SAFE_UPPER_RAD = np.array(
-    [
-        2.09, 1.74, math.pi / 2.0, math.pi / 2.0,
-        math.pi / 2.0, URDF_YAW_RAD, math.pi / 2.0, math.pi / 2.0,
-        math.pi / 2.0, URDF_YAW_RAD, math.pi / 2.0, math.pi / 2.0,
-        math.pi / 2.0, URDF_YAW_RAD, math.pi / 2.0, math.pi / 2.0,
-        math.pi / 2.0, URDF_YAW_RAD, math.pi / 2.0, math.pi / 2.0,
-    ],
-    dtype=np.float64,
-)
-
-# Reference PH2 nominal simulation parameters from `a32_ph2_screwdriver/scene_ph2.py`.
+# Reference PH2 nominal simulation parameters matching `a32_ph2_screwdriver/scene_ph2.py`.
 PH2_NOMINAL_MASS_KG = 0.065
 PH2_NOMINAL_COM_LOCAL_M = np.array([0.0, 0.0, 0.1309], dtype=np.float64)
 PH2_NOMINAL_DIAGINERTIA_KG_M2 = np.array([1.55e-4, 1.55e-4, 8.0e-6], dtype=np.float64)
 
-# Public-safety regex checks aligned with repository governance.
-_LEGACY_SLUG = "lyn-" + "bolt-nut"
-_FORBIDDEN_HOST = "Tensei" + "Node1"
-_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("GitHub token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
-    ("API key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
-    ("AWS key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("Private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-    (
-        "Private RFC1918 IP",
-        re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b"),
-    ),
-    (
-        "Public non-loopback IPv4",
-        re.compile(r"\b(?!0\.0\.0\.0\b)(?!127\.0\.0\.1\b)(?:[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.(?:\d{1,3}\.){2}(?:\d{1,3})\b"),
-    ),
-    ("Personal /home/ path", re.compile(r"/home/[a-zA-Z0-9_.-]+/")),
-    ("Personal /Users/ path", re.compile(r"/Users/[a-zA-Z0-9_.-]+/")),
-    ("Private cluster hostname", re.compile(r"\b" + _FORBIDDEN_HOST + r"\b")),
+_KNUCKLE_CARRIER_EXCLUDES: tuple[tuple[str, str], ...] = (
+    ("palm_link", "thumb_metacarpal_link"),
+    ("palm_link", "index_proximal_phalanx_link"),
+    ("palm_link", "middle_proximal_phalanx_link"),
+    ("palm_link", "ring_proximal_phalanx_link"),
+    ("palm_link", "little_proximal_phalanx_link"),
 )
-_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_LEGACY_SLUG = "lyn-" + "bolt-nut"
+
+
+def _load_repo_guard():
+    guard_path = REPO_ROOT / "scripts" / "repo_guard.py"
+    spec = importlib.util.spec_from_file_location("repo_guard", guard_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {guard_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _fmt(values) -> str:
-    return " ".join(f"{float(x):.12g}" for x in values)
-
-
-def _xyz(text: str) -> np.ndarray:
-    return np.fromstring(text, sep=" ")
-
-
-def _quat_wxyz(rot: Rotation) -> np.ndarray:
-    return rot.as_quat()[[3, 0, 1, 2]]
-
-
-def _placement(el: ET.Element | None) -> dict[str, str]:
-    attrs = {} if el is None else el.attrib
-    return {
-        "pos": attrs.get("xyz", "0 0 0"),
-        "quat": _fmt(_quat_wxyz(Rotation.from_euler("xyz", _xyz(attrs.get("rpy", "0 0 0"))))),
-    }
 
 
 def _load_stl_vertices(path: Path) -> np.ndarray:
@@ -169,23 +103,20 @@ def audit_ph2_assets(data_root: Path) -> dict[str, Any]:
         raise FileNotFoundError(f"PH2 manifest not found: {manifest_path}")
     manifest = json.loads(manifest_path.read_text())
 
-    # 1. Verify source CAD files and hashes
     source_audit: dict[str, Any] = {}
     for fname, meta in manifest["provenance"]["files"].items():
         fp = ph2_dir / "source_cad" / fname
         if not fp.is_file():
             raise FileNotFoundError(f"Missing PH2 source file: {fp}")
         actual_sha = _sha256(fp)
-        expected_sha = meta["sha256"]
-        if actual_sha != expected_sha:
-            raise ValueError(f"SHA-256 mismatch for {fname}: expected {expected_sha}, got {actual_sha}")
+        if actual_sha != meta["sha256"]:
+            raise ValueError(f"SHA-256 mismatch for {fname}: expected {meta['sha256']}, got {actual_sha}")
         source_audit[fname] = {
             "bytes": fp.stat().st_size,
             "sha256": actual_sha,
             "sha256_match": True,
         }
 
-    # 2. Verify collision hulls (resolved dynamically under collision/ to avoid stale manifest absolute paths)
     stale_manifest_paths = 0
     collision_counts: dict[str, int] = {}
     for group in ("handle_parts", "blade_parts", "screw_parts"):
@@ -200,12 +131,10 @@ def audit_ph2_assets(data_root: Path) -> dict[str, Any]:
             if _sha256(col_fp) != part["sha256"]:
                 raise ValueError(f"Collision hull SHA-256 mismatch: {col_fp.name}")
 
-    # 3. Extract exact geometry & bistable flat-table resting equilibria
     vh = _load_stl_vertices(ph2_dir / "source_cad" / "ph2_handle.stl")
     vb = _load_stl_vertices(ph2_dir / "source_cad" / "ph2_blade.stl")
     v_all = np.vstack([vb, vh])
 
-    # Handle radial profile landmarks
     def _band_max(verts: np.ndarray, z_lo_mm: float, z_hi_mm: float) -> tuple[float, float, float]:
         z_mm = verts[:, 2] * 1000.0
         sub = verts[(z_mm >= z_lo_mm) & (z_mm <= z_hi_mm)]
@@ -215,10 +144,9 @@ def audit_ph2_assets(data_root: Path) -> dict[str, Any]:
         return r, rx, ry
 
     r_front, rx_front, ry_front = _band_max(vh, 120.0, 132.0)
-    r_waist, rx_waist, ry_waist = _band_max(vh, 145.0, 158.0)
-    r_rear, rx_rear, ry_rear = _band_max(vh, 168.0, 180.0)
+    _, rx_waist, ry_waist = _band_max(vh, 145.0, 158.0)
+    _, rx_rear, ry_rear = _band_max(vh, 168.0, 180.0)
 
-    # Resting contact points on stable flat Y-side (ry < rx)
     zs = v_all[:, 2]
     rys = np.abs(v_all[:, 1])
     tip_sub = zs < 0.015
@@ -238,12 +166,10 @@ def audit_ph2_assets(data_root: Path) -> dict[str, Any]:
 
     tilt_nose_down_deg = math.degrees(math.atan2(r_front_y_mm - r_tip_mm, z_front_mm - z_tip_mm))
     tilt_handle_flat_deg = math.degrees(math.atan2(r_rear_y_mm - r_front_y_mm, z_rear_mm - z_front_mm))
-    # Blade tip elevation above table when resting on front+rear handle bulges (CoM behind z_front_mm)
     tip_hover_mm = r_front_y_mm + (0.0 - z_front_mm) * math.tan(math.radians(tilt_handle_flat_deg)) - r_tip_mm
 
-    # Inertia physicality sanity (triangle inequality Ixx + Iyy >= Izz, positive definite)
     ixx, iyy, izz = [float(x) for x in PH2_NOMINAL_DIAGINERTIA_KG_M2]
-    inertia_valid = (ixx > 0.0 and iyy > 0.0 and izz > 0.0 and (ixx + iyy >= izz) and (ixx + izz >= iyy))
+    inertia_valid = ixx > 0.0 and iyy > 0.0 and izz > 0.0 and (ixx + iyy >= izz) and (ixx + izz >= iyy)
     if not inertia_valid:
         raise ValueError(f"Non-physical PH2 diagonal inertia: {PH2_NOMINAL_DIAGINERTIA_KG_M2}")
 
@@ -284,98 +210,47 @@ def audit_ph2_assets(data_root: Path) -> dict[str, Any]:
 
 
 def _build_hand_tool_mujoco(
-    urdf_path: Path,
+    hand: HandAsset,
     ph2_dir: Path,
     tool_pos: np.ndarray,
     tool_rot: Rotation,
     hand_pos: np.ndarray,
     hand_rot: Rotation,
 ) -> tuple[Any, Any, np.ndarray, np.ndarray]:
+    """Assemble lightweight MuJoCo audit model reusing `hand_v12.append_hand_mjcf` and `hand_v12.pad_frames`."""
     if mujoco is None:
         raise RuntimeError("MuJoCo is required for kinematic/IK workspace audit.")
-    urdf = ET.parse(urdf_path).getroot()
     manifest = json.loads((ph2_dir / "manifest.json").read_text())
 
-    root = ET.Element("mujoco", model="a32_ph2_reorient_audit")
+    root = ET.Element("mujoco", model=f"a32_ph2_reorient_audit_{hand.side}")
     ET.SubElement(root, "compiler", angle="radian", autolimits="true")
     asset = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
-    contact = ET.SubElement(root, "contact")
-
     ET.SubElement(world, "geom", name="table", type="plane", pos="0 0 0", size="0.8 0.8 0.01", contype="4", conaffinity="3")
 
-    tb = ET.SubElement(world, "body", name="screwdriver", pos=_fmt(tool_pos), quat=_fmt(_quat_wxyz(tool_rot)))
+    tb = ET.SubElement(world, "body", name="screwdriver", pos=fmt(tool_pos), quat=fmt(quat(tool_rot)))
     for group in ("handle_parts", "blade_parts"):
         for part in manifest["decomposition"][group]:
             col_fp = ph2_dir / "collision" / Path(part["file"]).name
             ET.SubElement(asset, "mesh", name=part["name"], file=str(col_fp))
-            ET.SubElement(tb, "geom", name=part["name"], type="mesh", mesh=part["name"], contype="2", conaffinity="5")
+            ET.SubElement(tb, "geom", name=part["name"], type="mesh", mesh=part["name"], contype="2", conaffinity="5", group="3")
 
-    links = {node.get("name"): node for node in urdf.findall("link")}
-    jbp: dict[str, list[ET.Element]] = {}
-    for joint in urdf.findall("joint"):
-        jbp.setdefault(joint.find("parent").get("link"), []).append(joint)
+    append_hand_mjcf(root, hand, np.asarray(hand_pos, dtype=np.float64), hand_rot)
+    contact = root.find("contact")
+    if contact is None:
+        contact = ET.SubElement(root, "contact")
+    for b1, b2 in _KNUCKLE_CARRIER_EXCLUDES:
+        ET.SubElement(contact, "exclude", body1=b1, body2=b2)
 
-    hand_root = ET.SubElement(world, "body", name="palm_link", pos=_fmt(hand_pos), quat=_fmt(_quat_wxyz(hand_rot)))
+    for g in root.findall(".//geom"):
+        if g.get("name", "").startswith("a32_") and g.get("group") == "3":
+            g.set("contype", "1")
+            g.set("conaffinity", "7")
 
-    def add_link(body: ET.Element, name: str) -> None:
-        link = links[name]
-        for idx, shape in enumerate(link.findall("collision")):
-            mesh = shape.find("geometry/mesh")
-            lbl = f"a32_{name}_col_{idx}"
-            fp = (urdf_path.parent / mesh.get("filename")).resolve(strict=True)
-            ET.SubElement(asset, "mesh", name=lbl, file=str(fp))
-            ET.SubElement(
-                body,
-                "geom",
-                name=lbl,
-                mesh=lbl,
-                type="mesh",
-                contype="1",
-                conaffinity="7",
-                **_placement(shape.find("origin")),
-            )
-        for edge in jbp.get(name, ()):
-            cname = edge.find("child").get("link")
-            cb = ET.SubElement(body, "body", name=cname, **_placement(edge.find("origin")))
-            if edge.get("type") == "revolute":
-                lim = edge.find("limit")
-                ax = edge.find("axis")
-                ET.SubElement(
-                    cb,
-                    "joint",
-                    name=edge.get("name"),
-                    type="hinge",
-                    axis=ax.get("xyz", "0 0 1") if ax is not None else "0 0 1",
-                    range=f"{lim.get('lower')} {lim.get('upper')}",
-                    limited="true",
-                )
-            ET.SubElement(contact, "exclude", body1=name, body2=cname)
-            add_link(cb, cname)
-
-    add_link(hand_root, "palm_link")
     model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
     data = mujoco.MjData(model)
-
-    pads, pnorms = [], []
-    for fname in DISTAL_FINGER_LINKS:
-        link = links[fname]
-        skin = next(n for n in link.findall("visual") if "tip_sensor_pad_skin" in n.get("name", ""))
-        obj = (urdf_path.parent / skin.find("geometry/mesh").get("filename")).resolve(strict=True)
-        verts = np.asarray([_xyz(line[2:])[:3] for line in obj.read_text().splitlines() if line.startswith("v ")])
-        center = verts.mean(axis=0)
-        _, _, vt = np.linalg.svd(verts - center, full_matrices=False)
-        pose = _placement(skin.find("origin"))
-        rot = Rotation.from_quat(_xyz(pose["quat"])[[1, 2, 3, 0]])
-        pt = _xyz(pose["pos"]) + rot.apply(center)
-        nrm = rot.apply(vt[-1])
-        mc = _xyz(link.find("inertial/origin").get("xyz"))
-        if (pt - mc) @ nrm < 0.0:
-            nrm *= -1.0
-        pads.append(pt)
-        pnorms.append(nrm)
-
-    return model, data, np.asarray(pads, dtype=np.float64), np.asarray(pnorms, dtype=np.float64)
+    pads, pnorms = pad_frames(hand)
+    return model, data, pads, pnorms
 
 
 def _min_dist(model, data, list_a: list[int], list_b: list[int], cutoff: float = 0.05) -> float:
@@ -392,7 +267,7 @@ def _group_hand_geoms(model) -> list[list[int]]:
     prefixes = ("thumb", "index", "middle", "ring", "little")
     groups: list[list[int]] = [[] for _ in range(6)]
     for g in range(model.ngeom):
-        if not model.geom(g).name.startswith("a32_"):
+        if not model.geom(g).name.startswith("a32_") or model.geom_contype[g] == 0:
             continue
         bname = model.body(model.geom_bodyid[g]).name
         if bname.startswith(prefixes):
@@ -402,17 +277,25 @@ def _group_hand_geoms(model) -> list[list[int]]:
     return groups
 
 
-def _audit_operating_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[str, Any]:
-    sign = 1.0 if side == "left" else -1.0
+def _sdk2_strict_ok(q20_rad: np.ndarray) -> bool:
+    try:
+        _ = rad_to_sdk2_deg(q20_rad, strict=True)
+        return True
+    except Exception:
+        return False
+
+
+def _audit_operating_grasp(hand: HandAsset, ph2_dir: Path) -> dict[str, Any]:
+    sign = 1.0 if hand.side == "left" else -1.0
     tool_pos = np.array([0.0, 0.0, 0.14843], dtype=np.float64)
     rot0 = Rotation.from_euler("y", np.deg2rad(180.0 - 16.0))
     pos0 = np.array([0.0, 0.0, 0.295]) - rot0.apply(np.array([0.072, -0.005 * sign, 0.145]))
 
-    model, data, pads, pnorms = _build_hand_tool_mujoco(urdf_path, ph2_dir, tool_pos, Rotation.identity(), pos0, rot0)
+    model, data, pads, pnorms = _build_hand_tool_mujoco(hand, ph2_dir, tool_pos, Rotation.identity(), pos0, rot0)
     q_idx = np.array([model.joint(n).qposadr[0] for n in A32_URDF_JOINT_ORDER])
     f_ids = [model.body(n).id for n in DISTAL_FINGER_LINKS]
-    mount_id = model.body("palm_link").id
-    handle_geoms = [g for g in range(model.ngeom) if model.geom(g).name.startswith("handle_")]
+    mount_id = model.body(hand.base).id
+    handle_geoms = [g for g in range(model.ngeom) if model.geom(g).name.startswith("handle_") and model.geom_contype[g] != 0]
     hand_groups = _group_hand_geoms(model)
 
     model.body_pos[mount_id] = [2.0, 2.0, 2.0]
@@ -425,11 +308,12 @@ def _audit_operating_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[st
         (0.300, math.radians(+80.0 * sign), 0.0080),
     )
     t_pts, t_nrms = [], []
+    col_group = np.array([0, 0, 0, 1, 0, 0], dtype=np.uint8)
     for hz, az, gap in t_specs:
         out_n = np.array([math.cos(az), math.sin(az), 0.0])
         orig = np.array([0.0, 0.0, hz]) + 0.06 * out_n
         gid = np.array([-1], dtype=np.int32)
-        dist = mujoco.mj_ray(model, data, orig, -out_n, None, True, -1, gid)
+        dist = mujoco.mj_ray(model, data, orig, -out_n, col_group, True, -1, gid)
         pt = orig - dist * out_n
         t_pts.append(pt + gap * out_n)
         t_nrms.append(-out_n)
@@ -442,8 +326,8 @@ def _audit_operating_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[st
         dtype=np.float64,
     )
     x0 = np.r_[np.zeros(6), q_prior]
-    lo = np.r_[-0.12, -0.12, -0.12, -0.45, -0.45, -0.45, SDK2_SAFE_LOWER_RAD + 0.02]
-    hi = np.r_[+0.12, +0.12, +0.12, +0.45, +0.45, +0.45, SDK2_SAFE_UPPER_RAD - 0.02]
+    lo = np.r_[-0.12, -0.12, -0.12, -0.45, -0.45, -0.45, SDK2_SAFE_LOWER_RAD_20 + 0.02]
+    hi = np.r_[+0.12, +0.12, +0.12, +0.45, +0.45, +0.45, SDK2_SAFE_UPPER_RAD_20 - 0.02]
     for fi in (1, 2, 3):
         lo[6 + 4 * fi + 1] = -0.12
         hi[6 + 4 * fi + 1] = +0.12
@@ -451,7 +335,7 @@ def _audit_operating_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[st
 
     def residuals(x: np.ndarray) -> np.ndarray:
         model.body_pos[mount_id] = pos0 + x[:3]
-        model.body_quat[mount_id] = _quat_wxyz(Rotation.from_rotvec(x[3:6]) * rot0)
+        model.body_quat[mount_id] = quat(Rotation.from_rotvec(x[3:6]) * rot0)
         data.qpos[q_idx] = x[6:]
         mujoco.mj_kinematics(model, data)
         res = []
@@ -481,7 +365,7 @@ def _audit_operating_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[st
     pos_final = pos0 + sol.x[:3]
     q_final = sol.x[6:]
     model.body_pos[mount_id] = pos_final
-    model.body_quat[mount_id] = _quat_wxyz(rot_final)
+    model.body_quat[mount_id] = quat(rot_final)
     data.qpos[q_idx] = q_final
     mujoco.mj_kinematics(model, data)
 
@@ -492,7 +376,7 @@ def _audit_operating_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[st
     min_h_mm = min(_min_dist(model, data, hand_groups[gi], handle_geoms, 0.05) for gi in range(6)) * 1000.0
     min_s_mm = min(_min_dist(model, data, hand_groups[a], hand_groups[b], 0.05) for a in range(5) for b in range(a + 1, 5)) * 1000.0
     tilt_deg = math.degrees(math.acos(float(np.clip(-rot_final.apply([0.0, 0.0, 1.0])[2], -1.0, 1.0))))
-    sdk2_ok = bool(np.all(q_final >= SDK2_SAFE_LOWER_RAD) and np.all(q_final <= SDK2_SAFE_UPPER_RAD))
+    sdk2_ok = _sdk2_strict_ok(q_final)
 
     return {
         "wrist_pos_mm": np.round(pos_final * 1000.0, 2).tolist(),
@@ -507,24 +391,23 @@ def _audit_operating_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[st
     }
 
 
-def _audit_flat_pickup_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[str, Any]:
-    sign = 1.0 if side == "left" else -1.0
+def _audit_flat_pickup_grasp(hand: HandAsset, ph2_dir: Path) -> dict[str, Any]:
+    sign = 1.0 if hand.side == "left" else -1.0
     tool_rot = Rotation.from_matrix([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     tool_pos = np.array([-0.145, 0.0, 0.01726], dtype=np.float64)
     rot0 = Rotation.from_euler("z", np.deg2rad(-90.0 * sign)) * Rotation.from_euler("y", np.deg2rad(180.0 - 65.0))
     pos0 = np.array([0.0, 0.0, 0.024]) - rot0.apply(np.array([0.070, 0.0, 0.145]))
 
-    model, data, pads, pnorms = _build_hand_tool_mujoco(urdf_path, ph2_dir, tool_pos, tool_rot, pos0, rot0)
+    model, data, pads, pnorms = _build_hand_tool_mujoco(hand, ph2_dir, tool_pos, tool_rot, pos0, rot0)
     q_idx = np.array([model.joint(n).qposadr[0] for n in A32_URDF_JOINT_ORDER])
     f_ids = [model.body(n).id for n in DISTAL_FINGER_LINKS]
-    mount_id = model.body("palm_link").id
+    mount_id = model.body(hand.base).id
     table_geoms = [model.geom("table").id]
-    handle_geoms = [g for g in range(model.ngeom) if model.geom(g).name.startswith("handle_")]
+    handle_geoms = [g for g in range(model.ngeom) if model.geom(g).name.startswith("handle_") and model.geom_contype[g] != 0]
     hand_groups = _group_hand_geoms(model)
 
     model.body_pos[mount_id] = [2.0, 2.0, 2.0]
     mujoco.mj_fwdPosition(model, data)
-    # Thumb naturally opposes between index and middle on +Y*sign flank; index/middle/ring line up along -Y*sign flank.
     specs = (
         (-0.012, +sign, 0.018, 0.0015),
         (-0.025, -sign, 0.017, 0.0015),
@@ -532,11 +415,12 @@ def _audit_flat_pickup_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[
         (+0.026, -sign, 0.017, 0.0015),
     )
     t_pts, t_nrms = [], []
+    col_group = np.array([0, 0, 0, 1, 0, 0], dtype=np.uint8)
     for hx, sy, hz, gap in specs:
         out_n = np.array([0.0, sy, 0.0])
         orig = np.array([hx, 0.0, hz]) + 0.05 * out_n
         gid = np.array([-1], dtype=np.int32)
-        dist = mujoco.mj_ray(model, data, orig, -out_n, None, True, -1, gid)
+        dist = mujoco.mj_ray(model, data, orig, -out_n, col_group, True, -1, gid)
         pt = orig - dist * out_n
         t_pts.append(pt + gap * out_n)
         t_nrms.append(-out_n)
@@ -549,13 +433,13 @@ def _audit_flat_pickup_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[
         dtype=np.float64,
     )
     x0 = np.r_[np.zeros(6), q0]
-    lo = np.r_[-0.12, -0.12, -0.12, -0.45, -0.45, -0.45, SDK2_SAFE_LOWER_RAD + 0.02]
-    hi = np.r_[+0.12, +0.12, +0.12, +0.45, +0.45, +0.45, SDK2_SAFE_UPPER_RAD - 0.02]
+    lo = np.r_[-0.12, -0.12, -0.12, -0.45, -0.45, -0.45, SDK2_SAFE_LOWER_RAD_20 + 0.02]
+    hi = np.r_[+0.12, +0.12, +0.12, +0.45, +0.45, +0.45, SDK2_SAFE_UPPER_RAD_20 - 0.02]
     x0 = np.clip(x0, lo + 1e-4, hi - 1e-4)
 
     def residuals(x: np.ndarray) -> np.ndarray:
         model.body_pos[mount_id] = pos0 + x[:3]
-        model.body_quat[mount_id] = _quat_wxyz(Rotation.from_rotvec(x[3:6]) * rot0)
+        model.body_quat[mount_id] = quat(Rotation.from_rotvec(x[3:6]) * rot0)
         data.qpos[q_idx] = x[6:]
         mujoco.mj_kinematics(model, data)
         res = []
@@ -584,7 +468,7 @@ def _audit_flat_pickup_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[
     pos_final = pos0 + sol.x[:3]
     q_final = sol.x[6:]
     model.body_pos[mount_id] = pos_final
-    model.body_quat[mount_id] = _quat_wxyz(rot_final)
+    model.body_quat[mount_id] = quat(rot_final)
     data.qpos[q_idx] = q_final
     mujoco.mj_kinematics(model, data)
 
@@ -596,7 +480,7 @@ def _audit_flat_pickup_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[
     min_t_mm = min(_min_dist(model, data, hand_groups[gi], table_geoms, 0.1) for gi in range(6)) * 1000.0
     min_s_mm = min(_min_dist(model, data, hand_groups[a], hand_groups[b], 0.1) for a in range(5) for b in range(a + 1, 5)) * 1000.0
     pitch_deg = math.degrees(math.acos(float(np.clip(-rot_final.apply([0.0, 0.0, 1.0])[2], -1.0, 1.0))))
-    sdk2_ok = bool(np.all(q_final >= SDK2_SAFE_LOWER_RAD) and np.all(q_final <= SDK2_SAFE_UPPER_RAD))
+    sdk2_ok = _sdk2_strict_ok(q_final)
 
     return {
         "wrist_pos_mm": np.round(pos_final * 1000.0, 2).tolist(),
@@ -614,46 +498,28 @@ def _audit_flat_pickup_grasp(urdf_path: Path, ph2_dir: Path, side: str) -> dict[
 
 def audit_a32_v12_workspace(data_root: Path) -> dict[str, Any]:
     """Verify `A3.2_v1.2` left + right assets, mirror symmetry, fixed-wrist impossibility proof, and Stage 1/2 IK."""
-    v12_root = data_root / "assets" / "a32_v1.2" / "shell" / "A3.2_v1.2" / "urdf"
     ph2_dir = data_root / "assets" / "ph2_a32_stock"
-
     sides_out: dict[str, Any] = {}
     open_pads_by_side: dict[str, np.ndarray] = {}
 
     for side in ("left", "right"):
-        urdf_p = v12_root / side / "urdf" / "hand.urdf"
-        if not urdf_p.is_file():
-            raise FileNotFoundError(f"A3.2_v1.2 {side} URDF not found: {urdf_p}")
-        tree = ET.parse(urdf_p).getroot()
-        links = tree.findall("link")
-        rev_joints = {j.get("name"): j for j in tree.findall("joint") if j.get("type") == "revolute"}
-        if len(links) != 21 or len(rev_joints) != 20:
-            raise ValueError(f"Unexpected {side} URDF topology: {len(links)} links, {len(rev_joints)} revolute joints")
-        missing_j = [n for n in A32_URDF_JOINT_ORDER if n not in rev_joints]
-        if missing_j:
-            raise ValueError(f"{side} URDF missing joints: {missing_j}")
-        col_hulls = sum(len(link.findall("collision")) for link in links)
-        if col_hulls != 24:
-            raise ValueError(f"Expected 24 convex collision hulls for A3.2_v1.2 {side}, got {col_hulls}")
+        hand = load_hand_asset(A3_HAND_MODEL_V12, side, data_root=data_root)
+        if hand.collision_hull_count != 24:
+            raise ValueError(f"Expected 24 convex collision hulls for A3.2_v1.2 {side}, got {hand.collision_hull_count}")
 
-        urdf_limits = np.array(
-            [[float(rev_joints[n].find("limit").get("lower")), float(rev_joints[n].find("limit").get("upper"))] for n in A32_URDF_JOINT_ORDER],
-            dtype=np.float64,
-        )
         side_info: dict[str, Any] = {
-            "urdf_sha256": _sha256(urdf_p),
-            "links": len(links),
-            "revolute_joints": len(rev_joints),
-            "collision_hulls": col_hulls,
+            "urdf_sha256": hand.bundle_digest,
+            "revolute_joints": len(hand.joints),
+            "collision_hulls": hand.collision_hull_count,
             "sdk2_tightened_joints_deg": {
-                "JointThumbRoll": [round(math.degrees(float(urdf_limits[0, 1])), 2), round(math.degrees(float(SDK2_SAFE_UPPER_RAD[0])), 2)],
-                "JointThumbFlex": [round(math.degrees(float(urdf_limits[1, 1])), 2), round(math.degrees(float(SDK2_SAFE_UPPER_RAD[1])), 2)],
+                "JointThumbRoll": [round(math.degrees(float(hand.limits[0, 1])), 2), round(math.degrees(float(SDK2_SAFE_UPPER_RAD_20[0])), 2)],
+                "JointThumbFlex": [round(math.degrees(float(hand.limits[1, 1])), 2), round(math.degrees(float(SDK2_SAFE_UPPER_RAD_20[1])), 2)],
             },
         }
 
         if mujoco is not None:
             model, data, pads, _ = _build_hand_tool_mujoco(
-                urdf_p, ph2_dir, np.array([2.0, 2.0, 2.0]), Rotation.identity(), np.zeros(3), Rotation.identity()
+                hand, ph2_dir, np.array([2.0, 2.0, 2.0]), Rotation.identity(), np.zeros(3), Rotation.identity()
             )
             q_idx = np.array([model.joint(n).qposadr[0] for n in A32_URDF_JOINT_ORDER])
             f_ids = [model.body(n).id for n in DISTAL_FINGER_LINKS]
@@ -669,7 +535,7 @@ def audit_a32_v12_workspace(data_root: Path) -> dict[str, Any]:
             q_wide[0] = 1.65
             q_wide[1] = 0.10
             p_wide = fk(q_wide)
-            q_fist = np.minimum(SDK2_SAFE_UPPER_RAD, urdf_limits[:, 1])
+            q_fist = np.minimum(SDK2_SAFE_UPPER_RAD_20, hand.limits[:, 1])
             q_fist[[5, 9, 13, 17]] = 0.0
             p_fist = fk(q_fist)
 
@@ -677,15 +543,9 @@ def audit_a32_v12_workspace(data_root: Path) -> dict[str, Any]:
             min_fist_z_mm = float(p_fist[2, 2] * 1000.0)
             thumb_mid_open_span_mm = float(np.linalg.norm(p_wide[0] - p_wide[2]) * 1000.0)
 
-            # Quantitative fixed-wrist clearance bound:
-            # At tabletop pickup, grip center lies at z_table + r_handle (~18.8 mm).
-            # Even with generous 80 mm in-hand vertical finger retraction toward palm (z_grip <= 100 mm),
-            # pitching the 205 mm tool blade-down around the a32_ph2_screwdriver grip band (z_tool = 136.6 mm)
-            # drives the blade tip to z_tip = z_grip - 136.6 mm < 0 (solid tabletop penetration).
             z_grip_fixed_upper_mm = 100.0
             grip_to_tip_mm = 136.6
             fixed_wrist_tip_z_mm = z_grip_fixed_upper_mm - grip_to_tip_mm
-            min_required_lift_mm = grip_to_tip_mm + 45.0 - 18.8  # >= 45 mm tip clearance during sweep
 
             side_info["workspace_mm"] = {
                 "open_middle_z_reach": round(max_reach_z_mm, 2),
@@ -698,11 +558,11 @@ def audit_a32_v12_workspace(data_root: Path) -> dict[str, Any]:
             side_info["fixed_wrist_clearance_proof"] = {
                 "fixed_wrist_feasible_for_full_pickup_plus_reorient": False,
                 "best_case_fixed_wrist_blade_tip_z_mm": round(fixed_wrist_tip_z_mm, 1),
-                "min_recommended_stage1_wrist_lift_mm": round(min_required_lift_mm, 1),
+                "recommended_stage1_wrist_lift_mm": 250.0,
                 "stage2_fixed_wrist_feasible_after_lift": True,
             }
-            side_info["stage1_flat_pickup_ik"] = _audit_flat_pickup_grasp(urdf_p, ph2_dir, side)
-            side_info["stage2_operating_grasp_ik"] = _audit_operating_grasp(urdf_p, ph2_dir, side)
+            side_info["stage1_flat_pickup_ik"] = _audit_flat_pickup_grasp(hand, ph2_dir)
+            side_info["stage2_operating_grasp_ik"] = _audit_operating_grasp(hand, ph2_dir)
 
         sides_out[side] = side_info
 
@@ -723,7 +583,8 @@ def audit_a32_v12_workspace(data_root: Path) -> dict[str, Any]:
 
 
 def audit_public_hygiene(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
-    """Verify zero secrets, IPs, personal paths, legacy repo slugs, or broken Markdown links in Demo 1 files."""
+    """Delegate public-safety hygiene scanning to `scripts/repo_guard.py:scan_text_content`."""
+    guard = _load_repo_guard()
     targets: list[Path] = sorted((repo_root / "a32_screwdriver_reorient").glob("*.py"))
     doc_path = repo_root / "docs" / "demos" / "screwdriver-inhand-reorient.md"
     if doc_path.is_file():
@@ -733,29 +594,22 @@ def audit_public_hygiene(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     for path in targets:
         rel = path.relative_to(repo_root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
+        is_md = path.suffix == ".md"
+        errors.extend(guard.scan_text_content(rel, text, is_markdown=is_md))
 
-        if _LEGACY_SLUG in text:
-            errors.append(f"[stale-legacy-slug] {rel}")
-
-        for lineno, line in enumerate(text.splitlines(), 1):
-            for label, rx in _SECRET_PATTERNS:
-                for m in rx.finditer(line):
-                    if "IPv4" in label:
-                        prefix = line[max(0, m.start() - 12) : m.start()].lower()
-                        if any(tok in prefix for tok in ("v", "ver", "version", "release", "tag", "driver", "cuda")):
-                            continue
-                    errors.append(f"[hygiene] {rel}:{lineno}: matched {label} ({m.group(0)})")
-
-        if path.suffix == ".md":
+        if is_md:
             for lineno, line in enumerate(text.splitlines(), 1):
-                if "file://" in line:
-                    errors.append(f"[file-uri] {rel}:{lineno}")
-                for m in _MD_LINK_RE.finditer(line):
+                for m in guard.MD_LINK_RE.finditer(line):
                     target = m.group(1).strip().split()[0]
                     if target.startswith(("http://", "https://", "mailto:", "#")):
                         continue
                     tpath = target.split("#", 1)[0]
-                    if tpath and not (path.parent / tpath).resolve().exists():
+                    if not tpath:
+                        continue
+                    resolved = (path.parent / tpath).resolve()
+                    if not resolved.is_relative_to(repo_root):
+                        errors.append(f"[escaping-md-link] {rel}:{lineno}: '{target}' escapes repo root")
+                    elif not resolved.exists():
                         errors.append(f"[broken-md-link] {rel}:{lineno}: '{target}' not found")
 
         if path.suffix == ".py":
