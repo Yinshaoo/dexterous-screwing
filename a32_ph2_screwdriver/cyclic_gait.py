@@ -6,7 +6,7 @@ import numpy as np
 import mujoco
 from scipy.optimize import lsq_linear
 
-from robot_sim.scenes.screwdriver.grasp import _pad_frames
+from a32_knob_sim2real.hand_v12 import DEFAULT_DATA_ROOT, pad_frames
 from a32_ph2_screwdriver.env_ph2 import A32PH2ScrewdriverEnv
 
 
@@ -25,7 +25,7 @@ class CylindricalGaitController:
     def __init__(self, env: A32PH2ScrewdriverEnv, q_home: np.ndarray):
         self.env = env
         self.q_home = np.asarray(q_home, dtype=np.float64).copy()
-        self.pads, self.pad_normals = _pad_frames(env.hand)
+        self.pads, self.pad_normals = pad_frames(env.hand)
         self.limits = env.hand.limits.copy()
 
         # Measure each finger's initial cylindrical coordinates AND actual radial distance to handle surface
@@ -74,9 +74,7 @@ class CylindricalGaitController:
     def _build_handle_radius_table(self) -> None:
         """Build a 2D (height_bin x angle_bin) surface-radius lookup table directly from ph2_handle.stl."""
         import struct
-        from a32_ph2_screwdriver.scene_ph2 import ASSET_DIR
-
-        raw = (ASSET_DIR / "source_cad" / "ph2_handle.stl").read_bytes()
+        raw = (DEFAULT_DATA_ROOT / "assets" / "ph2_a32_stock" / "source_cad" / "ph2_handle.stl").read_bytes()
         dt = np.dtype([("n", "<3f4"), ("v1", "<3f4"), ("v2", "<3f4"), ("v3", "<3f4"), ("a", "<u2")])
         arr = np.frombuffer(raw[84:], dtype=dt)
         all_v = np.vstack([arr["v1"], arr["v2"], arr["v3"]]).astype(np.float64)
