@@ -303,6 +303,7 @@ class A32MultiScrewV12Env:
         self.nom_knob_pos = [m.body_pos[kb].copy() for kb in self.knob_bodies]
         self.nom_geom_friction = m.geom_friction.copy()
         self.nom_geom_rbound = m.geom_rbound.copy()
+        self.nom_geom_aabb = m.geom_aabb.copy()
         self.nom_mesh_vert = m.mesh_vert.copy()
         self.nom_dof_frictionloss = m.dof_frictionloss.copy()
         self.nom_dof_damping = m.dof_damping.copy()
@@ -355,6 +356,7 @@ class A32MultiScrewV12Env:
             m.body_pos[kb] = kp0
         m.geom_friction[:] = self.nom_geom_friction
         m.geom_rbound[:] = self.nom_geom_rbound
+        m.geom_aabb[:] = self.nom_geom_aabb
         m.mesh_vert[:] = self.nom_mesh_vert
         m.dof_frictionloss[:] = self.nom_dof_frictionloss
         m.dof_damping[:] = self.nom_dof_damping
@@ -411,7 +413,8 @@ class A32MultiScrewV12Env:
             eff_s = float(cfg.get("effort_scale", 1.0))
             slew_s = float(cfg.get("slew_scale", 1.0))
         else:
-            assert rng is not None
+            if rng is None:
+                raise ValueError("apply_dr requires rng when dr_level > 0 and explicit_dr is None")
             # 1. Static arm-to-screw placement error: +/-5.0 mm XY (radial cap 5.5 mm), +/-2.5 mm Z @ DR=1.0
             xy_lim = 0.0050 * dr
             dx, dy = rng.uniform(-xy_lim, xy_lim, size=2)
@@ -469,9 +472,10 @@ class A32MultiScrewV12Env:
         for kb, kp0 in zip(self.knob_bodies, self.nom_knob_pos, strict=True):
             m.body_pos[kb] = kp0 + np.array([0.0, 0.0, screw_dz_m + board_dz_m])
 
-        # Apply screw head radius & height DR to knob collision sector meshes
+        # Apply screw head radius & height DR to knob collision sector meshes + rbound + midphase AABB!
         if abs(rad_s - 1.0) > 1e-6 or abs(hh_s - 1.0) > 1e-6:
             rbound_s = max(rad_s, hh_s)
+            scale_xyz = np.array([rad_s, rad_s, hh_s], dtype=np.float64)
             for mid in self.knob_mesh_ids:
                 v0 = int(m.mesh_vertadr[mid])
                 nv = int(m.mesh_vertnum[mid])
@@ -480,6 +484,8 @@ class A32MultiScrewV12Env:
                 m.mesh_vert[v0 : v0 + nv, 2] = self.nom_mesh_vert[v0 : v0 + nv, 2] * hh_s
             for g in self.knob_mesh_geoms:
                 m.geom_rbound[g] = self.nom_geom_rbound[g] * rbound_s
+                m.geom_aabb[g, :3] = self.nom_geom_aabb[g, :3] * scale_xyz
+                m.geom_aabb[g, 3:] = self.nom_geom_aabb[g, 3:] * scale_xyz
 
         # Apply helical pitch DR
         self.pitch = self.nom_pitch * pitch_s
@@ -660,7 +666,8 @@ class A32MultiScrewV12Env:
             if g1 >= 0 or g2 >= 0:
                 hand_grp = g1 if g1 >= 0 else g2
                 ob = b2 if g1 >= 0 else b1
-                sign_on_hand = 1.0 if g1 >= 0 else -1.0
+                # mj_contactForce returns force exerted BY geom1 ON geom2 -> force ON hand is -1 when hand is geom1!
+                sign_on_hand = -1.0 if g1 >= 0 else 1.0
                 if ob == self.board_body:
                     mujoco.mj_contactForce(m, d, idx, fbuf)
                     f_vec = sign_on_hand * (c.frame.reshape(3, 3).T @ fbuf[:3])

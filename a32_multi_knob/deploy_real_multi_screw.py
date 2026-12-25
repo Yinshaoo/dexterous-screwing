@@ -1,36 +1,33 @@
 """Standalone zero-PyTorch / zero-MuJoCo Real-Hardware Deployment SDK for `A3.2_v1.2` Sequential Multi-Screw.
 
-Requires ONLY Python 3 + NumPy (+ read-only `a32_knob_sim2real.sdk_v2` and pure-NumPy `a32_multi_knob` helpers).
+Requires ONLY Python 3 + NumPy (+ read-only `a32_knob_sim2real.{sdk_v2,tactile_proxy}` and pure-NumPy `gait_math_v12`).
 Runs strictly on **`AGIMani/a3.2_cpp_sdk_v2` (`SDK 2.0.0`, `v2.0.0-docs-r3`)** with ZERO legacy 1204 / SDK 1.x fallback!
 
-Key hardware guarantees:
-  1. Strict 2x2 bundle validation on load:
-       - Rejects any `hand_side` mismatch (`left` vs `right`).
-       - Rejects any `obs_modality` mismatch (`no_tactile` vs `with_tactile`).
-       - Rejects non-`A3.2_v1.2` or non-`SDK 2.0.0` bundles.
-       - Surfaces `RIGHT_HAND_SDK2_LINKAGE_NOTE` explicitly when `hand_side == "right"`.
-  2. Clean hardware separation of sequential multi-screw:
-       - **(a) Bounded Arm-Wrist Indexing Handoff (`ArmHandoffInterface`)**:
-           * Enforces `SAFE_RELEASE` hand open ramp BEFORE any arm motion.
-           * Requires explicit `hardware_confirm_hook(waypoint)` approval before moving real arm hardware
-             (or runs `DryRunSimulatedArm` in `--dry-run` mode).
-           * Executes bounded quintic lift (+45 mm) -> XY glide -> vertical engage descent (ZERO teleporting!).
-           * Locks arm flange rigidly (`arm_locked == True`) before handing control to the 20-DoF hand policy.
-       - **(b) Fixed-Wrist (`nu == 20`) 50 Hz Screw-Tightening Policy**:
-           * Pure-NumPy MLP inference (`< 0.3 ms/step`), `rad_to_sdk2_deg(q, strict=True)` on EVERY frame.
-           * Pure-proprioception bottom-out / torque-stall trigger (`ProprioceptiveStallDetector` — ZERO `screw_z` oracle!)
-             plus optional `kFunTouchData (0x04)` (`touch()` / `zeroTouch()`) 6-slot skin input for `with_tactile`
-             (NaN->0 + valid mask; strictly NOT `setTouchIqFeed` CAN `0x212`!).
-  3. Safety interlocks:
-       - Slew-rate clamping + strict `SDK 2.0.0` rotary bounds (`ThumbRoll <= 119.75 deg`, `ThumbFlex <= 99.69 deg`, yaw `+/-20 deg`).
-       - E-stop (`trigger_estop()`) & over-current / tracking-runaway abort (`max_current_a`, `runaway_err_rad`).
-       - Smooth `SAFE_RELEASE` ramp to open posture `q_start20` after every screw and on clean completion.
+Safety & contract guarantees (hardened against blind review P0/P1/P2 findings):
+  1. Strict 2x2 bundle validation (`resolve_multi_screw_bundle_dir`):
+       - Requires `deploy_config.json`, `actor_policy_weights.npz`, AND `export_manifest.json` (missing rejected!).
+       - Validates `A3.2_v1.2`, `SDK 2.0.0`, `hand_side`, `obs_modality`, `policy_obs_dim`,
+         non-bool `zero_priv_leakage_diff == 0.0`, finite non-bool `numpy_vs_pytorch_max_err < 1e-6`,
+         canonical `tactile_contract_check(...)`, and finite positive-variance weights inside `PureNumpyMultiScrewActor`.
+  2. Strict live-hardware vs dry-run separation (`dry_run: bool = False`):
+       - Live mode (`dry_run=False`) REFUSES `arm is None`, REFUSES `DryRunSimulatedArm`, REFUSES missing
+         `hardware_confirm_hook`, and requires explicit `acknowledge_right_hand_linkage=True` on right-hand bundles!
+       - `DryRunSimulatedArm` is allowed ONLY when `dry_run=True`.
+  3. Latched E-stop (`estop_latched: bool`):
+       - Arm `SafetyAbortError`, non-finite SDK 2.0.0 encoder degrees, over-current, tracking runaway, or
+         `SAFE_RELEASE` jam timeout ALL latch `ESTOP_ABORT` permanently (preserving the FIRST root-cause reason)
+         until an explicit `reset()` is called.
+  4. Canonical SDK 2.0.0 `kFunTouchData (0x04)` tactile support via `a32_knob_sim2real.tactile_proxy`:
+       - Accepts either real SDK 2.0.0 6-slot `TouchSlotReading` sequences (`decode_sdk2_touch_slots`) or
+         pre-built `TactileFrame` (or raw normalized 6-slot force arrays in `--dry-run`).
+  5. Integrated pure-proprioception stall detection (`ProprioceptiveStallDetector` + optional periodic
+     3-finger synchronous CW torque probe `compute_sync_cw_torque_probe_20` <= 4.0 N; ZERO `screw_z` oracle!).
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from collections.abc import Sequence
 from enum import Enum
 import json
 import math
@@ -51,25 +48,38 @@ from a32_knob_sim2real.sdk_v2 import (
     sdk2_deg_to_rad,
     validate_dual_hand_bundle,
 )
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    TACTILE_FEATURE_DIM,
+    TOUCH_MODE_FORCE,
+    TOUCH_SLOT_COUNT,
+    TactileContractError,
+    TactileFrame,
+    TactileProxyConfig,
+    TouchSlotReading,
+    decode_sdk2_touch_slots,
+    tactile_contract_check,
+)
 from a32_multi_knob.gait_math_v12 import (
     ACT_DIM,
+    ALL_20_SCREW_CELLS,
     BASE_FREQ_HZ,
     BLEND_STEPS,
+    CONTINUOUS_HARD_STALL_ERR_THRESH_RAD,
     CONTROL_DT,
     DEFAULT_4_SCREW_CELLS,
+    TACTILE_FORCE_SCALE_N,
+    TORQUE_PROBE_STALL_ERR_THRESH_RAD,
     VALID_OBS_MODALITIES,
     MultiScrewObsHistory,
     ProprioceptiveStallDetector,
     ScrewBoardWaypoint,
     build_board_waypoints,
     compute_residual_target_20,
+    compute_sync_cw_torque_probe_20,
     plan_bounded_quintic_transit,
     policy_obs_dim_for_modality,
-)
-from a32_multi_knob.tactile_proxy_v2 import (
-    TACTILE_NUM_SLOTS,
-    TACTILE_PROTOCOL_NAME,
-    sanitize_touch_frame_6,
 )
 
 
@@ -77,7 +87,7 @@ A32_JOINT_ORDER = A32_URDF_JOINT_ORDER
 
 
 class BundleMismatchError(ValueError):
-    """Raised when a bundle fails hand_side, obs_modality, hand_model, or SDK 2.0.0 contract validation."""
+    """Raised when a bundle fails hand_side, obs_modality, hand_model, manifest, weights, or SDK 2.0.0 validation."""
 
 
 class SafetyAbortError(RuntimeError):
@@ -88,11 +98,19 @@ class SequentialState(str, Enum):
     IDLE = "IDLE"
     ARM_APPROACH = "ARM_APPROACH"
     SCREWING = "SCREWING"
-    STALL_DETECTED = "STALL_DETECTED"
+    TORQUE_PROBE = "TORQUE_PROBE"
     SAFE_RELEASE = "SAFE_RELEASE"
     ARM_INDEX_NEXT = "ARM_INDEX_NEXT"
     COMPLETE = "COMPLETE"
     ESTOP_ABORT = "ESTOP_ABORT"
+
+
+def _is_finite_non_bool_number(val: Any) -> bool:
+    if isinstance(val, (bool, np.bool_)):
+        return False
+    if not isinstance(val, (int, float, np.integer, np.floating)):
+        return False
+    return math.isfinite(float(val))
 
 
 def _layernorm_f32(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> np.ndarray:
@@ -107,16 +125,29 @@ def _layernorm_f32(x: np.ndarray, w: np.ndarray, b: np.ndarray, eps: float) -> n
 class PureNumpyMultiScrewActor:
     """Zero-PyTorch pure-NumPy Actor (`197D -> 13D` for `no_tactile`, `233D -> 13D` for `with_tactile`)."""
 
+    _REQUIRED_KEYS: tuple[str, ...] = (
+        "policy_obs_dim", "act_dim", "obs_mean", "obs_var", "obs_eps", "clip_obs",
+        "w0", "b0", "ln0_w", "ln0_b", "ln0_eps",
+        "w1", "b1", "ln1_w", "ln1_b", "ln1_eps",
+        "w_out", "b_out",
+    )
+
     def __init__(self, weights_npz: Path | str):
         with np.load(weights_npz, allow_pickle=False) as d:
+            missing = [k for k in self._REQUIRED_KEYS if k not in d.files]
+            if missing:
+                raise BundleMismatchError(f"actor_policy_weights.npz missing keys: {missing}")
+
             self.policy_obs_dim = int(d["policy_obs_dim"])
             self.act_dim = int(d["act_dim"])
-            if self.act_dim != ACT_DIM:
-                raise BundleMismatchError(f"Expected act_dim={ACT_DIM}, got {self.act_dim}")
+            if self.act_dim != ACT_DIM or self.policy_obs_dim <= 0:
+                raise BundleMismatchError(
+                    f"Invalid dims in weights: policy_obs_dim={self.policy_obs_dim}, act_dim={self.act_dim}"
+                )
+
             self.obs_mean = d["obs_mean"].astype(np.float64)
             self.obs_var = d["obs_var"].astype(np.float64)
             self.obs_eps = float(d["obs_eps"])
-            self.obs_inv_std = 1.0 / np.sqrt(self.obs_var + self.obs_eps)
             self.clip_obs = float(d["clip_obs"])
             self.w0 = d["w0"].astype(np.float32)
             self.b0 = d["b0"].astype(np.float32)
@@ -131,13 +162,70 @@ class PureNumpyMultiScrewActor:
             self.w_out = d["w_out"].astype(np.float32)
             self.b_out = d["b_out"].astype(np.float32)
 
+        # P1-1: Strict finiteness, shape, and positive-variance validation on every weight tensor!
+        for name, arr in (
+            ("obs_mean", self.obs_mean),
+            ("obs_var", self.obs_var),
+            ("w0", self.w0),
+            ("b0", self.b0),
+            ("ln0_w", self.ln0_w),
+            ("ln0_b", self.ln0_b),
+            ("w1", self.w1),
+            ("b1", self.b1),
+            ("ln1_w", self.ln1_w),
+            ("ln1_b", self.ln1_b),
+            ("w_out", self.w_out),
+            ("b_out", self.b_out),
+        ):
+            if not np.isfinite(arr).all():
+                raise BundleMismatchError(f"Non-finite values in actor weight tensor '{name}'")
+
+        for sname, sval in (
+            ("obs_eps", self.obs_eps),
+            ("clip_obs", self.clip_obs),
+            ("ln0_eps", self.ln0_eps),
+            ("ln1_eps", self.ln1_eps),
+        ):
+            if not math.isfinite(sval) or sval <= 0.0:
+                raise BundleMismatchError(f"Invalid actor scalar {sname}={sval!r}; must be finite > 0")
+
+        if self.obs_mean.shape != (self.policy_obs_dim,) or self.obs_var.shape != (self.policy_obs_dim,):
+            raise BundleMismatchError("obs_mean / obs_var shape mismatch with policy_obs_dim")
+        denom_sq = self.obs_var + self.obs_eps
+        if np.any(denom_sq <= 0.0) or not np.isfinite(denom_sq).all():
+            raise BundleMismatchError("obs_var + obs_eps must be strictly positive and finite for all channels")
+        self.obs_inv_std = 1.0 / np.sqrt(denom_sq)
+        if not np.isfinite(self.obs_inv_std).all():
+            raise BundleMismatchError("Computed obs_inv_std contains non-finite values")
+
+        h0 = int(self.w0.shape[0])
+        h1 = int(self.w1.shape[0])
+        if (
+            self.w0.shape != (h0, self.policy_obs_dim)
+            or self.b0.shape != (h0,)
+            or self.ln0_w.shape != (h0,)
+            or self.ln0_b.shape != (h0,)
+            or self.w1.shape != (h1, h0)
+            or self.b1.shape != (h1,)
+            or self.ln1_w.shape != (h1,)
+            or self.ln1_b.shape != (h1,)
+            or self.w_out.shape != (ACT_DIM, h1)
+            or self.b_out.shape != (ACT_DIM,)
+        ):
+            raise BundleMismatchError("Inconsistent MLP weight/bias shapes in actor_policy_weights.npz")
+
     def __call__(self, actor_obs: np.ndarray) -> np.ndarray:
         x64 = np.asarray(actor_obs, dtype=np.float64).reshape(self.policy_obs_dim)
+        if not np.isfinite(x64).all():
+            raise SafetyAbortError("Non-finite observation passed to PureNumpyMultiScrewActor")
         x = np.clip((x64 - self.obs_mean) * self.obs_inv_std, -self.clip_obs, self.clip_obs).astype(np.float32)
         h0 = np.tanh(_layernorm_f32(self.w0 @ x + self.b0, self.ln0_w, self.ln0_b, self.ln0_eps))
         h1 = np.tanh(_layernorm_f32(self.w1 @ h0 + self.b1, self.ln1_w, self.ln1_b, self.ln1_eps))
         act = self.w_out @ h1 + self.b_out
-        return np.clip(act, np.float32(-1.0), np.float32(1.0)).astype(np.float32)
+        out = np.clip(act, np.float32(-1.0), np.float32(1.0)).astype(np.float32)
+        if not np.isfinite(out).all():
+            raise SafetyAbortError("PureNumpyMultiScrewActor produced non-finite action")
+        return out
 
 
 def resolve_multi_screw_bundle_dir(
@@ -145,6 +233,7 @@ def resolve_multi_screw_bundle_dir(
     *,
     hand_side: str,
     obs_modality: str,
+    require_hardware_calibrated: bool = False,
 ) -> Path:
     """Resolve and strictly validate a bundle path (direct cell dir, dual-hand modality dir, or 2x2 matrix root)."""
     if hand_side not in VALID_HAND_SIDES:
@@ -174,10 +263,16 @@ def resolve_multi_screw_bundle_dir(
 
     cfg_path = target / "deploy_config.json"
     npz_path = target / "actor_policy_weights.npz"
-    if not cfg_path.is_file() or not npz_path.is_file():
-        raise BundleMismatchError(f"Incomplete bundle at {target}: missing deploy_config.json or actor_policy_weights.npz")
+    exp_path = target / "export_manifest.json"
+    if not cfg_path.is_file() or not npz_path.is_file() or not exp_path.is_file():
+        raise BundleMismatchError(
+            f"Incomplete bundle at {target}: requires deploy_config.json, actor_policy_weights.npz, "
+            f"AND export_manifest.json!"
+        )
 
     cfg = json.loads(cfg_path.read_text())
+    exp = json.loads(exp_path.read_text())
+
     if cfg.get("hand_model") != A3_HAND_MODEL_V12:
         raise BundleMismatchError(
             f"Bundle hand_model={cfg.get('hand_model')!r} rejected! Only official {A3_HAND_MODEL_V12!r} is allowed."
@@ -196,14 +291,47 @@ def resolve_multi_screw_bundle_dir(
             f"bundle declares {cfg.get('obs_modality')!r}!"
         )
     expected_dim = policy_obs_dim_for_modality(obs_modality)
-    if int(cfg.get("policy_obs_dim", -1)) != expected_dim:
+    raw_pdim = cfg.get("policy_obs_dim", -1)
+    if isinstance(raw_pdim, bool) or int(raw_pdim) != expected_dim:
         raise BundleMismatchError(
-            f"policy_obs_dim mismatch for {obs_modality}: expected {expected_dim}, got {cfg.get('policy_obs_dim')}"
+            f"policy_obs_dim mismatch for {obs_modality}: expected {expected_dim}, got {raw_pdim!r}"
         )
-    if obs_modality == "with_tactile" and cfg.get("tactile_protocol") != TACTILE_PROTOCOL_NAME:
+
+    # P1-1: Validate export_manifest.json integrity (strict non-bool 0.0 leakage & finite < 1e-6 parity!)
+    if exp.get("hand_model") != A3_HAND_MODEL_V12 or exp.get("hand_side") != hand_side or exp.get("obs_modality") != obs_modality:
         raise BundleMismatchError(
-            f"Tactile protocol mismatch: expected {TACTILE_PROTOCOL_NAME!r}, got {cfg.get('tactile_protocol')!r}"
+            f"export_manifest.json metadata mismatch against requested ({A3_HAND_MODEL_V12}, {hand_side}, {obs_modality})"
         )
+    exp_pdim = exp.get("policy_obs_dim", -1)
+    if isinstance(exp_pdim, bool) or int(exp_pdim) != expected_dim:
+        raise BundleMismatchError(f"export_manifest.json policy_obs_dim={exp_pdim!r} != {expected_dim}")
+
+    leak = exp.get("zero_priv_leakage_diff")
+    if not _is_finite_non_bool_number(leak) or float(leak) != 0.0:
+        raise BundleMismatchError(
+            f"export_manifest.json zero_priv_leakage_diff={leak!r} failed strict == 0.0 non-bool check!"
+        )
+    parity = exp.get("numpy_vs_pytorch_max_err")
+    if not _is_finite_non_bool_number(parity) or float(parity) < 0.0 or float(parity) >= 1e-6:
+        raise BundleMismatchError(
+            f"export_manifest.json numpy_vs_pytorch_max_err={parity!r} failed strict finite < 1e-6 non-bool check!"
+        )
+
+    # Canonical SDK 2.0.0 dual-modality contract check (rejects setTouchIqFeed/0x212, schema mismatch, calibration gate)
+    mod_meta = cfg.get("modality_metadata")
+    if not isinstance(mod_meta, dict):
+        raise BundleMismatchError("deploy_config.json missing canonical 'modality_metadata' block")
+    try:
+        tactile_contract_check(
+            mod_meta,
+            expected_modality=obs_modality,
+            actor_obs_dim=expected_dim,
+            expected_hand_side=hand_side,
+            require_hardware_calibrated=require_hardware_calibrated,
+        )
+    except TactileContractError as exc:
+        raise BundleMismatchError(f"Tactile contract validation failed: {exc}") from exc
+
     return target
 
 
@@ -238,7 +366,12 @@ class DryRunSimulatedArm(ArmHandoffInterface):
     """Simulated bounded quintic arm backend verifying non-teleporting speed limits and hand-open interlock."""
 
     def __init__(self, initial_xyz_m: np.ndarray | None = None, *, dt: float = CONTROL_DT):
-        self._xyz = np.array([0.0, 0.0, 0.045], dtype=np.float64) if initial_xyz_m is None else np.asarray(initial_xyz_m, dtype=np.float64).reshape(3).copy()
+        if isinstance(dt, (bool, np.bool_)) or not math.isfinite(float(dt)) or float(dt) <= 0.0:
+            raise ValueError(f"Invalid dt={dt!r}")
+        p0 = np.array([0.0, 0.0, 0.045], dtype=np.float64) if initial_xyz_m is None else np.asarray(initial_xyz_m, dtype=np.float64).reshape(3).copy()
+        if not np.isfinite(p0).all():
+            raise ValueError(f"Non-finite initial_xyz_m={p0!r}")
+        self._xyz = p0
         self._dt = float(dt)
         self._locked = False
         self.transit_history: list[dict[str, Any]] = []
@@ -266,6 +399,9 @@ class DryRunSimulatedArm(ArmHandoffInterface):
 
         self._locked = False
         traj = plan_bounded_quintic_transit(self._xyz, waypoint, dt=self._dt)
+        if not np.isfinite(traj).all():
+            raise SafetyAbortError("ARM INTERLOCK: non-finite quintic transit trajectory")
+
         prev = self._xyz.copy()
         max_xy_v = 0.0
         max_z_v = 0.0
@@ -273,10 +409,18 @@ class DryRunSimulatedArm(ArmHandoffInterface):
             dp = pt - prev
             v_xy = math.hypot(float(dp[0]), float(dp[1])) / self._dt
             v_z = abs(float(dp[2])) / self._dt
+            if not (math.isfinite(v_xy) and math.isfinite(v_z)):
+                raise SafetyAbortError("ARM INTERLOCK: non-finite transit velocity")
             max_xy_v = max(max_xy_v, v_xy)
             max_z_v = max(max_z_v, v_z)
             prev = pt
-        if max_xy_v > waypoint.max_xy_speed_m_s * 1.05 or max_z_v > waypoint.max_z_speed_m_s * 1.05:
+
+        if (
+            not math.isfinite(waypoint.max_xy_speed_m_s)
+            or not math.isfinite(waypoint.max_z_speed_m_s)
+            or max_xy_v > waypoint.max_xy_speed_m_s * 1.05
+            or max_z_v > waypoint.max_z_speed_m_s * 1.05
+        ):
             raise SafetyAbortError(
                 f"ARM SPEED VIOLATION: max_xy={max_xy_v:.3f} (cap {waypoint.max_xy_speed_m_s}), "
                 f"max_z={max_z_v:.3f} (cap {waypoint.max_z_speed_m_s})"
@@ -314,17 +458,29 @@ class RealMultiScrewController:
         waypoints: list[ScrewBoardWaypoint] | None = None,
         arm: ArmHandoffInterface | None = None,
         hardware_confirm_hook: Callable[[ScrewBoardWaypoint], bool] | None = None,
+        dry_run: bool = False,
+        acknowledge_right_hand_linkage: bool = False,
+        allow_uncalibrated_tactile: bool = False,
+        tactile_config: TactileProxyConfig | None = None,
         dt: float = CONTROL_DT,
         slew_rate_rad_s: float = 4.8,
         safe_release_ramp_s: float = 0.40,
         max_screw_time_s: float = 18.0,
-        stall_err_thresh_rad: float = 0.145,
+        stall_err_thresh_rad: float = CONTINUOUS_HARD_STALL_ERR_THRESH_RAD,
         stall_hold_s: float = 0.70,
+        torque_probe_interval_s: float = 0.0,
+        torque_probe_err_thresh_rad: float = TORQUE_PROBE_STALL_ERR_THRESH_RAD,
         max_motor_current_a: float = 1.80,
         runaway_err_rad: float = 0.65,
     ):
+        self.dry_run = bool(dry_run)
+        require_hw_cal = (not self.dry_run) and (obs_modality == MODALITY_WITH_TACTILE) and (not allow_uncalibrated_tactile)
+
         self.bundle_dir = resolve_multi_screw_bundle_dir(
-            bundle_root, hand_side=hand_side, obs_modality=obs_modality,
+            bundle_root,
+            hand_side=hand_side,
+            obs_modality=obs_modality,
+            require_hardware_calibrated=require_hw_cal,
         )
         self.cfg = json.loads((self.bundle_dir / "deploy_config.json").read_text())
         self.hand_side = hand_side
@@ -337,6 +493,29 @@ class RealMultiScrewController:
             else ""
         )
 
+        # P1-6 & P2-2: Strictly block silent mock arm, missing confirm hook, or unacknowledged right-hand linkage in LIVE mode!
+        if not self.dry_run:
+            if arm is None:
+                raise SafetyAbortError(
+                    "Live mode (dry_run=False) requires an explicit real ArmHandoffInterface; "
+                    "pass dry_run=True to use DryRunSimulatedArm."
+                )
+            if isinstance(arm, DryRunSimulatedArm):
+                raise SafetyAbortError(
+                    "Refusing DryRunSimulatedArm when dry_run=False! Pass a real hardware arm driver or set dry_run=True."
+                )
+            if hardware_confirm_hook is None:
+                raise SafetyAbortError(
+                    "Live mode (dry_run=False) requires an explicit hardware_confirm_hook(waypoint) -> bool safety gate."
+                )
+            if self.hand_side == "right" and not acknowledge_right_hand_linkage:
+                raise BundleMismatchError(
+                    f"Right-hand live deployment requires acknowledge_right_hand_linkage=True. {self.hardware_linkage_note}"
+                )
+            self.arm = arm
+        else:
+            self.arm = arm if arm is not None else DryRunSimulatedArm(dt=dt)
+
         self.actor = PureNumpyMultiScrewActor(self.bundle_dir / "actor_policy_weights.npz")
         if self.actor.policy_obs_dim != policy_obs_dim_for_modality(obs_modality):
             raise BundleMismatchError(
@@ -344,6 +523,7 @@ class RealMultiScrewController:
             )
 
         self.knots12 = np.asarray(self.cfg["gait_knots_12"], dtype=np.float64)
+        self.phase_offsets = tuple(float(v) for v in self.cfg.get("gait_phase_offsets", (0.0, 1.0 / 3.0, 2.0 / 3.0)))
         self.q_start20 = np.asarray(self.cfg["start_qpos_rad"], dtype=np.float64)
         self.q_rl_curled8 = self.q_start20[12:].copy()
         self.urdf_lo20 = np.asarray(self.cfg["urdf_lower_20"], dtype=np.float64)
@@ -354,15 +534,20 @@ class RealMultiScrewController:
         self.waypoints = list(waypoints) if waypoints is not None else build_board_waypoints(DEFAULT_4_SCREW_CELLS)
         if not self.waypoints:
             raise ValueError("waypoints must be non-empty")
-        self.arm = arm if arm is not None else DryRunSimulatedArm(dt=dt)
         self.hardware_confirm_hook = hardware_confirm_hook
 
         self.dt = float(dt)
         self.slew_rate = float(slew_rate_rad_s)
         self.safe_release_steps = max(2, int(round(max(0.1, safe_release_ramp_s) / self.dt)))
+        self.max_release_steps = max(self.safe_release_steps + 25, 3 * self.safe_release_steps)
         self.max_screw_steps = max(10, int(round(max(1.0, max_screw_time_s) / self.dt)))
         self.max_motor_current_a = float(max_motor_current_a)
         self.runaway_err_rad = float(runaway_err_rad)
+
+        self.torque_probe_interval_steps = (
+            int(round(float(torque_probe_interval_s) / self.dt)) if float(torque_probe_interval_s) > 0.0 else 0
+        )
+        self.torque_probe_err_thresh_rad = float(torque_probe_err_thresh_rad)
 
         self.obs_hist = MultiScrewObsHistory(self.lower12, self.upper12, obs_modality=self.obs_modality)
         self.stall_detector = ProprioceptiveStallDetector(
@@ -370,27 +555,43 @@ class RealMultiScrewController:
             err_thresh_rad=stall_err_thresh_rad,
             hold_s=stall_hold_s,
         )
-        self.zero_touch_baseline_6 = np.zeros(TACTILE_NUM_SLOTS, dtype=np.float64)
+        self.probe_stall_detector = ProprioceptiveStallDetector(
+            dt=self.dt,
+            err_thresh_rad=self.torque_probe_err_thresh_rad,
+            qd_stall_max_rad_s=0.25,
+            cmd_motion_min_rad_s=0.0,
+            min_dwell_s=0.50,
+            hold_s=0.20,
+            ema_alpha=0.25,
+        )
+        self.tactile_cfg = tactile_config if tactile_config is not None else TactileProxyConfig(force_full_scale=TACTILE_FORCE_SCALE_N)
+        self.zero_touch_baseline_6 = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
+        self._prev_touch_force: np.ndarray | None = None
+        self._prev_touch_valid: np.ndarray | None = None
         self.reset(self.q_start20)
 
     def _clamp_target20(self, q_des: np.ndarray) -> np.ndarray:
         return clamp_rad_for_sdk2(q_des, urdf_lo20=self.urdf_lo20, urdf_hi20=self.urdf_hi20)
 
-    def zero_touch(self, raw_touch_6: np.ndarray | list[float]) -> np.ndarray:
-        """Software mirror of `A3HandApi::zeroTouch()` capturing unloaded 6-slot skin baseline."""
-        arr = np.asarray(raw_touch_6, dtype=np.float64).reshape(TACTILE_NUM_SLOTS)
-        self.zero_touch_baseline_6 = np.where(np.isfinite(arr), arr, 0.0)
+    def zero_touch(self, normalized_baseline_6: np.ndarray | Sequence[float]) -> np.ndarray:
+        """Record post-full-scale normalized 3.0 s max baseline (host-side `zeroTouch()`)."""
+        arr = np.asarray(normalized_baseline_6, dtype=np.float64).reshape(TOUCH_SLOT_COUNT)
+        self.zero_touch_baseline_6 = np.where(np.isfinite(arr), np.maximum(0.0, arr), 0.0)
         return self.zero_touch_baseline_6.copy()
 
     def trigger_estop(self, reason: str = "manual_estop") -> None:
+        # P1-2: Latch E-stop and preserve the FIRST root-cause reason!
+        if not self.estop_latched:
+            self.estop_reason = str(reason)
+        self.estop_latched = True
         self.state = SequentialState.ESTOP_ABORT
-        self.estop_reason = str(reason)
 
     def reset(self, q20_current_rad: np.ndarray | None = None) -> None:
         q0 = self.q_start20.copy() if q20_current_rad is None else np.asarray(q20_current_rad, dtype=np.float64).reshape(20).copy()
         if not np.isfinite(q0).all():
             raise SafetyAbortError("Non-finite initial q20_current_rad")
         self.state = SequentialState.IDLE
+        self.estop_latched = False
         self.estop_reason = ""
         self.current_screw_idx = 0
         self.q_cmd20 = self._clamp_target20(q0)
@@ -401,11 +602,15 @@ class RealMultiScrewController:
         self.phi = 0.0
         self.freq_hz = BASE_FREQ_HZ
         self.screw_step = 0
+        self.probe_step = 0
         self.release_step = 0
         self._release_start_q = self.q_cmd20.copy()
         self.completed_screws: list[dict[str, Any]] = []
+        self._prev_touch_force = None
+        self._prev_touch_valid = None
         self.obs_hist.reset(q0[:12], self.q_cmd20[:12])
         self.stall_detector.reset()
+        self.probe_stall_detector.reset()
 
     def _begin_screw_phase(self, q_meas20: np.ndarray) -> None:
         self.state = SequentialState.SCREWING
@@ -414,30 +619,115 @@ class RealMultiScrewController:
         self.phi = 0.0
         self.freq_hz = BASE_FREQ_HZ
         self.screw_step = 0
+        self.probe_step = 0
+        self._prev_touch_force = None
+        self._prev_touch_valid = None
         self.obs_hist.reset(q_meas20[:12], self.q_cmd20[:12])
         self.stall_detector.reset()
+        self.probe_stall_detector.reset()
 
     def _hand_is_verified_open(self, q_meas20: np.ndarray, tol_rad: float = 0.08) -> bool:
         return bool(float(np.max(np.abs(q_meas20 - self.q_start20))) <= tol_rad)
+
+    def _decode_tactile_input(
+        self,
+        *,
+        touch_slots: Sequence[TouchSlotReading | dict[str, Any]] | None = None,
+        tactile_frame: TactileFrame | None = None,
+        touch_raw_6: np.ndarray | Sequence[float] | None = None,
+    ) -> TactileFrame | None:
+        if self.obs_modality == MODALITY_NO_TACTILE:
+            if touch_slots is not None or tactile_frame is not None or touch_raw_6 is not None:
+                raise SafetyAbortError("Zero-leakage violation: tactile input provided to a 'no_tactile' controller!")
+            return None
+
+        if tactile_frame is not None:
+            self._prev_touch_force = tactile_frame.force_norm.astype(np.float64)
+            self._prev_touch_valid = tactile_frame.valid_mask.astype(np.float64)
+            return tactile_frame
+
+        if touch_slots is not None:
+            frame = decode_sdk2_touch_slots(
+                touch_slots,
+                config=self.tactile_cfg,
+                zero_baseline=self.zero_touch_baseline_6,
+                prev_force_norm=self._prev_touch_force,
+                prev_valid_mask=self._prev_touch_valid,
+                calibrated_for_hardware=not self.dry_run,
+            )
+            self._prev_touch_force = frame.force_norm.astype(np.float64)
+            self._prev_touch_valid = frame.valid_mask.astype(np.float64)
+            return frame
+
+        if touch_raw_6 is not None:
+            arr = np.asarray(touch_raw_6, dtype=np.float64).reshape(TOUCH_SLOT_COUNT)
+            slots = [
+                TouchSlotReading(
+                    rows=1,
+                    cols=1,
+                    mode=TOUCH_MODE_FORCE,
+                    valid=bool(np.isfinite(arr[i])),
+                    vals=[float(arr[i])] if np.isfinite(arr[i]) else [float("nan")],
+                    slot_index=i,
+                )
+                for i in range(TOUCH_SLOT_COUNT)
+            ]
+            frame = decode_sdk2_touch_slots(
+                slots,
+                config=self.tactile_cfg,
+                zero_baseline=self.zero_touch_baseline_6,
+                prev_force_norm=self._prev_touch_force,
+                prev_valid_mask=self._prev_touch_valid,
+                calibrated_for_hardware=not self.dry_run,
+            )
+            self._prev_touch_force = frame.force_norm.astype(np.float64)
+            self._prev_touch_valid = frame.valid_mask.astype(np.float64)
+            return frame
+
+        raise SafetyAbortError("with_tactile controller requires touch_slots, tactile_frame, or touch_raw_6!")
+
+    def _safe_estop_response(self) -> tuple[np.ndarray, dict[str, Any]]:
+        dq_max = self.slew_rate * self.dt
+        q_safe = self._clamp_target20(self.q_start20)
+        self.q_cmd20 = self._clamp_target20(self.q_cmd20 + np.clip(q_safe - self.q_cmd20, -dq_max, dq_max))
+        return self.q_cmd20.copy(), {
+            "state": self.state.value,
+            "estop_latched": bool(self.estop_latched),
+            "estop_reason": self.estop_reason,
+            "hand_side": self.hand_side,
+            "obs_modality": self.obs_modality,
+            "sdk_version": self.sdk_version,
+            "screw_index": int(self.current_screw_idx),
+        }
 
     def step_sdk2_deg(
         self,
         q20_meas_deg: np.ndarray,
         qd20_meas_deg_s: np.ndarray | None = None,
         *,
-        touch_raw_6: np.ndarray | list[float] | None = None,
+        touch_slots: Sequence[TouchSlotReading | dict[str, Any]] | None = None,
+        tactile_frame: TactileFrame | None = None,
+        touch_raw_6: np.ndarray | Sequence[float] | None = None,
         motor_currents_a_20: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Execute one 50 Hz real-hardware tick in native SDK 2.0.0 degree units (`setJointAnglesDeg` ready)."""
-        q_rad = sdk2_deg_to_rad(q20_meas_deg)
-        qd_rad = None if qd20_meas_deg_s is None else sdk2_deg_to_rad(qd20_meas_deg_s)
+        # P1-2: Catch non-finite SDK 2.0.0 degree inputs and LATCH E-stop immediately!
+        try:
+            q_rad = sdk2_deg_to_rad(q20_meas_deg)
+            qd_rad = None if qd20_meas_deg_s is None else sdk2_deg_to_rad(qd20_meas_deg_s)
+        except Exception as exc:
+            self.trigger_estop(f"non_finite_sdk2_encoder_deg:{exc}")
+            q_cmd_rad, tel = self._safe_estop_response()
+            return rad_to_sdk2_deg(q_cmd_rad, strict=True), tel
+
         q_cmd_rad, tel = self.step_rad(
             q_rad,
             qd_rad,
+            touch_slots=touch_slots,
+            tactile_frame=tactile_frame,
             touch_raw_6=touch_raw_6,
             motor_currents_a_20=motor_currents_a_20,
         )
-        # STRICT SDK 2.0.0 whole-frame rotary validation on every single frame!
         q_cmd_deg = rad_to_sdk2_deg(q_cmd_rad, strict=True)
         return q_cmd_deg, tel
 
@@ -446,12 +736,18 @@ class RealMultiScrewController:
         q20_meas_rad: np.ndarray,
         qd20_meas_rad_s: np.ndarray | None = None,
         *,
-        touch_raw_6: np.ndarray | list[float] | None = None,
+        touch_slots: Sequence[TouchSlotReading | dict[str, Any]] | None = None,
+        tactile_frame: TactileFrame | None = None,
+        touch_raw_6: np.ndarray | Sequence[float] | None = None,
         motor_currents_a_20: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
+        if self.estop_latched or self.state == SequentialState.ESTOP_ABORT:
+            return self._safe_estop_response()
+
         q_meas = np.asarray(q20_meas_rad, dtype=np.float64).reshape(20)
         if not np.isfinite(q_meas).all():
             self.trigger_estop("non_finite_encoder_reading")
+            return self._safe_estop_response()
 
         if qd20_meas_rad_s is None:
             qd_raw = (q_meas - self._q_prev_meas) / self.dt
@@ -461,6 +757,7 @@ class RealMultiScrewController:
             qd_meas = np.asarray(qd20_meas_rad_s, dtype=np.float64).reshape(20)
             if not np.isfinite(qd_meas).all():
                 self.trigger_estop("non_finite_velocity_reading")
+                return self._safe_estop_response()
         self._q_prev_meas = q_meas.copy()
 
         # Over-current & tracking-runaway hardware safety guard
@@ -468,34 +765,18 @@ class RealMultiScrewController:
             curr = np.asarray(motor_currents_a_20, dtype=np.float64).reshape(20)
             if not np.isfinite(curr).all() or float(np.max(np.abs(curr))) > self.max_motor_current_a:
                 self.trigger_estop(f"over_current_abort(max={float(np.max(np.abs(curr))):.2f}A)")
-        if self.state == SequentialState.SCREWING:
+                return self._safe_estop_response()
+        if self.state in (SequentialState.SCREWING, SequentialState.TORQUE_PROBE):
             max_track_err = float(np.max(np.abs(self.q_cmd20[:12] - q_meas[:12])))
             if max_track_err > self.runaway_err_rad:
                 self.trigger_estop(f"tracking_runaway_abort(err={max_track_err:.3f}rad)")
-
-        # Sanitize optional 6-slot kFunTouchData (0x04) frame (NaN -> 0.0 + valid mask)
-        touch_norm, touch_valid = sanitize_touch_frame_6(
-            touch_raw_6, zero_baseline_6=self.zero_touch_baseline_6,
-        )
-
-        # E-STOP: smoothly command safe open posture and refuse further state transitions
-        if self.state == SequentialState.ESTOP_ABORT:
-            dq_max = self.slew_rate * self.dt
-            q_safe = self._clamp_target20(self.q_start20)
-            self.q_cmd20 = self._clamp_target20(self.q_cmd20 + np.clip(q_safe - self.q_cmd20, -dq_max, dq_max))
-            return self.q_cmd20.copy(), {
-                "state": self.state.value,
-                "estop_reason": self.estop_reason,
-                "hand_side": self.hand_side,
-                "obs_modality": self.obs_modality,
-                "sdk_version": self.sdk_version,
-                "screw_index": int(self.current_screw_idx),
-            }
+                return self._safe_estop_response()
 
         if self.state == SequentialState.COMPLETE:
             self.q_cmd20 = self._clamp_target20(self.q_start20)
             return self.q_cmd20.copy(), {
                 "state": self.state.value,
+                "estop_latched": False,
                 "hand_side": self.hand_side,
                 "obs_modality": self.obs_modality,
                 "sdk_version": self.sdk_version,
@@ -509,13 +790,17 @@ class RealMultiScrewController:
                 self.release_step = 0
                 self.state = SequentialState.SAFE_RELEASE
                 return self.q_cmd20.copy(), {"state": self.state.value, "note": "opening_before_approach"}
-            self.state = SequentialState.ARM_APPROACH
             wp0 = self.waypoints[self.current_screw_idx]
-            transit = self.arm.move_to_waypoint(
-                wp0,
-                hand_verified_open=True,
-                confirm_hook=self.hardware_confirm_hook,
-            )
+            try:
+                self.state = SequentialState.ARM_APPROACH
+                transit = self.arm.move_to_waypoint(
+                    wp0,
+                    hand_verified_open=True,
+                    confirm_hook=self.hardware_confirm_hook,
+                )
+            except Exception as exc:
+                self.trigger_estop(f"arm_approach_abort:{exc}")
+                raise
             self._begin_screw_phase(q_meas)
             return self.q_cmd20.copy(), {
                 "state": self.state.value,
@@ -528,7 +813,13 @@ class RealMultiScrewController:
         if self.state == SequentialState.SCREWING:
             if not self.arm.is_locked():
                 self.trigger_estop("arm_unlocked_during_screwing")
-                return self.q_cmd20.copy(), {"state": self.state.value, "estop_reason": self.estop_reason}
+                return self._safe_estop_response()
+
+            t_frame = self._decode_tactile_input(
+                touch_slots=touch_slots,
+                tactile_frame=tactile_frame,
+                touch_raw_6=touch_raw_6,
+            )
 
             actor_obs = self.obs_hist.build(
                 q_meas[:12],
@@ -537,8 +828,7 @@ class RealMultiScrewController:
                 self.prev_act13,
                 self.phi,
                 self.freq_hz,
-                touch_norm_6=touch_norm if self.obs_modality == "with_tactile" else None,
-                touch_valid_6=touch_valid if self.obs_modality == "with_tactile" else None,
+                tactile_frame=t_frame,
                 push_history=True,
             )
             act13 = self.actor(actor_obs).astype(np.float64)
@@ -563,8 +853,8 @@ class RealMultiScrewController:
                 q_meas[:12],
                 qd_meas[:12],
                 self.q_cmd20[:12],
-                touch_norm_6=touch_norm if self.obs_modality == "with_tactile" else None,
-                touch_valid_6=touch_valid if self.obs_modality == "with_tactile" else None,
+                touch_norm_6=t_frame.force_norm if t_frame is not None else None,
+                touch_valid_6=t_frame.valid_mask if t_frame is not None else None,
             )
             self.prev_act13 = act13.copy()
             self.q_cmd20 = q_out.copy()
@@ -573,17 +863,15 @@ class RealMultiScrewController:
             timed_out = self.screw_step >= self.max_screw_steps
             if stall["stall_detected"] or timed_out:
                 reason = stall["trigger_reason"] if stall["stall_detected"] else "max_screw_time_timeout"
-                self.completed_screws.append({
-                    "screw_index": int(self.current_screw_idx),
-                    "cell": [int(self.waypoints[self.current_screw_idx].col), int(self.waypoints[self.current_screw_idx].row)],
-                    "steps": int(self.screw_step),
-                    "duration_s": round(self.screw_step * self.dt, 3),
-                    "completion_reason": reason,
-                    "err_ema_rad": stall["err_ema_rad"],
-                })
-                self.state = SequentialState.SAFE_RELEASE
-                self._release_start_q = self.q_cmd20.copy()
-                self.release_step = 0
+                self._complete_current_screw(reason, stall["err_ema_rad"])
+            elif (
+                self.torque_probe_interval_steps > 0
+                and self.screw_step > BLEND_STEPS + 20
+                and self.screw_step % self.torque_probe_interval_steps == 0
+            ):
+                self.state = SequentialState.TORQUE_PROBE
+                self.probe_step = 0
+                self.probe_stall_detector.reset()
 
             return q_out.copy(), {
                 "state": self.state.value,
@@ -597,9 +885,42 @@ class RealMultiScrewController:
                 "stall": stall,
             }
 
+        # State TORQUE_PROBE: optional periodic 3-finger synchronous CW probe (<= 4.0 N, calibrated 0.0175 rad)
+        if self.state == SequentialState.TORQUE_PROBE:
+            if not self.arm.is_locked():
+                self.trigger_estop("arm_unlocked_during_torque_probe")
+                return self._safe_estop_response()
+            sweep_steps = 25
+            hold_steps = 20
+            s_frac = min(1.0, (self.probe_step + 1) / float(sweep_steps))
+            q_des = self._clamp_target20(
+                compute_sync_cw_torque_probe_20(self.knots12, self.q_rl_curled8, s_frac, phase_offsets=self.phase_offsets)
+            )
+            dq_max = self.slew_rate * self.dt
+            q_out = self._clamp_target20(self.q_cmd20 + np.clip(q_des - self.q_cmd20, -dq_max, dq_max))
+            p_stall = self.probe_stall_detector.update(q_meas[:12], qd_meas[:12], q_out[:12])
+            self.q_cmd20 = q_out.copy()
+            self.probe_step += 1
+
+            if p_stall["stall_detected"]:
+                self._complete_current_screw("torque_probe_stall", p_stall["err_ema_rad"])
+            elif self.probe_step >= sweep_steps + hold_steps:
+                # Screw yielded freely -> resume cyclic screwing!
+                self.state = SequentialState.SCREWING
+            return q_out.copy(), {
+                "state": self.state.value,
+                "screw_index": int(self.current_screw_idx),
+                "probe_step": int(self.probe_step),
+                "probe_stall": p_stall,
+            }
+
         # State SAFE_RELEASE: smooth cosine open ramp back to wide safe pre-approach `q_start20`
         if self.state == SequentialState.SAFE_RELEASE:
             self.release_step += 1
+            if self.release_step > self.max_release_steps:
+                self.trigger_estop("safe_release_timeout_jammed")
+                return self._safe_estop_response()
+
             alpha = 0.5 - 0.5 * math.cos(math.pi * min(1.0, self.release_step / float(self.safe_release_steps)))
             q_des = self._clamp_target20((1.0 - alpha) * self._release_start_q + alpha * self.q_start20)
             dq_max = self.slew_rate * self.dt
@@ -608,19 +929,23 @@ class RealMultiScrewController:
             transit_rec = None
             if self.release_step >= self.safe_release_steps and self._hand_is_verified_open(q_meas):
                 if len(self.completed_screws) == 0:
-                    # Initial opening before screw 0
                     self.state = SequentialState.IDLE
                 elif self.current_screw_idx + 1 >= len(self.waypoints):
                     self.state = SequentialState.COMPLETE
                 else:
-                    self.current_screw_idx += 1
-                    self.state = SequentialState.ARM_INDEX_NEXT
-                    wp_next = self.waypoints[self.current_screw_idx]
-                    transit_rec = self.arm.move_to_waypoint(
-                        wp_next,
-                        hand_verified_open=True,
-                        confirm_hook=self.hardware_confirm_hook,
-                    )
+                    next_idx = self.current_screw_idx + 1
+                    wp_next = self.waypoints[next_idx]
+                    try:
+                        self.state = SequentialState.ARM_INDEX_NEXT
+                        transit_rec = self.arm.move_to_waypoint(
+                            wp_next,
+                            hand_verified_open=True,
+                            confirm_hook=self.hardware_confirm_hook,
+                        )
+                    except Exception as exc:
+                        self.trigger_estop(f"arm_index_abort:{exc}")
+                        raise
+                    self.current_screw_idx = next_idx
                     self._begin_screw_phase(q_meas)
 
             return self.q_cmd20.copy(), {
@@ -632,7 +957,21 @@ class RealMultiScrewController:
                 "arm_transit": transit_rec,
             }
 
-        raise SafetyAbortError(f"Unhandled state: {self.state}")
+        self.trigger_estop(f"unhandled_state:{self.state}")
+        return self._safe_estop_response()
+
+    def _complete_current_screw(self, reason: str, err_ema_rad: float) -> None:
+        self.completed_screws.append({
+            "screw_index": int(self.current_screw_idx),
+            "cell": [int(self.waypoints[self.current_screw_idx].col), int(self.waypoints[self.current_screw_idx].row)],
+            "steps": int(self.screw_step),
+            "duration_s": round(self.screw_step * self.dt, 3),
+            "completion_reason": str(reason),
+            "err_ema_rad": float(err_ema_rad),
+        })
+        self.state = SequentialState.SAFE_RELEASE
+        self._release_start_q = self.q_cmd20.copy()
+        self.release_step = 0
 
 
 def run_dry_run_benchmark(
@@ -643,8 +982,11 @@ def run_dry_run_benchmark(
     n_screws: int = 4,
     stall_after_steps: int = 85,
 ) -> dict[str, Any]:
-    """Run an end-to-end zero-hardware SDK 2.0.0 dry-run across `n_screws` with simulated stall & arm transits."""
-    cells = DEFAULT_4_SCREW_CELLS[:n_screws]
+    """Run an end-to-end zero-hardware SDK 2.0.0 dry-run across `1..20` screws with simulated stall & arm transits."""
+    if isinstance(n_screws, bool) or not (1 <= int(n_screws) <= len(ALL_20_SCREW_CELLS)):
+        raise ValueError(f"n_screws must be an integer in 1..{len(ALL_20_SCREW_CELLS)}, got {n_screws!r}")
+    n_sc = int(n_screws)
+    cells = DEFAULT_4_SCREW_CELLS[:n_sc] if n_sc <= len(DEFAULT_4_SCREW_CELLS) else ALL_20_SCREW_CELLS[:n_sc]
     waypoints = build_board_waypoints(cells)
     arm = DryRunSimulatedArm()
     confirmed_indices: list[int] = []
@@ -660,6 +1002,7 @@ def run_dry_run_benchmark(
         waypoints=waypoints,
         arm=arm,
         hardware_confirm_hook=_dry_confirm,
+        dry_run=True,
         stall_err_thresh_rad=0.14,
         stall_hold_s=0.30,
     )
@@ -669,14 +1012,14 @@ def run_dry_run_benchmark(
     latencies_ms: list[float] = []
     screw_ticks = 0
     total_ticks = 0
+    max_total_ticks = max(2000, n_sc * 400)
 
-    while ctrl.state != SequentialState.COMPLETE and total_ticks < 2000:
+    while ctrl.state != SequentialState.COMPLETE and total_ticks < max_total_ticks:
         q_meas_deg = rad_to_sdk2_deg(q_sim, strict=True)
         qd_meas_deg = np.rad2deg(qd_sim).astype(np.float32)
 
-        # Simulate realistic 6-slot kFunTouchData (0x04) frame (including a NaN on inactive slot 4 to verify sanitization!)
         touch_frame = None
-        if obs_modality == "with_tactile":
+        if obs_modality == MODALITY_WITH_TACTILE:
             load = 2.6 if (ctrl.state == SequentialState.SCREWING and screw_ticks >= stall_after_steps) else 1.4
             touch_frame = np.array([load, load * 0.9, load * 1.05, 0.0, np.nan, 0.0], dtype=np.float64)
 
@@ -690,11 +1033,14 @@ def run_dry_run_benchmark(
         if ctrl.state == SequentialState.SCREWING:
             screw_ticks = int(tel.get("screw_step", screw_ticks + 1))
             if screw_ticks >= stall_after_steps:
-                # Simulate bottomed-out screw resistance holding fingers ~0.22 rad behind commanded target
                 q_target_blocked = q_sim + 0.05 * (q_cmd_rad - q_sim)
                 qd_sim = (q_target_blocked - q_sim) / ctrl.dt
                 q_sim = q_target_blocked
-                q_sim[:12] = np.clip(q_cmd_rad[:12] - 0.22 * np.sign(q_cmd_rad[:12] - ctrl.q_start20[:12] + 1e-3), ctrl.urdf_lo20[:12], ctrl.urdf_hi20[:12])
+                q_sim[:12] = np.clip(
+                    q_cmd_rad[:12] - 0.22 * np.sign(q_cmd_rad[:12] - ctrl.q_start20[:12] + 1e-3),
+                    ctrl.urdf_lo20[:12],
+                    ctrl.urdf_hi20[:12],
+                )
             else:
                 q_next = q_sim + 0.85 * (q_cmd_rad - q_sim)
                 qd_sim = (q_next - q_sim) / ctrl.dt
@@ -707,7 +1053,7 @@ def run_dry_run_benchmark(
         total_ticks += 1
 
     if ctrl.state != SequentialState.COMPLETE:
-        raise RuntimeError(f"Dry-run did not complete all {n_screws} screws (final state={ctrl.state})")
+        raise RuntimeError(f"Dry-run did not complete all {n_sc} screws (final state={ctrl.state}, estop={ctrl.estop_reason})")
 
     lat_arr = np.asarray(latencies_ms, dtype=np.float64)
     return {
@@ -738,13 +1084,20 @@ def main() -> None:
     args = p.parse_args()
 
     if not args.dry_run:
-        ctrl = RealMultiScrewController(args.bundle, hand_side=args.hand_side, obs_modality=args.obs_modality)
-        if ctrl.hardware_linkage_note:
-            print(f"[RIGHT-HAND SDK 2.0.0 NOTE] {ctrl.hardware_linkage_note}")
+        target = resolve_multi_screw_bundle_dir(
+            args.bundle,
+            hand_side=args.hand_side,
+            obs_modality=args.obs_modality,
+            require_hardware_calibrated=(args.obs_modality == MODALITY_WITH_TACTILE),
+        )
+        cfg = json.loads((target / "deploy_config.json").read_text())
+        if args.hand_side == "right":
+            print(f"[RIGHT-HAND SDK 2.0.0 NOTE] {cfg.get('right_hand_linkage_note', RIGHT_HAND_SDK2_LINKAGE_NOTE)}")
         print(
-            f"Loaded validated bundle: model={ctrl.hand_model} side={ctrl.hand_side} "
-            f"modality={ctrl.obs_modality} sdk={ctrl.sdk_version} dim={ctrl.actor.policy_obs_dim}. "
-            "Pass --dry-run for simulated sequential execution or import RealMultiScrewController in your SDK 2.0.0 loop."
+            f"Validated bundle: model={cfg['hand_model']} side={cfg['hand_side']} "
+            f"modality={cfg['obs_modality']} sdk={cfg['sdk_version']} dim={cfg['policy_obs_dim']}. "
+            "Pass --dry-run for simulated sequential execution, or instantiate RealMultiScrewController(..., "
+            "arm=<real_arm>, hardware_confirm_hook=<fn>, dry_run=False) in your hardware SDK 2.0.0 loop."
         )
         return
 

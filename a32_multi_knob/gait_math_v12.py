@@ -1,14 +1,15 @@
 """Pure-NumPy shared contracts, 2x2 observation builders, stall detector, and arm-wrist indexing interface.
 
 Zero Newton/MuJoCo/PyTorch dependencies so training (`rl_worker_v12.py`), verification, and standalone
-real-hardware deployment (`deploy_real_multi_screw.py`) execute identical math down to float32 precision.
+real-hardware deployment (`deploy_real_multi_screw.py`) execute bit-exact identical math.
 
-2x2 Matrix Observation Contract:
+2x2 Matrix Observation Contract (unified with `a32_knob_sim2real.tactile_proxy`):
   - `hand_side`    in `{"left", "right"}` (separate policies, NEVER mirrored for CW screwing!)
   - `obs_modality` in `{"no_tactile", "with_tactile"}`:
       * `no_tactile`   -> `POLICY_OBS_DIM = 197` (100% pure proprioception: 53D current + 4x36D history)
-      * `with_tactile` -> `POLICY_OBS_DIM = 233` (197D proprioception + 12D current kFunTouchData(0x04)
-                           `[touch_norm6, touch_valid6]` + 4x6D=24D tactile history)
+      * `with_tactile` -> `POLICY_OBS_DIM = 233` (197D proprioception + canonical 36D SDK 2.0.0
+                           `kFunTouchData (0x04)` tactile vector: `[valid_mask(6), force_norm(6),
+                           contact_flag(6), centroid_u(6), centroid_v(6), force_delta(6)]`)
   - Training-only Critic privileged extras: `PRIV_OBS_DIM = 48` (strictly sliced out of Actor!).
       * `no_tactile`   Critic = `245D`
       * `with_tactile` Critic = `281D`
@@ -22,16 +23,20 @@ from typing import Any
 
 import numpy as np
 
-from a32_multi_knob.tactile_proxy_v2 import (
+from a32_knob_sim2real.sdk_v2 import VALID_HAND_SIDES
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
     TACTILE_FEATURE_DIM,
-    TACTILE_NUM_SLOTS,
-    TACTILE_PROTOCOL_NAME,
-    sanitize_touch_frame_6,
+    TOUCH_SLOT_COUNT,
+    VALID_MODALITIES,
+    TactileFrame,
+    assemble_actor_observation,
+    tactile_feature_dim_for_modality,
 )
 
 
-VALID_OBS_MODALITIES: tuple[str, ...] = ("no_tactile", "with_tactile")
-VALID_HAND_SIDES: tuple[str, ...] = ("left", "right")
+VALID_OBS_MODALITIES: tuple[str, ...] = VALID_MODALITIES
 
 # 50 Hz real-hardware control & residual tripod gait constants
 CONTROL_HZ = 50.0
@@ -51,14 +56,17 @@ HIST_FRAME_DIM = 36        # [q12_norm (12), q_err12_scaled (12), prev_act12 (12
 CURR_FRAME_DIM = 53        # [q12_norm (12), qd12_scaled (12), q_err12_scaled (12), prev_act13 (13), gait_phase4 (4)]
 PROPRIO_OBS_DIM = CURR_FRAME_DIM + HIST_LEN * HIST_FRAME_DIM  # 197D
 
-# Tactile-augmented extra dims (strictly SDK 2.0.0 kFunTouchData 0x04)
-TACTILE_HIST_DIM = HIST_LEN * TACTILE_NUM_SLOTS               # 24D
-TACTILE_EXTRA_OBS_DIM = TACTILE_FEATURE_DIM + TACTILE_HIST_DIM  # 12 + 24 = 36D
-
 # Training-only Critic privileged extras (NEVER exposed to Actor!)
 #   knob_kin(9) + finger_force_3d_norm(12) + board_force(1) + neighbor_force(1)
 #   + pad_rel_knob(9) + tau_shares(3) + dr_params(13) = 48D
 PRIV_OBS_DIM = 48
+
+# Nominal 4.0 N hardware-safe redline used to normalize simulated contact forces into [0, 1] tactile load
+TACTILE_FORCE_SCALE_N = 4.0
+
+# Calibrated stall thresholds verified in Newton/MuJoCo (free 3 mNm <= 0.0163 rad vs jammed >= 0.0270 rad)
+TORQUE_PROBE_STALL_ERR_THRESH_RAD = 0.0175
+CONTINUOUS_HARD_STALL_ERR_THRESH_RAD = 0.145
 
 # Exact 4x5 birch board screw grid coordinates (meters)
 GRID_COLS_X_M: tuple[float, ...] = (-0.084, -0.028, 0.028, 0.084)         # dx = 56 mm
@@ -81,11 +89,7 @@ ALL_20_SCREW_CELLS: tuple[tuple[int, int], ...] = (
 
 
 def policy_obs_dim_for_modality(obs_modality: str) -> int:
-    if obs_modality == "no_tactile":
-        return PROPRIO_OBS_DIM
-    if obs_modality == "with_tactile":
-        return PROPRIO_OBS_DIM + TACTILE_EXTRA_OBS_DIM
-    raise ValueError(f"Unsupported obs_modality={obs_modality!r}; expected one of {VALID_OBS_MODALITIES}")
+    return PROPRIO_OBS_DIM + tactile_feature_dim_for_modality(obs_modality)
 
 
 def critic_obs_dim_for_modality(obs_modality: str) -> int:
@@ -95,6 +99,8 @@ def critic_obs_dim_for_modality(obs_modality: str) -> int:
 def eval_gait_knots(knots12: np.ndarray, phi: float) -> np.ndarray:
     """Periodic linear interpolation over C-infinity Fourier-smoothed 12D CW tripod gait knots."""
     n = int(knots12.shape[0])
+    if n <= 0:
+        raise ValueError("knots12 must be non-empty")
     x = (float(phi) % 1.0) * n
     i0 = int(math.floor(x)) % n
     i1 = (i0 + 1) % n
@@ -109,6 +115,8 @@ def normalize_q12(q12: np.ndarray, lower12: np.ndarray, span12: np.ndarray) -> n
 class MultiScrewObsHistory:
     """Modality-aware Actor observation builder (`no_tactile`: 197D, `with_tactile`: 233D).
 
+    Uses canonical `a32_knob_sim2real.tactile_proxy.assemble_actor_observation` so `no_tactile`
+    strictly rejects any tactile input and `with_tactile` uses the canonical 36D SDK 2.0.0 schema.
     Zero privileged simulator variables enter this builder.
     """
 
@@ -117,34 +125,30 @@ class MultiScrewObsHistory:
         lower12: np.ndarray,
         upper12: np.ndarray,
         *,
-        obs_modality: str = "no_tactile",
+        obs_modality: str = MODALITY_NO_TACTILE,
     ):
         if obs_modality not in VALID_OBS_MODALITIES:
-            raise ValueError(f"Invalid obs_modality={obs_modality!r}")
+            raise ValueError(f"Invalid obs_modality={obs_modality!r}; expected {VALID_OBS_MODALITIES}")
         self.obs_modality = obs_modality
         self.policy_obs_dim = policy_obs_dim_for_modality(obs_modality)
-        self.lower12 = np.asarray(lower12, dtype=np.float64).copy()
-        self.upper12 = np.asarray(upper12, dtype=np.float64).copy()
+        self.lower12 = np.asarray(lower12, dtype=np.float64).reshape(12).copy()
+        self.upper12 = np.asarray(upper12, dtype=np.float64).reshape(12).copy()
+        if not (np.isfinite(self.lower12).all() and np.isfinite(self.upper12).all()):
+            raise ValueError("lower12/upper12 must be finite")
         self.span12 = np.maximum(self.upper12 - self.lower12, 1e-6)
         self.hist = np.zeros((HIST_LEN, HIST_FRAME_DIM), dtype=np.float64)
-        self.tactile_hist = np.zeros((HIST_LEN, TACTILE_NUM_SLOTS), dtype=np.float64)
 
     def reset(
         self,
         q12_meas: np.ndarray,
         q12_cmd: np.ndarray,
-        touch_norm_6: np.ndarray | None = None,
     ) -> None:
-        q_n = normalize_q12(q12_meas, self.lower12, self.span12)
-        q_err = np.clip((q12_cmd - q12_meas) / 0.20, -5.0, 5.0)
+        qm = np.asarray(q12_meas, dtype=np.float64).reshape(12)
+        qc = np.asarray(q12_cmd, dtype=np.float64).reshape(12)
+        q_n = normalize_q12(qm, self.lower12, self.span12)
+        q_err = np.clip((qc - qm) / 0.20, -5.0, 5.0)
         frame = np.concatenate([q_n, q_err, np.zeros(12, dtype=np.float64)])
         self.hist[:] = frame[None, :]
-        if touch_norm_6 is None:
-            self.tactile_hist.fill(0.0)
-        else:
-            tn = np.asarray(touch_norm_6, dtype=np.float64).reshape(TACTILE_NUM_SLOTS)
-            tn = np.where(np.isfinite(tn), np.clip(tn, 0.0, 2.0), 0.0)
-            self.tactile_hist[:] = tn[None, :]
 
     def build(
         self,
@@ -155,51 +159,51 @@ class MultiScrewObsHistory:
         phi: float,
         freq_hz: float,
         *,
-        touch_norm_6: np.ndarray | None = None,
-        touch_valid_6: np.ndarray | None = None,
+        tactile_frame: TactileFrame | np.ndarray | None = None,
         push_history: bool = True,
     ) -> np.ndarray:
-        q_n = normalize_q12(q12_meas, self.lower12, self.span12)
-        qd_s = np.clip(qd12_meas / 6.0, -5.0, 5.0)
-        q_err = np.clip((q12_cmd - q12_meas) / 0.20, -5.0, 5.0)
+        qm = np.asarray(q12_meas, dtype=np.float64).reshape(12)
+        qdm = np.asarray(qd12_meas, dtype=np.float64).reshape(12)
+        qc = np.asarray(q12_cmd, dtype=np.float64).reshape(12)
+        pa = np.asarray(prev_act13, dtype=np.float64).reshape(ACT_DIM)
+
+        q_n = normalize_q12(qm, self.lower12, self.span12)
+        qd_s = np.clip(qdm / 6.0, -5.0, 5.0)
+        q_err = np.clip((qc - qm) / 0.20, -5.0, 5.0)
         gait_feat = np.array([
-            math.sin(2.0 * math.pi * phi),
-            math.cos(2.0 * math.pi * phi),
-            math.sin(6.0 * math.pi * phi),
+            math.sin(2.0 * math.pi * float(phi)),
+            math.cos(2.0 * math.pi * float(phi)),
+            math.sin(6.0 * math.pi * float(phi)),
             float(freq_hz) / 2.5,
         ], dtype=np.float64)
 
-        curr = np.concatenate([q_n, qd_s, q_err, prev_act13, gait_feat])
-        prop = np.concatenate([curr, self.hist.ravel()])
+        curr = np.concatenate([q_n, qd_s, q_err, pa, gait_feat])
+        prop = np.clip(np.concatenate([curr, self.hist.ravel()]), -20.0, 20.0).astype(np.float32)
+        if prop.shape != (PROPRIO_OBS_DIM,):
+            raise RuntimeError(f"Unexpected proprio obs shape {prop.shape}; expected ({PROPRIO_OBS_DIM},)")
+
         if push_history:
             self.hist[1:] = self.hist[:-1]
-            self.hist[0] = np.concatenate([q_n, q_err, prev_act13[:12]])
+            self.hist[0] = np.concatenate([q_n, q_err, pa[:12]])
 
-        if self.obs_modality == "no_tactile":
-            assert prop.shape == (PROPRIO_OBS_DIM,)
-            return np.clip(prop, -20.0, 20.0).astype(np.float32)
-
-        # `with_tactile`: strictly sanitized 6-slot kFunTouchData (0x04) + valid mask + 4-step history
-        if touch_norm_6 is None:
-            t_norm = np.zeros(TACTILE_NUM_SLOTS, dtype=np.float64)
-            t_valid = np.zeros(TACTILE_NUM_SLOTS, dtype=np.float64)
+        if self.obs_modality == MODALITY_NO_TACTILE:
+            out = assemble_actor_observation(
+                prop,
+                None,
+                modality=MODALITY_NO_TACTILE,
+                expected_proprio_dim=PROPRIO_OBS_DIM,
+            )
         else:
-            tn_arr = np.asarray(touch_norm_6, dtype=np.float64).reshape(TACTILE_NUM_SLOTS)
-            fin = np.isfinite(tn_arr)
-            t_norm = np.where(fin, np.clip(tn_arr, 0.0, 2.0), 0.0)
-            if touch_valid_6 is None:
-                t_valid = fin.astype(np.float64)
-            else:
-                tv_arr = np.asarray(touch_valid_6, dtype=np.float64).reshape(TACTILE_NUM_SLOTS)
-                t_valid = np.where(fin & np.isfinite(tv_arr), np.clip(tv_arr, 0.0, 1.0), 0.0)
-                t_norm = np.where(t_valid > 0.5, t_norm, 0.0)
-
-        out = np.concatenate([prop, t_norm, t_valid, self.tactile_hist.ravel()])
-        if push_history:
-            self.tactile_hist[1:] = self.tactile_hist[:-1]
-            self.tactile_hist[0] = t_norm
-        assert out.shape == (self.policy_obs_dim,)
-        return np.clip(out, -20.0, 20.0).astype(np.float32)
+            t_in = np.zeros(TACTILE_FEATURE_DIM, dtype=np.float32) if tactile_frame is None else tactile_frame
+            out = assemble_actor_observation(
+                prop,
+                t_in,
+                modality=MODALITY_WITH_TACTILE,
+                expected_proprio_dim=PROPRIO_OBS_DIM,
+            )
+        if out.shape != (self.policy_obs_dim,):
+            raise RuntimeError(f"Actor obs dim mismatch: got {out.shape}, expected ({self.policy_obs_dim},)")
+        return out
 
 
 def compute_residual_target_20(
@@ -218,8 +222,10 @@ def compute_residual_target_20(
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Deterministic 13D residual action -> 20D joint target mapping shared by training & real deployment."""
     act = np.clip(np.asarray(action13, dtype=np.float64).reshape(ACT_DIM), -1.0, 1.0)
+    if not np.isfinite(act).all():
+        raise ValueError("Non-finite action passed to compute_residual_target_20")
     freq_hz = float(np.clip(BASE_FREQ_HZ + FREQ_SPAN_HZ * act[12], MIN_FREQ_HZ, MAX_FREQ_HZ))
-    phi_next = (float(phi) + freq_hz * dt) % 1.0
+    phi_next = (float(phi) + freq_hz * float(dt)) % 1.0
 
     res_next = (1.0 - RES_ALPHA) * res12_state + RES_ALPHA * (RES_SCALE_RAD * act[:12])
     q_ref12 = eval_gait_knots(knots12, phi_next)
@@ -241,13 +247,15 @@ def compute_sync_cw_torque_probe_20(
     *,
     phase_offsets: tuple[float, float, float] = (0.0, 1.0 / 3.0, 2.0 / 3.0),
 ) -> np.ndarray:
-    """3-finger synchronous CW torque-verification probe (<= 2.6 N) for pure-proprioception bottom-out detection.
+    """3-finger synchronous CW torque-verification probe (<= 4.0 N) for pure-proprioception bottom-out detection.
 
-    Places Thumb, Index, and Middle simultaneously in their inward CW stance window (`u_local in [0.15, 0.55]`):
-      - Free / sticky screw (<= 15 mNm): knob yields CW -> 12-joint hold RMS error settles <= 0.0155 rad.
-      - Bottomed-out / jammed screw: knob resists rotation -> hold RMS error stays >= 0.020..0.035 rad!
+    Places Thumb, Index, and Middle simultaneously in their inward CW stance window (`u_local in [0.16, 0.46]`):
+      - Free / sticky screw (<= 15 mNm): knob yields CW -> 12-joint hold RMS error settles <= 0.0165 rad.
+      - Bottomed-out / jammed screw: knob resists rotation -> hold RMS error stays >= 0.025..0.035 rad!
     Uses strictly proprioception (ZERO `screw_z` oracle!).
     """
+    if not math.isfinite(float(s_frac)):
+        raise ValueError(f"Non-finite s_frac={s_frac!r}")
     u_local = 0.16 + 0.30 * float(np.clip(s_frac, 0.0, 1.0))
     q12 = np.empty(12, dtype=np.float64)
     for fi in range(3):
@@ -265,28 +273,13 @@ def compute_sync_cw_torque_probe_20(
 
 
 class ProprioceptiveStallDetector:
-    """Detects screw bottom-out / torque-stall using ONLY real-robot sensors (ZERO sim `screw_z` oracle!).
-
-    Trigger logic:
-      - Primary signal (always active in both `no_tactile` & `with_tactile`):
-          * EMA of 12-joint active finger tracking deflection `err_rms = sqrt(mean((q_cmd - q_meas)^2))`
-            exceeds `err_thresh_rad` AND measured joint velocity RMS `qd_rms` is quiescent (`<= qd_stall_max_rad_s`)
-            while commanded target keeps trying to drive (`cmd_motion_rms >= cmd_motion_min_rad_s`),
-            OR sustained high tracking deflection `err_ema >= 1.30 * err_thresh_rad` (hard torque lock).
-      - Optional corroboration (`with_tactile` when valid slots present):
-          * If >= 2 active tripod tactile slots (`thumb/index/middle`) are valid and read sustained load
-            `>= tactile_load_thresh`, lowers the required tracking deflection threshold slightly (0.85x),
-            while remaining 100% functional if tactile slots drop out (`valid == 0`).
-      - Dwell & hold protection:
-          * Ignores initial blend-in (`step < min_dwell_steps`) so initial engagement never false-triggers.
-          * Requires `hold_steps` consecutive stall ticks (`default 0.70 s`) before asserting `stall_detected`.
-    """
+    """Detects screw bottom-out / torque-stall using ONLY real-robot sensors (ZERO sim `screw_z` oracle!)."""
 
     def __init__(
         self,
         *,
         dt: float = CONTROL_DT,
-        err_thresh_rad: float = 0.145,
+        err_thresh_rad: float = CONTINUOUS_HARD_STALL_ERR_THRESH_RAD,
         qd_stall_max_rad_s: float = 0.90,
         cmd_motion_min_rad_s: float = 0.15,
         min_dwell_s: float = 1.20,
@@ -294,12 +287,26 @@ class ProprioceptiveStallDetector:
         ema_alpha: float = 0.15,
         tactile_load_thresh: float = 0.35,
     ):
+        for name, val in (
+            ("dt", dt),
+            ("err_thresh_rad", err_thresh_rad),
+            ("qd_stall_max_rad_s", qd_stall_max_rad_s),
+            ("cmd_motion_min_rad_s", cmd_motion_min_rad_s),
+            ("min_dwell_s", min_dwell_s),
+            ("hold_s", hold_s),
+            ("ema_alpha", ema_alpha),
+            ("tactile_load_thresh", tactile_load_thresh),
+        ):
+            if isinstance(val, (bool, np.bool_)) or not math.isfinite(float(val)):
+                raise ValueError(f"Invalid {name}={val!r}; must be finite non-bool float")
+        if float(dt) <= 0.0 or float(err_thresh_rad) <= 0.0:
+            raise ValueError("dt and err_thresh_rad must be strictly > 0")
         self.dt = float(dt)
         self.err_thresh_rad = float(err_thresh_rad)
         self.qd_stall_max_rad_s = float(qd_stall_max_rad_s)
         self.cmd_motion_min_rad_s = float(cmd_motion_min_rad_s)
-        self.min_dwell_steps = int(round(max(0.0, min_dwell_s) / self.dt))
-        self.hold_steps = max(1, int(round(max(0.05, hold_s) / self.dt)))
+        self.min_dwell_steps = int(round(max(0.0, float(min_dwell_s)) / self.dt))
+        self.hold_steps = max(1, int(round(max(0.05, float(hold_s)) / self.dt)))
         self.ema_alpha = float(np.clip(ema_alpha, 0.02, 1.0))
         self.tactile_load_thresh = float(tactile_load_thresh)
         self.reset()
@@ -326,6 +333,8 @@ class ProprioceptiveStallDetector:
         qm = np.asarray(q_meas12, dtype=np.float64).reshape(12)
         qdm = np.asarray(qd_meas12, dtype=np.float64).reshape(12)
         qc = np.asarray(q_cmd12, dtype=np.float64).reshape(12)
+        if not (np.isfinite(qm).all() and np.isfinite(qdm).all() and np.isfinite(qc).all()):
+            raise ValueError("Non-finite proprioception reading passed to ProprioceptiveStallDetector.update")
 
         err_rms = float(np.sqrt(np.mean(np.square(qc - qm))))
         qd_rms = float(np.sqrt(np.mean(np.square(qdm))))
@@ -342,10 +351,12 @@ class ProprioceptiveStallDetector:
 
         tactile_corroborated = False
         if touch_norm_6 is not None and touch_valid_6 is not None:
-            tn = np.asarray(touch_norm_6, dtype=np.float64).reshape(TACTILE_NUM_SLOTS)[:3]
-            tv = np.asarray(touch_valid_6, dtype=np.float64).reshape(TACTILE_NUM_SLOTS)[:3]
-            loaded_valid = (tv > 0.5) & np.isfinite(tn) & (tn >= self.tactile_load_thresh)
-            tactile_corroborated = bool(np.sum(loaded_valid) >= 2)
+            tn = np.asarray(touch_norm_6, dtype=np.float64).reshape(TOUCH_SLOT_COUNT)[:3]
+            tv = np.asarray(touch_valid_6, dtype=np.float64).reshape(TOUCH_SLOT_COUNT)[:3]
+            # Strict finiteness on BOTH tv and tn so +inf / NaN can NEVER set tactile_corroborated!
+            valid_ok = np.isfinite(tv) & (tv > 0.5) & (tv <= 1.0 + 1e-6)
+            load_ok = np.isfinite(tn) & (tn >= self.tactile_load_thresh)
+            tactile_corroborated = bool(np.sum(valid_ok & load_ok) >= 2)
 
         eff_thresh = self.err_thresh_rad * (0.85 if tactile_corroborated else 1.0)
         self.step_count += 1
@@ -400,8 +411,24 @@ class ScrewBoardWaypoint:
     max_xy_speed_m_s: float = 0.25     # bounded arm Cartesian speed (NO teleporting!)
     max_z_speed_m_s: float = 0.10      # bounded vertical lift/descent speed
 
+    def __post_init__(self) -> None:
+        vals = (
+            self.xy_m[0],
+            self.xy_m[1],
+            self.engage_z_m,
+            self.clearance_z_m,
+            self.max_xy_speed_m_s,
+            self.max_z_speed_m_s,
+        )
+        if not all(math.isfinite(float(v)) for v in vals):
+            raise ValueError(f"Non-finite waypoint fields: {self!r}")
+        if float(self.max_xy_speed_m_s) <= 0.0 or float(self.max_z_speed_m_s) <= 0.0:
+            raise ValueError("max_xy_speed_m_s and max_z_speed_m_s must be strictly positive")
+
 
 def quintic_blend(u: float) -> float:
+    if not math.isfinite(float(u)):
+        raise ValueError(f"Non-finite quintic parameter u={u!r}")
     u_c = float(np.clip(u, 0.0, 1.0))
     return u_c * u_c * u_c * (10.0 + u_c * (-15.0 + 6.0 * u_c))
 
@@ -440,15 +467,15 @@ def plan_bounded_quintic_transit(
     dt: float = CONTROL_DT,
     min_segment_s: float = 0.30,
 ) -> np.ndarray:
-    """Plan a 3-segment collision-free, speed-bounded, zero-teleport Cartesian arm transit:
-      1) Vertical lift straight UP to `clearance_z_m` (clearing all 24 mm proud neighbor knobs)
-      2) Horizontal XY glide at `clearance_z_m` to `goal_waypoint.xy_m`
-      3) Vertical descent straight DOWN to `goal_waypoint.engage_z_m`
-
-    Peak quintic velocity = 1.875 * distance / duration -> duration is chosen so peak velocity
-    strictly respects `max_xy_speed_m_s` and `max_z_speed_m_s` on every control tick!
-    """
+    """Plan a 3-segment collision-free, speed-bounded, zero-teleport Cartesian arm transit."""
     p0 = np.asarray(start_xyz_m, dtype=np.float64).reshape(3)
+    if not np.isfinite(p0).all():
+        raise ValueError(f"Non-finite start_xyz_m={p0!r}")
+    if not (math.isfinite(float(dt)) and float(dt) > 0.0):
+        raise ValueError(f"Invalid dt={dt!r}")
+    if not (math.isfinite(float(min_segment_s)) and float(min_segment_s) >= 0.0):
+        raise ValueError(f"Invalid min_segment_s={min_segment_s!r}")
+
     z_clear = max(float(p0[2]), float(goal_waypoint.clearance_z_m))
     p_lift = np.array([p0[0], p0[1], z_clear], dtype=np.float64)
     p_over = np.array([goal_waypoint.xy_m[0], goal_waypoint.xy_m[1], z_clear], dtype=np.float64)
@@ -465,12 +492,14 @@ def plan_bounded_quintic_transit(
         dist = float(np.linalg.norm(b - a))
         if dist < 1e-6:
             continue
-        # Quintic peak speed is 1.875 * dist / dur -> dur >= 1.875 * dist / vmax
         dur = max(float(min_segment_s), 1.875 * dist / max(vmax, 1e-3))
-        n_steps = max(2, int(math.ceil(dur / dt)))
+        n_steps = max(2, int(math.ceil(dur / float(dt))))
         for k in range(1, n_steps + 1):
             s = quintic_blend(k / float(n_steps))
             traj.append(a + s * (b - a))
     if not traj:
         traj.append(p_down.copy())
-    return np.asarray(traj, dtype=np.float64)
+    arr = np.asarray(traj, dtype=np.float64)
+    if not np.isfinite(arr).all():
+        raise RuntimeError("Quintic transit planner produced non-finite waypoint")
+    return arr

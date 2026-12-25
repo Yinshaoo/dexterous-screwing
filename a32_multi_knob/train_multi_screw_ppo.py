@@ -1,18 +1,21 @@
-"""Asymmetric Actor-Critic PPO trainer, CPU/GPU smoke runner, and atomic 2x2 bundle exporter for `A3.2_v1.2` Multi-Screw.
+"""Asymmetric Actor-Critic PPO trainer, CPU smoke runner, and gated atomic 2x2 bundle exporter for `A3.2_v1.2` Multi-Screw.
 
-Supports the full 2x2 matrix:
+Supports the full 2x2 matrix (unified onto `a32_knob_sim2real.tactile_proxy`):
   - `--hand-side`    in `{"left", "right"}` (separate policies, chirality-guarded via `sdk_v2.py`!)
   - `--obs-modality` in `{"no_tactile", "with_tactile"}`:
       * `no_tactile`:   197D pure-proprioception Actor | 245D privileged Critic
-      * `with_tactile`: 233D proprio + `kFunTouchData (0x04)` tactile Actor | 281D privileged Critic
+      * `with_tactile`: 233D proprio + canonical 36D SDK 2.0.0 `kFunTouchData (0x04)` Actor | 281D privileged Critic
 
-Engineering & hygiene guarantees:
-  - Worker `stderr` redirected strictly to per-worker log files (`worker_{i}.stderr.log`) — ZERO `subprocess.PIPE` deadlock!
-  - Immutable `code_snapshot/` created before launching workers; workers run with `PYTHONPATH = str(snap_dir)`.
-  - `verify_zero_privilege_leakage == 0.0` verified on BOTH `no_tactile` and `with_tactile`.
-  - Pure-NumPy Actor export parity verified strictly `< 1e-6` against PyTorch Actor.
-  - Atomic bundle export (`tempfile` + `os.replace` + `fcntl.flock`) updating both per-modality `dual_hand_manifest.json`
-    (via `a32_knob_sim2real.sdk_v2.update_dual_hand_bundle`) and top-level `matrix_2x2_manifest.json`.
+Hardened engineering & cluster guarantees (resolving all blind-review P0/P1/P2 + CPU cluster rule):
+  - P0-1: Mid-run checkpoints NEVER overwrite live `matrix_2x2_deploy_bundle`. At end of `run_train()`,
+    deterministically evaluates `best_model` vs `final_model`, exports the winner run-locally, and promotes
+    to `--matrix-bundle-root` ONLY when `--promote-to-matrix` is set, qualification thresholds pass, and
+    the score improves over any existing certified entry (unless `--force-promote`).
+  - P0-3: Strict finiteness & NaN-safe export parity check (`not math.isfinite(err) or err >= 1e-6`).
+  - P1-3: Leak-free `BinaryMultiScrewClient` & `NewtonMultiScrewVecEnv` (closes stderr FD and kills/reaps
+    all sibling/orphan workers on `Popen` or `wait_ready` failure).
+  - P1-4: Outer-to-inner `flock` ordering in `update_2x2_matrix_bundle` prevents concurrent left/right overwrite races.
+  - Cluster CPU rule: defaults cleanly to `--device cpu` (no hardcoded CUDA requirement) for CPU Newton/MuJoCo rollouts.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import argparse
 from collections import deque
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -52,24 +56,22 @@ from a32_knob_sim2real.sdk_v2 import (
     VALID_HAND_SIDES,
     update_dual_hand_bundle,
 )
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    build_modality_metadata,
+    tactile_contract_check,
+)
 from a32_multi_knob.deploy_real_multi_screw import PureNumpyMultiScrewActor
 from a32_multi_knob.gait_math_v12 import (
     ACT_DIM,
     CONTROL_HZ,
     PRIV_OBS_DIM,
+    PROPRIO_OBS_DIM,
     VALID_OBS_MODALITIES,
     critic_obs_dim_for_modality,
     policy_obs_dim_for_modality,
 )
 from a32_multi_knob.rl_worker_v12 import IPC_MAGIC
-from a32_multi_knob.tactile_proxy_v2 import (
-    TACTILE_API_READ,
-    TACTILE_API_ZERO,
-    TACTILE_FORBIDDEN_CHANNEL,
-    TACTILE_FUNCTION_CODE,
-    TACTILE_PROTOCOL_NAME,
-    TACTILE_SLOT_NAMES,
-)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -123,7 +125,7 @@ class MultiScrewAsymmetricMlpExtractor(nn.Module):
 class MultiScrewAsymmetricPolicy(ActorCriticPolicy):
     """SB3 ActorCriticPolicy with strict modality-aware Actor slice and privileged Critic."""
 
-    def __init__(self, *args: Any, policy_dim: int = 197, **kwargs: Any):
+    def __init__(self, *args: Any, policy_dim: int = PROPRIO_OBS_DIM, **kwargs: Any):
         self._policy_dim = int(policy_dim)
         self._pi_arch = tuple(kwargs.pop("pi_arch", (256, 256)))
         self._vf_arch = tuple(kwargs.pop("vf_arch", (256, 256)))
@@ -142,7 +144,8 @@ def verify_zero_privilege_leakage(model, *, policy_dim: int, critic_dim: int) ->
     """Verify randomizing all privileged channels yields EXACTLY 0.0 Actor output difference."""
     rng = np.random.default_rng(20261225)
     priv_dim = critic_dim - policy_dim
-    assert priv_dim == PRIV_OBS_DIM
+    if priv_dim != PRIV_OBS_DIM:
+        raise ValueError(f"Expected priv_dim={PRIV_OBS_DIM}, got {priv_dim}")
     prop = rng.normal(0.0, 1.0, size=(16, policy_dim)).astype(np.float32)
     priv_a = np.zeros((16, priv_dim), dtype=np.float32)
     priv_b = rng.normal(0.0, 50.0, size=(16, priv_dim)).astype(np.float32)
@@ -153,15 +156,17 @@ def verify_zero_privilege_leakage(model, *, policy_dim: int, critic_dim: int) ->
         t_b = torch.as_tensor(obs_b, device=model.device)
         act_a = model.policy._predict(t_a, deterministic=True).cpu().numpy()
         act_b = model.policy._predict(t_b, deterministic=True).cpu().numpy()
+    if not (np.isfinite(act_a).all() and np.isfinite(act_b).all()):
+        raise RuntimeError("PRIVILEGE LEAKAGE CHECK FAILED: non-finite Actor outputs!")
     max_diff = float(np.max(np.abs(act_a - act_b)))
-    if max_diff != 0.0:
+    if not math.isfinite(max_diff) or max_diff != 0.0:
         raise RuntimeError(f"PRIVILEGE LEAKAGE DETECTED! Actor diff={max_diff} when privileged obs changed!")
     return max_diff
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2) + "\n"
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -198,8 +203,10 @@ def export_multi_screw_deploy_bundle(
     obs_modality: str,
     matrix_bundle_root: Path | None = None,
     source_run: str | None = None,
+    eval_metrics: dict[str, Any] | None = None,
+    force_promote: bool = False,
 ) -> dict[str, Any]:
-    """Atomically export standalone pure-NumPy Actor + SDK 2.0.0 deploy_config + 2x2 matrix manifest."""
+    """Atomically export standalone pure-NumPy Actor + SDK 2.0.0 deploy_config + optional gated 2x2 promotion."""
     policy_dim = policy_obs_dim_for_modality(obs_modality)
     critic_dim = critic_obs_dim_for_modality(obs_modality)
     leak_diff = verify_zero_privilege_leakage(model, policy_dim=policy_dim, critic_dim=critic_dim)
@@ -211,10 +218,17 @@ def export_multi_screw_deploy_bundle(
     clip_obs = float(vecnorm.clip_obs)
 
     seq = list(policy.mlp_extractor.policy_net)
-    assert isinstance(seq[0], nn.Linear) and isinstance(seq[1], nn.LayerNorm)
-    assert isinstance(seq[3], nn.Linear) and isinstance(seq[4], nn.LayerNorm)
+    if (
+        len(seq) < 5
+        or not isinstance(seq[0], nn.Linear)
+        or not isinstance(seq[1], nn.LayerNorm)
+        or not isinstance(seq[3], nn.Linear)
+        or not isinstance(seq[4], nn.LayerNorm)
+    ):
+        raise RuntimeError("Unexpected policy_net architecture; expected 2x [Linear, LayerNorm, Tanh]")
     act_lin = policy.action_net
-    assert isinstance(act_lin, nn.Linear)
+    if not isinstance(act_lin, nn.Linear):
+        raise RuntimeError("Unexpected action_net; expected nn.Linear")
 
     weights = {
         "policy_obs_dim": np.array(policy_dim, dtype=np.int32),
@@ -236,11 +250,20 @@ def export_multi_screw_deploy_bundle(
         "w_out": act_lin.weight.detach().cpu().numpy().astype(np.float32),
         "b_out": act_lin.bias.detach().cpu().numpy().astype(np.float32),
     }
+    # P0-3: Reject any non-finite exported tensor or invalid obs_var BEFORE writing to disk!
+    for wname, warr in weights.items():
+        if not np.isfinite(warr).all():
+            raise RuntimeError(f"Export aborted: non-finite values in '{wname}'")
+    if not (math.isfinite(eps) and eps > 0.0 and math.isfinite(clip_obs) and clip_obs > 0.0):
+        raise RuntimeError(f"Export aborted: invalid VecNormalize eps={eps!r} or clip_obs={clip_obs!r}")
+    if np.any(obs_var + eps <= 0.0):
+        raise RuntimeError("Export aborted: non-positive obs_var + eps encountered")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     npz_path = out_dir / "actor_policy_weights.npz"
     _atomic_savez(npz_path, **weights)
 
-    # Strict pure-NumPy vs PyTorch parity check (< 1e-6!)
+    # P0-3: Strict NaN-proof pure-NumPy vs PyTorch parity gate (< 1e-6!)
     np_actor = PureNumpyMultiScrewActor(npz_path)
     rng = np.random.default_rng(777)
     test_prop = rng.normal(0.0, 1.0, size=(32, policy_dim)).astype(np.float32)
@@ -250,9 +273,11 @@ def export_multi_screw_deploy_bundle(
         t_in = torch.as_tensor(norm_full, device=model.device, dtype=torch.float32)
         pt_out = np.clip(model.policy._predict(t_in, deterministic=True).cpu().numpy(), -1.0, 1.0)
     np_out = np.stack([np_actor(test_prop[i]) for i in range(32)], axis=0)
+    if not (np.isfinite(pt_out).all() and np.isfinite(np_out).all()):
+        raise RuntimeError("Export aborted: non-finite Actor outputs during NumPy-vs-PyTorch parity check!")
     max_parity_err = float(np.max(np.abs(pt_out - np_out)))
-    if max_parity_err >= 1e-6:
-        raise RuntimeError(f"Pure-NumPy vs PyTorch parity exceeded 1e-6: {max_parity_err:.3e}")
+    if (not math.isfinite(max_parity_err)) or max_parity_err >= 1e-6:
+        raise RuntimeError(f"Pure-NumPy vs PyTorch parity check failed (require finite < 1e-6): {max_parity_err!r}")
 
     hand = load_hand_from_scene_meta(scene_meta)
     hand_side = str(scene_meta["hand_side"])
@@ -261,6 +286,20 @@ def export_multi_screw_deploy_bundle(
     flex_floor = np.asarray(scene_meta["physics"]["natural_flexion_floor_rad"], dtype=np.float64)
     lower12 = np.maximum(np.maximum(urdf_lo[:12], SDK2_SAFE_LOWER_RAD_20[:12]), flex_floor)
     upper12 = np.minimum(urdf_hi[:12], SDK2_SAFE_UPPER_RAD_20[:12])
+
+    mod_meta = build_modality_metadata(
+        obs_modality,
+        proprio_obs_dim=PROPRIO_OBS_DIM,
+        hand_side=hand_side,
+        calibrated_for_hardware=False,
+    )
+    tactile_contract_check(
+        mod_meta,
+        expected_modality=obs_modality,
+        actor_obs_dim=policy_dim,
+        expected_hand_side=hand_side,
+        require_hardware_calibrated=False,
+    )
 
     deploy_cfg: dict[str, Any] = {
         "schema_version": 2,
@@ -276,14 +315,11 @@ def export_multi_screw_deploy_bundle(
         "policy_obs_dim": policy_dim,
         "critic_obs_dim": critic_dim,
         "act_dim": ACT_DIM,
-        "tactile_protocol": TACTILE_PROTOCOL_NAME if obs_modality == "with_tactile" else "none",
-        "tactile_function_code": hex(TACTILE_FUNCTION_CODE) if obs_modality == "with_tactile" else None,
-        "tactile_api_methods": [TACTILE_API_READ, TACTILE_API_ZERO] if obs_modality == "with_tactile" else [],
-        "tactile_forbidden_channel": TACTILE_FORBIDDEN_CHANNEL,
-        "tactile_slots": list(TACTILE_SLOT_NAMES) if obs_modality == "with_tactile" else [],
+        "modality_metadata": mod_meta,
         "start_qpos_rad": list(scene_meta["start_qpos_rad"]),
         "nominal_qpos_rad": list(scene_meta["nominal_qpos_rad"]),
         "gait_knots_12": list(gait_payload["knots_12"]),
+        "gait_phase_offsets": list(gait_payload.get("phase_offsets", [0.0, 1.0 / 3.0, 2.0 / 3.0])),
         "urdf_lower_20": urdf_lo.tolist(),
         "urdf_upper_20": urdf_hi.tolist(),
         "policy_lower_12": lower12.tolist(),
@@ -304,6 +340,7 @@ def export_multi_screw_deploy_bundle(
         "act_dim": ACT_DIM,
         "zero_priv_leakage_diff": leak_diff,
         "numpy_vs_pytorch_max_err": max_parity_err,
+        "eval_metrics": eval_metrics,
     }
     _atomic_write_json(out_dir / "export_manifest.json", export_info)
 
@@ -314,6 +351,8 @@ def export_multi_screw_deploy_bundle(
             hand_side=hand_side,
             cell_bundle_dir=out_dir,
             source_run=source_run or str(out_dir),
+            eval_metrics=eval_metrics,
+            force_promote=force_promote,
         )
     return export_info
 
@@ -325,8 +364,16 @@ def update_2x2_matrix_bundle(
     hand_side: str,
     cell_bundle_dir: Path | str,
     source_run: str | None = None,
+    eval_metrics: dict[str, Any] | None = None,
+    force_promote: bool = False,
 ) -> dict[str, Any]:
-    """Atomically update one `(obs_modality, hand_side)` cell in the 2x2 retention bundle under flock."""
+    """Race-free atomic update of one `(obs_modality, hand_side)` cell under a single outer-to-inner flock!
+
+    P1-4 fix: acquires `matrix_root/.matrix_2x2.lock` BEFORE reading prior manifest or calling
+    `update_dual_hand_bundle(...)`, serializing concurrent left & right jobs cleanly.
+    P0-1 non-regression guard: when `eval_metrics` carries an `eval_score` and an existing certified
+    cell has a higher `eval_score`, refuses overwrite unless `force_promote=True`.
+    """
     if obs_modality not in VALID_OBS_MODALITIES:
         raise ValueError(f"Invalid obs_modality={obs_modality!r}")
     if hand_side not in VALID_HAND_SIDES:
@@ -334,16 +381,6 @@ def update_2x2_matrix_bundle(
 
     root = Path(matrix_root)
     root.mkdir(parents=True, exist_ok=True)
-    # Delegate per-modality left/right retention + chirality guard + SHA-256 verification directly to sdk_v2.py!
-    mod_manifest = update_dual_hand_bundle(
-        root / obs_modality,
-        side=hand_side,
-        bundle_dir=cell_bundle_dir,
-        hand_model=A3_HAND_MODEL_V12,
-        screw_direction="cw_tighten",
-        source_run=source_run or str(cell_bundle_dir),
-    )
-
     lock_path = root / ".matrix_2x2.lock"
     with lock_path.open("a+") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
@@ -359,7 +396,6 @@ def update_2x2_matrix_bundle(
                     "sdk_version": A3_SDK_VERSION,
                     "sdk_interface_release": A3_SDK_INTERFACE_RELEASE,
                     "screw_direction": "cw_tighten",
-                    "tactile_protocol": TACTILE_PROTOCOL_NAME,
                     "modalities": {
                         m: {
                             "subdir": m,
@@ -372,14 +408,54 @@ def update_2x2_matrix_bundle(
                         for m in VALID_OBS_MODALITIES
                     },
                 }
-            matrix_manifest["modalities"][obs_modality]["sides"] = {
-                s: {
+
+            prev_side = matrix_manifest["modalities"][obs_modality]["sides"].get(hand_side, {})
+            prev_score = prev_side.get("eval_score")
+            new_score = None if eval_metrics is None else eval_metrics.get("eval_score")
+            if (
+                (not force_promote)
+                and prev_side.get("status") == "ready"
+                and prev_score is not None
+                and new_score is not None
+                and float(new_score) < float(prev_score)
+            ):
+                raise RuntimeError(
+                    f"Non-regression gate blocked promotion for ({obs_modality}, {hand_side}): "
+                    f"candidate eval_score={float(new_score):.3f} < existing certified {float(prev_score):.3f}. "
+                    "Pass --force-promote to override."
+                )
+
+            # Call sdk_v2.update_dual_hand_bundle strictly INSIDE the outer .matrix_2x2.lock!
+            mod_manifest = update_dual_hand_bundle(
+                root / obs_modality,
+                side=hand_side,
+                bundle_dir=cell_bundle_dir,
+                hand_model=A3_HAND_MODEL_V12,
+                screw_direction="cw_tighten",
+                source_run=source_run or str(cell_bundle_dir),
+            )
+            # Re-read/merge sibling side's eval_score verbatim while updating only the modified side!
+            sides_out: dict[str, Any] = {}
+            for s in VALID_HAND_SIDES:
+                existing_s = matrix_manifest["modalities"][obs_modality]["sides"].get(s, {})
+                entry = {
                     "status": mod_manifest["sides"][s]["status"],
                     "subdir": f"{obs_modality}/{s}",
                     "source_run": mod_manifest["sides"][s].get("source_run"),
                 }
-                for s in VALID_HAND_SIDES
-            }
+                if s == hand_side:
+                    if new_score is not None:
+                        entry["eval_score"] = round(float(new_score), 4)
+                    if eval_metrics is not None:
+                        entry["eval_metrics"] = eval_metrics
+                else:
+                    if "eval_score" in existing_s:
+                        entry["eval_score"] = existing_s["eval_score"]
+                    if "eval_metrics" in existing_s:
+                        entry["eval_metrics"] = existing_s["eval_metrics"]
+                sides_out[s] = entry
+
+            matrix_manifest["modalities"][obs_modality]["sides"] = sides_out
             _atomic_write_json(mpath, matrix_manifest)
             return matrix_manifest
         finally:
@@ -387,7 +463,7 @@ def update_2x2_matrix_bundle(
 
 
 def create_code_snapshot(out_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
-    """Create immutable source snapshot of `a32_multi_knob` + read-only `hand_v12.py`/`sdk_v2.py`."""
+    """Create immutable source snapshot of `a32_multi_knob` + read-only `hand_v12.py`/`sdk_v2.py`/`tactile_proxy.py`."""
     snap_dir = out_dir / "code_snapshot"
     if snap_dir.exists():
         shutil.rmtree(snap_dir)
@@ -396,6 +472,7 @@ def create_code_snapshot(out_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
         "a32_knob_sim2real/__init__.py",
         "a32_knob_sim2real/hand_v12.py",
         "a32_knob_sim2real/sdk_v2.py",
+        "a32_knob_sim2real/tactile_proxy.py",
     ):
         src = repo_root / rel
         dst = snap_dir / rel
@@ -430,7 +507,7 @@ def _read_exact(stream, n: int) -> bytes:
 
 
 class BinaryMultiScrewClient:
-    """Binary-IPC worker client with stderr redirected strictly to a log file (ZERO subprocess.PIPE deadlock!)."""
+    """Leak-free binary-IPC worker client with stderr redirected strictly to a log file (ZERO subprocess.PIPE!)."""
 
     def __init__(
         self,
@@ -451,6 +528,9 @@ class BinaryMultiScrewClient:
         self.policy_obs_dim = policy_obs_dim_for_modality(obs_modality)
         self.critic_obs_dim = critic_obs_dim_for_modality(obs_modality)
         self.pythonpath_root = (pythonpath_root or REPO_ROOT).resolve()
+        self.proc: subprocess.Popen | None = None
+        self._stderr_fh = None
+        self._ready = False
 
         if stderr_log_path is None:
             fd, tmp_log = tempfile.mkstemp(prefix="multi_screw_worker_", suffix=".stderr.log")
@@ -462,7 +542,6 @@ class BinaryMultiScrewClient:
             self.stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
             self._owns_stderr_log = False
 
-        self._stderr_fh = self.stderr_log_path.open("wb")
         cmd = [
             str(WORKER_PY),
             "-u",
@@ -478,102 +557,125 @@ class BinaryMultiScrewClient:
         if gait_ref is not None:
             cmd.extend(["--gait-ref", str(gait_ref)])
 
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self._stderr_fh,  # STRICTLY file-backed (never subprocess.PIPE!)
-            bufsize=0,
-            env=_worker_env(self.pythonpath_root),
-        )
-        self._ready = False
-        if wait_ready:
-            self.wait_ready()
+        # P1-3: Wrap open + Popen + wait_ready so FDs and child processes NEVER leak on any error!
+        try:
+            self._stderr_fh = self.stderr_log_path.open("wb")
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_fh,
+                bufsize=0,
+                env=_worker_env(self.pythonpath_root),
+            )
+            if wait_ready:
+                self.wait_ready()
+        except BaseException:
+            self.close()
+            raise
 
     def _stderr_tail(self) -> str:
         try:
-            self._stderr_fh.flush()
+            if self._stderr_fh is not None and not self._stderr_fh.closed:
+                self._stderr_fh.flush()
             if self.stderr_log_path.is_file():
                 return self.stderr_log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
         except Exception:
             pass
         return ""
 
+    def _require_pipes(self):
+        if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
+            raise RuntimeError("Worker IPC process/pipes are closed or uninitialized")
+        return self.proc.stdin, self.proc.stdout
+
     def wait_ready(self) -> None:
         if self._ready:
             return
-        assert self.proc.stdout is not None
+        _, stdout = self._require_pipes()
         try:
-            magic, p_dim, c_dim, a_dim = struct.unpack("<BIII", _read_exact(self.proc.stdout, 13))
-        except Exception as exc:
-            self.proc.wait(timeout=3.0)
+            magic, p_dim, c_dim, a_dim = struct.unpack("<BIII", _read_exact(stdout, 13))
+            if magic != IPC_MAGIC or p_dim != self.policy_obs_dim or c_dim != self.critic_obs_dim or a_dim != ACT_DIM:
+                raise RuntimeError(
+                    f"Worker handshake mismatch: magic={magic:#x}, p_dim={p_dim}, c_dim={c_dim}, a_dim={a_dim}"
+                )
+        except BaseException as exc:
+            tail = self._stderr_tail()
+            self.close()
             raise RuntimeError(
-                f"Worker failed startup: {exc}\n--- worker stderr ({self.stderr_log_path}) ---\n{self._stderr_tail()}"
+                f"Worker failed startup: {exc}\n--- worker stderr ({self.stderr_log_path}) ---\n{tail}"
             ) from exc
-        if magic != IPC_MAGIC or p_dim != self.policy_obs_dim or c_dim != self.critic_obs_dim or a_dim != ACT_DIM:
-            raise RuntimeError(
-                f"Worker handshake mismatch: magic={magic:#x}, p_dim={p_dim}, c_dim={c_dim}, a_dim={a_dim}"
-            )
         self._ready = True
 
     def set_dr_level(self, dr_level: float) -> None:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(b"D" + struct.pack("<f", float(dr_level)))
-        self.proc.stdin.flush()
-        if _read_exact(self.proc.stdout, 1) != b"\x01":
+        stdin, stdout = self._require_pipes()
+        stdin.write(b"D" + struct.pack("<f", float(dr_level)))
+        stdin.flush()
+        if _read_exact(stdout, 1) != b"\x01":
             raise RuntimeError("Unexpected DR ack")
 
     def query_contract(self) -> dict[str, Any]:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(b"Q")
-        self.proc.stdin.flush()
-        (n,) = struct.unpack("<I", _read_exact(self.proc.stdout, 4))
-        return json.loads(_read_exact(self.proc.stdout, n).decode("utf-8"))
+        stdin, stdout = self._require_pipes()
+        stdin.write(b"Q")
+        stdin.flush()
+        (n,) = struct.unpack("<I", _read_exact(stdout, 4))
+        return json.loads(_read_exact(stdout, n).decode("utf-8"))
 
     def send_reset(self, seed: int | None = None, yaw_deg: float | None = None) -> None:
-        assert self.proc.stdin is not None
+        stdin, _ = self._require_pipes()
         seed_i = -1 if seed is None else int(seed)
         yaw_f = float("nan") if yaw_deg is None else float(yaw_deg)
-        self.proc.stdin.write(b"R" + struct.pack("<if", seed_i, yaw_f))
-        self.proc.stdin.flush()
+        stdin.write(b"R" + struct.pack("<if", seed_i, yaw_f))
+        stdin.flush()
 
     def recv_reset(self) -> np.ndarray:
-        assert self.proc.stdout is not None
-        return np.frombuffer(_read_exact(self.proc.stdout, self.critic_obs_dim * 4), dtype=np.float32).copy()
+        _, stdout = self._require_pipes()
+        return np.frombuffer(_read_exact(stdout, self.critic_obs_dim * 4), dtype=np.float32).copy()
 
     def send_step(self, action: np.ndarray, *, full_info: bool = False) -> None:
-        assert self.proc.stdin is not None
+        stdin, _ = self._require_pipes()
         act32 = np.asarray(action, dtype=np.float32).reshape(ACT_DIM)
-        self.proc.stdin.write((b"E" if full_info else b"S") + act32.tobytes())
-        self.proc.stdin.flush()
+        stdin.write((b"E" if full_info else b"S") + act32.tobytes())
+        stdin.flush()
 
     def recv_step(self) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
-        assert self.proc.stdout is not None
-        obs = np.frombuffer(_read_exact(self.proc.stdout, self.critic_obs_dim * 4), dtype=np.float32).copy()
-        rew, term, trunc, info_len = struct.unpack("<fBBI", _read_exact(self.proc.stdout, 10))
-        info = json.loads(_read_exact(self.proc.stdout, info_len).decode("utf-8")) if info_len > 0 else {}
+        _, stdout = self._require_pipes()
+        obs = np.frombuffer(_read_exact(stdout, self.critic_obs_dim * 4), dtype=np.float32).copy()
+        rew, term, trunc, info_len = struct.unpack("<fBBI", _read_exact(stdout, 10))
+        info = json.loads(_read_exact(stdout, info_len).decode("utf-8")) if info_len > 0 else {}
         return obs, float(rew), bool(term), bool(trunc), info
 
     def close(self) -> None:
+        # P1-3: Always terminate, reap child process, close all streams, and clean owned temp stderr log!
         try:
-            if self.proc.poll() is None:
+            if self.proc is not None and self.proc.poll() is None:
                 try:
-                    assert self.proc.stdin is not None
-                    self.proc.stdin.write(b"C")
-                    self.proc.stdin.flush()
+                    if self.proc.stdin is not None and not self.proc.stdin.closed:
+                        self.proc.stdin.write(b"C")
+                        self.proc.stdin.flush()
                     self.proc.wait(timeout=3.0)
                 except Exception:
-                    self.proc.kill()
-                    self.proc.wait()
-        finally:
-            for stream in (self.proc.stdin, self.proc.stdout):
-                if stream is not None and not stream.closed:
                     try:
-                        stream.close()
+                        self.proc.kill()
                     except Exception:
                         pass
-            if not self._stderr_fh.closed:
-                self._stderr_fh.close()
+                    try:
+                        self.proc.wait(timeout=3.0)
+                    except Exception:
+                        pass
+        finally:
+            if self.proc is not None:
+                for stream in (self.proc.stdin, self.proc.stdout):
+                    if stream is not None and not stream.closed:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+            if self._stderr_fh is not None and not self._stderr_fh.closed:
+                try:
+                    self._stderr_fh.close()
+                except Exception:
+                    pass
             if self._owns_stderr_log and self.stderr_log_path.is_file():
                 try:
                     self.stderr_log_path.unlink()
@@ -582,7 +684,7 @@ class BinaryMultiScrewClient:
 
 
 class NewtonMultiScrewVecEnv(VecEnv):
-    """Vectorized binary-IPC Newton/MuJoCo VecEnv with file-backed worker stderr logs."""
+    """Leak-free vectorized binary-IPC Newton/MuJoCo VecEnv with file-backed worker stderr logs."""
 
     def __init__(
         self,
@@ -611,24 +713,30 @@ class NewtonMultiScrewVecEnv(VecEnv):
         self.dr_level = float(dr_level)
         self._ep_counter = np.arange(n_envs, dtype=np.int64)
         self.pythonpath_root = (pythonpath_root or REPO_ROOT).resolve()
-        self.workers = [
-            BinaryMultiScrewClient(
-                scene_meta,
-                gait_ref=gait_ref,
-                hand_side=hand_side,
-                obs_modality=obs_modality,
-                episode_seconds=episode_seconds,
-                goal_turns=goal_turns,
-                dr_level=dr_level,
-                pythonpath_root=self.pythonpath_root,
-                stderr_log_path=(worker_log_dir / f"worker_{i}.stderr.log") if worker_log_dir is not None else None,
-                wait_ready=False,
-            )
-            for i in range(n_envs)
-        ]
-        for w in self.workers:
-            w.wait_ready()
+        self.workers: list[BinaryMultiScrewClient] = []
         self._pending_actions: np.ndarray | None = None
+
+        # P1-3: Spawn incrementally and tear down ALL spawned siblings if any worker fails!
+        try:
+            for i in range(n_envs):
+                w = BinaryMultiScrewClient(
+                    scene_meta,
+                    gait_ref=gait_ref,
+                    hand_side=hand_side,
+                    obs_modality=obs_modality,
+                    episode_seconds=episode_seconds,
+                    goal_turns=goal_turns,
+                    dr_level=dr_level,
+                    pythonpath_root=self.pythonpath_root,
+                    stderr_log_path=(worker_log_dir / f"worker_{i}.stderr.log") if worker_log_dir is not None else None,
+                    wait_ready=False,
+                )
+                self.workers.append(w)
+            for w in self.workers:
+                w.wait_ready()
+        except BaseException:
+            self.close()
+            raise
 
     def set_dr_level(self, dr_level: float) -> None:
         self.dr_level = float(dr_level)
@@ -676,6 +784,7 @@ class NewtonMultiScrewVecEnv(VecEnv):
     def close(self) -> None:
         for w in self.workers:
             w.close()
+        self.workers.clear()
 
     def env_is_wrapped(self, wrapper_class, indices=None):
         return [False] * self.num_envs
@@ -695,8 +804,93 @@ class NewtonMultiScrewVecEnv(VecEnv):
         return [self.base_seed + i for i in range(self.num_envs)]
 
 
+def eval_policy_deterministic(
+    model,
+    vecnorm: VecNormalize,
+    scene_meta: Path,
+    *,
+    gait_ref: Path | None,
+    hand_side: str,
+    obs_modality: str,
+    yaws_deg: tuple[float, ...] = (0.0, 90.0, 180.0, 270.0),
+    episode_seconds: float = 12.0,
+    goal_turns: float = 9.0,
+    pythonpath_root: Path | None = None,
+    stderr_log_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run deterministic held-out evaluation on a dedicated CPU worker for promotion gating (P0-1)."""
+    client = BinaryMultiScrewClient(
+        scene_meta,
+        gait_ref=gait_ref,
+        hand_side=hand_side,
+        obs_modality=obs_modality,
+        episode_seconds=episode_seconds,
+        goal_turns=goal_turns,
+        dr_level=0.0,
+        pythonpath_root=pythonpath_root,
+        stderr_log_path=stderr_log_path,
+        wait_ready=True,
+    )
+    rows: list[dict[str, Any]] = []
+    try:
+        for idx, yd in enumerate(yaws_deg):
+            client.send_reset(seed=1000 + idx, yaw_deg=yd)
+            obs = client.recv_reset()
+            done = False
+            last_info: dict[str, Any] = {}
+            while not done:
+                obs_norm = vecnorm.normalize_obs(obs[None, :])
+                act, _ = model.predict(obs_norm, deterministic=True)
+                client.send_step(act[0], full_info=False)
+                obs, _rew, term, trunc, info = client.recv_step()
+                done = term or trunc
+                if info:
+                    last_info = info
+            rows.append(last_info)
+    finally:
+        client.close()
+
+    mean_turns = float(np.mean([float(r.get("net_turns", 0.0)) for r in rows])) if rows else 0.0
+    mean_pct_le_4n = float(np.mean([float(r.get("pct_le_4N", 0.0)) for r in rows])) if rows else 0.0
+    max_board_n = float(np.max([float(r.get("max_board_n", 0.0)) for r in rows])) if rows else 0.0
+    max_neighbor_n = float(np.max([float(r.get("max_neighbor_n", 0.0)) for r in rows])) if rows else 0.0
+    invalid_any = any(bool(r.get("invalid_physics", False) or r.get("over_force_abort", False)) for r in rows)
+    eval_score = 10.0 * mean_turns + 0.1 * mean_pct_le_4n - 10.0 * (max_board_n + max_neighbor_n)
+    return {
+        "n_episodes": len(rows),
+        "mean_turns": round(mean_turns, 4),
+        "mean_pct_le_4N": round(mean_pct_le_4n, 2),
+        "max_board_n": round(max_board_n, 4),
+        "max_neighbor_n": round(max_neighbor_n, 4),
+        "invalid_any": bool(invalid_any),
+        "eval_score": round(eval_score, 4),
+    }
+
+
+def is_qualified_for_promotion(
+    eval_metrics: dict[str, Any],
+    *,
+    min_turns: float = 4.0,
+    min_pct_le_4n: float = 85.0,
+    max_board_n: float = 0.5,
+    max_neighbor_n: float = 0.5,
+) -> tuple[bool, str]:
+    """Explicit qualification gate preventing unqualified or regressed models from entering live 2x2 bundles."""
+    if eval_metrics.get("invalid_any", True):
+        return False, "invalid_physics_or_over_force_abort_during_eval"
+    if float(eval_metrics.get("mean_turns", 0.0)) < float(min_turns):
+        return False, f"mean_turns={eval_metrics.get('mean_turns')} < min_turns={min_turns}"
+    if float(eval_metrics.get("mean_pct_le_4N", 0.0)) < float(min_pct_le_4n):
+        return False, f"mean_pct_le_4N={eval_metrics.get('mean_pct_le_4N')} < min_pct_le_4n={min_pct_le_4n}"
+    if float(eval_metrics.get("max_board_n", 99.0)) > float(max_board_n):
+        return False, f"max_board_n={eval_metrics.get('max_board_n')} > {max_board_n}"
+    if float(eval_metrics.get("max_neighbor_n", 99.0)) > float(max_neighbor_n):
+        return False, f"max_neighbor_n={eval_metrics.get('max_neighbor_n')} > {max_neighbor_n}"
+    return True, "qualified"
+
+
 class DRCurriculumCallback(BaseCallback):
-    """Smooth DR curriculum from 0.25 -> 1.00 across training + periodic checkpoint/bundle export."""
+    """Smooth DR curriculum (0.25 -> 1.00) + run-local best-model checkpointing (NEVER touches live matrix!)."""
 
     def __init__(
         self,
@@ -708,7 +902,6 @@ class DRCurriculumCallback(BaseCallback):
         *,
         obs_modality: str,
         total_timesteps: int,
-        matrix_bundle_root: Path | None = None,
         save_every_updates: int = 10,
     ):
         super().__init__(verbose=0)
@@ -719,18 +912,20 @@ class DRCurriculumCallback(BaseCallback):
         self.out_dir = out_dir
         self.obs_modality = obs_modality
         self.total_timesteps = max(1, int(total_timesteps))
-        self.matrix_bundle_root = matrix_bundle_root
         self.save_every_updates = max(1, int(save_every_updates))
         self.updates = 0
         self.recent_returns: deque[float] = deque(maxlen=64)
         self.recent_turns: deque[float] = deque(maxlen=64)
+        self.recent_le_4n: deque[float] = deque(maxlen=64)
         self.best_score = -1e9
+        self.has_best = False
 
     def _on_step(self) -> bool:
         for info in self.locals.get("infos", []):
-            if "ep_return" in info:
+            if "ep_return" in info and "net_turns" in info:
                 self.recent_returns.append(float(info["ep_return"]))
                 self.recent_turns.append(float(info["net_turns"]))
+                self.recent_le_4n.append(float(info.get("pct_le_4N", 0.0)))
         return True
 
     def _on_rollout_end(self) -> None:
@@ -739,12 +934,16 @@ class DRCurriculumCallback(BaseCallback):
         target_dr = float(np.clip(0.25 + 0.75 * min(1.0, frac / 0.65), 0.25, 1.0))
         if abs(target_dr - self.raw_env.dr_level) >= 0.05:
             self.raw_env.set_dr_level(target_dr)
-        if self.updates % self.save_every_updates == 0:
-            mean_turns = float(np.mean(self.recent_turns)) if self.recent_turns else 0.0
-            mean_ret = float(np.mean(self.recent_returns)) if self.recent_returns else -1e9
-            score = 10.0 * mean_turns + 0.01 * mean_ret
-            if score > self.best_score:
+
+        # P0-1: Require completed episodes with positive turns AND export ONLY to run-local out_dir/deploy_bundle!
+        if self.updates % self.save_every_updates == 0 and len(self.recent_turns) > 0:
+            mean_turns = float(np.mean(self.recent_turns))
+            mean_ret = float(np.mean(self.recent_returns))
+            mean_le4 = float(np.mean(self.recent_le_4n))
+            score = 10.0 * mean_turns + 0.05 * mean_le4 + 0.01 * mean_ret
+            if mean_turns > 0.0 and score > self.best_score:
                 self.best_score = score
+                self.has_best = True
                 self.model.save(str(self.out_dir / "best_model"))
                 self.vecnorm.save(str(self.out_dir / "best_vecnorm.pkl"))
                 export_multi_screw_deploy_bundle(
@@ -752,9 +951,9 @@ class DRCurriculumCallback(BaseCallback):
                     self.vecnorm,
                     self.scene_meta,
                     self.gait_payload,
-                    self.out_dir / "deploy_bundle",
+                    self.out_dir / "best_deploy_bundle",
                     obs_modality=self.obs_modality,
-                    matrix_bundle_root=self.matrix_bundle_root,
+                    matrix_bundle_root=None,  # NEVER overwrite live 2x2 matrix mid-run!
                     source_run=str(self.out_dir),
                 )
 
@@ -764,7 +963,7 @@ def _param_vec(model) -> np.ndarray:
 
 
 def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
-    """End-to-end CPU/GPU smoke test verifying snapshot, updates, save/reload, zero leakage, <1e-6 parity, and atomic export."""
+    """End-to-end CPU smoke test verifying snapshot, updates, save/reload, zero leakage, <1e-6 parity, and atomic export."""
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     snap_dir = create_code_snapshot(out_dir)
@@ -822,7 +1021,6 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         if delta1 <= 0.0 or not np.isfinite(p_after).all():
             raise RuntimeError(f"Smoke PPO update failed: delta1={delta1}")
 
-        # Verify save / reload bit-exact action consistency + post-resume update
         ckpt_path = out_dir / "smoke_policy.zip"
         vn_path = out_dir / "smoke_vecnorm.pkl"
         model.save(str(ckpt_path))
@@ -843,6 +1041,8 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         if delta2 <= 0.0 or not np.isfinite(p_res1).all():
             raise RuntimeError(f"Post-resume PPO update failed: delta2={delta2}")
 
+        elapsed_s = time.perf_counter() - t0
+        sps = (2.0 * rollout_steps) / max(elapsed_s, 1e-6)
         export_info = export_multi_screw_deploy_bundle(
             reloaded,
             vec,
@@ -852,8 +1052,8 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             obs_modality=obs_modality,
             matrix_bundle_root=args.matrix_bundle_root,
             source_run=str(out_dir),
+            force_promote=True,
         )
-        elapsed_s = time.perf_counter() - t0
         report = {
             "mode": "smoke",
             "device": str(reloaded.device),
@@ -871,6 +1071,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
             "zero_priv_leakage_diff": export_info["zero_priv_leakage_diff"],
             "numpy_vs_pytorch_max_err": export_info["numpy_vs_pytorch_max_err"],
             "elapsed_s": round(elapsed_s, 2),
+            "measured_sps": round(sps, 1),
             "deploy_bundle_dir": str(out_dir / "deploy_bundle"),
             "pass": True,
         }
@@ -881,6 +1082,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def run_train(args: argparse.Namespace) -> dict[str, Any]:
+    """Train Asymmetric PPO on CPU/GPU with isolated candidate bundle export and gated promotion (P0-1)."""
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     snap_dir = create_code_snapshot(out_dir)
@@ -936,29 +1138,95 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
             out_dir,
             obs_modality=obs_modality,
             total_timesteps=int(args.total_timesteps),
-            matrix_bundle_root=args.matrix_bundle_root,
             save_every_updates=int(args.save_every_updates),
         )
         t0 = time.perf_counter()
         model.learn(total_timesteps=int(args.total_timesteps), callback=cb)
+        elapsed_s = time.perf_counter() - t0
+        sps = float(args.total_timesteps) / max(elapsed_s, 1e-6)
+
         model.save(str(out_dir / "final_model"))
         vec.save(str(out_dir / "final_vecnorm.pkl"))
-        export_info = export_multi_screw_deploy_bundle(
+
+        # P0-1: Deterministically evaluate final_model AND best_model (if saved), choose winner!
+        vec.training = False
+        vec.norm_reward = False
+        final_eval = eval_policy_deterministic(
             model,
             vec,
+            args.scene_meta,
+            gait_ref=gait_path,
+            hand_side=hand_side,
+            obs_modality=obs_modality,
+            episode_seconds=min(float(args.episode_seconds), 12.0),
+            goal_turns=float(args.goal_turns),
+            pythonpath_root=snap_dir,
+            stderr_log_path=worker_log_dir / "eval_final.stderr.log",
+        )
+        chosen_model = model
+        chosen_vec = vec
+        chosen_eval = final_eval
+        chosen_label = "final_model"
+
+        best_zip = out_dir / "best_model.zip"
+        best_vn_p = out_dir / "best_vecnorm.pkl"
+        if cb.has_best and best_zip.is_file() and best_vn_p.is_file():
+            best_vec = VecNormalize.load(str(best_vn_p), raw_env)
+            best_vec.training = False
+            best_vec.norm_reward = False
+            best_model = PPO.load(str(best_zip), env=best_vec, device=args.device)
+            best_eval = eval_policy_deterministic(
+                best_model,
+                best_vec,
+                args.scene_meta,
+                gait_ref=gait_path,
+                hand_side=hand_side,
+                obs_modality=obs_modality,
+                episode_seconds=min(float(args.episode_seconds), 12.0),
+                goal_turns=float(args.goal_turns),
+                pythonpath_root=snap_dir,
+                stderr_log_path=worker_log_dir / "eval_best.stderr.log",
+            )
+            if float(best_eval["eval_score"]) >= float(final_eval["eval_score"]):
+                chosen_model = best_model
+                chosen_vec = best_vec
+                chosen_eval = best_eval
+                chosen_label = "best_model"
+
+        qualified, qual_reason = is_qualified_for_promotion(
+            chosen_eval,
+            min_turns=float(args.min_promote_turns),
+            min_pct_le_4n=float(args.min_promote_pct_le_4n),
+        )
+        promote_target = None
+        if args.matrix_bundle_root is not None and bool(args.promote_to_matrix) and (qualified or bool(args.force_promote)):
+            promote_target = args.matrix_bundle_root
+
+        export_info = export_multi_screw_deploy_bundle(
+            chosen_model,
+            chosen_vec,
             scene_meta,
             gait_payload,
             out_dir / "deploy_bundle",
             obs_modality=obs_modality,
-            matrix_bundle_root=args.matrix_bundle_root,
+            matrix_bundle_root=promote_target,
             source_run=str(out_dir),
+            eval_metrics=chosen_eval,
+            force_promote=bool(args.force_promote),
         )
         summary = {
             "mode": "train",
+            "device": str(chosen_model.device),
             "hand_side": hand_side,
             "obs_modality": obs_modality,
             "total_timesteps": int(args.total_timesteps),
-            "elapsed_s": round(time.perf_counter() - t0, 2),
+            "elapsed_s": round(elapsed_s, 2),
+            "measured_sps": round(sps, 1),
+            "chosen_checkpoint": chosen_label,
+            "eval_metrics": chosen_eval,
+            "qualified_for_promotion": bool(qualified),
+            "qualification_reason": qual_reason,
+            "promoted_to_matrix": promote_target is not None,
             "export_info": export_info,
         }
         _atomic_write_json(out_dir / "train_summary.json", summary)
@@ -973,9 +1241,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--scene-meta", type=Path, required=True)
     p.add_argument("--gait-ref", type=Path, default=None)
     p.add_argument("--hand-side", choices=VALID_HAND_SIDES, default=None)
-    p.add_argument("--obs-modality", choices=VALID_OBS_MODALITIES, default="no_tactile")
+    p.add_argument("--obs-modality", choices=VALID_OBS_MODALITIES, default=MODALITY_NO_TACTILE)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--matrix-bundle-root", type=Path, default=None)
+    p.add_argument("--promote-to-matrix", action="store_true", help="Allow gated promotion into --matrix-bundle-root.")
+    p.add_argument("--force-promote", action="store_true", help="Override qualification/non-regression promotion gate.")
+    p.add_argument("--min-promote-turns", type=float, default=4.0)
+    p.add_argument("--min-promote-pct-le-4n", type=float, default=85.0)
     p.add_argument("--n-envs", type=int, default=2)
     p.add_argument("--n-steps", type=int, default=32)
     p.add_argument("--total-timesteps", type=int, default=1500000)

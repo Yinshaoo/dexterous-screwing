@@ -1,18 +1,17 @@
 """Binary-IPC Newton/MuJoCo Asymmetric Actor-Critic RL worker for `A3.2_v1.2` Sequential Multi-Screw (2x2 Matrix).
 
-Supports ALL 4 cells of the mandatory 2x2 matrix:
+Supports ALL 4 cells of the mandatory 2x2 matrix (unified with `a32_knob_sim2real.tactile_proxy`):
   - `--hand-side`    in `{"left", "right"}` (strictly validated against `scene_meta["hand_side"]`)
   - `--obs-modality` in `{"no_tactile", "with_tactile"}`:
       * `no_tactile`   -> Actor sees `197D` pure proprioception; Critic sees `245D` (`197 + 48`).
-      * `with_tactile` -> Actor sees `233D` (`197D` proprioception + `36D` SDK 2.0.0 `kFunTouchData 0x04`
-                          6-slot skin tactile proxy with heavy DR); Critic sees `281D` (`233 + 48`).
+      * `with_tactile` -> Actor sees `233D` (`197D` proprioception + canonical `36D` SDK 2.0.0
+                          `kFunTouchData 0x04` tactile proxy with heavy DR); Critic sees `281D` (`233 + 48`).
 
-Anti-reward-hacking & real-robot safety guarantees:
+Observation parity & safety guarantees:
+  - Bit-exact `prev_act13` + history ordering matching `deploy_real_multi_screw.py` on every tick `t = 0, 1, 2, ...`!
   - Monotonic high-water-mark (HWM) progress tracker: oscillating CW/CCW yields `<= 0` net profit!
-  - Progress strictly gated by distal belly-pad contact AND CW tangential torque (`tau_cw > 0.0005 Nm`).
-  - Smooth `<= 4.0 N` force barrier + hard `over_force_abort` at `> 12.0 N`.
-  - 100% revocation of all earned positive progress on invalid physics, over-force abort, or sustained drop.
-  - Hovering before `goal_turns` strictly loses to completing `goal_turns` (`R_complete > R_hover_to_timeout`).
+  - NaN-proof force barrier & `over_force_abort` (`> 12.0 N` or ANY non-finite scalar -> `invalid_physics = True`,
+    100% progress revocation, finite reward).
   - Live `ProprioceptiveStallDetector` audited in `info` (zero `screw_z` oracle!).
 """
 
@@ -36,11 +35,22 @@ from a32_knob_sim2real.sdk_v2 import (
     SDK2_SAFE_UPPER_RAD_20,
     VALID_HAND_SIDES,
 )
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    TactileDRParams,
+    TactileFrame,
+    TactileLatencyBuffer,
+    TactileProxyConfig,
+    apply_tactile_dr,
+    sample_tactile_dr_params,
+)
 from a32_multi_knob.gait_math_v12 import (
     ACT_DIM,
     BASE_FREQ_HZ,
     BLEND_STEPS,
     PRIV_OBS_DIM,
+    TACTILE_FORCE_SCALE_N,
     VALID_OBS_MODALITIES,
     MultiScrewObsHistory,
     ProprioceptiveStallDetector,
@@ -48,15 +58,25 @@ from a32_multi_knob.gait_math_v12 import (
     critic_obs_dim_for_modality,
     policy_obs_dim_for_modality,
 )
-from a32_multi_knob.tactile_proxy_v2 import TactileProxySimulator
 
 
 IPC_MAGIC = 0xAC
 OVER_FORCE_ABORT_N = 12.0
 
 
+def _all_finite(*values: Any) -> bool:
+    for v in values:
+        if isinstance(v, np.ndarray):
+            if not np.isfinite(v).all():
+                return False
+        else:
+            if not math.isfinite(float(v)):
+                return False
+    return True
+
+
 class MultiScrewRewardTracker:
-    """Monotonic anti-reward-hacking reward evaluator (unit-testable standalone without MuJoCo!)."""
+    """Monotonic, NaN-proof anti-reward-hacking reward evaluator (unit-testable standalone without MuJoCo!)."""
 
     def __init__(
         self,
@@ -96,37 +116,56 @@ class MultiScrewRewardTracker:
         invalid_physics: bool = False,
     ) -> tuple[float, bool, bool, dict[str, Any]]:
         self.steps += 1
-        d_turns = float(net_turns) - self.prev_turns
-        self.prev_turns = float(net_turns)
+        tau_arr = np.asarray(finger_torque_cw_nm, dtype=np.float64).reshape(3)
+        act_arr = np.asarray(action13, dtype=np.float64).reshape(ACT_DIM)
+        prev_act_arr = np.asarray(prev_action13, dtype=np.float64).reshape(ACT_DIM)
+        res_arr = np.asarray(res12, dtype=np.float64).reshape(12)
+
+        # P0-3: Strict finiteness guard — NaN/Inf can NEVER bypass force barrier or over_force_abort!
+        forces_finite = _all_finite(max_finger_force_n, substep_peak_max_finger_n, board_force_n, neighbor_force_n)
+        scalars_finite = _all_finite(net_turns, tighten_torque_nm, tau_arr, act_arr, prev_act_arr, res_arr)
+        invalid_flag = bool(invalid_physics or (not forces_finite) or (not scalars_finite))
+
+        safe_turns = float(net_turns) if math.isfinite(float(net_turns)) else self.prev_turns
+        safe_tau_z = float(tighten_torque_nm) if math.isfinite(float(tighten_torque_nm)) else 0.0
+        safe_tau3 = np.where(np.isfinite(tau_arr), np.maximum(0.0, tau_arr), 0.0)
+        safe_max_f = float(max_finger_force_n) if math.isfinite(float(max_finger_force_n)) else (OVER_FORCE_ABORT_N + 1.0)
+        safe_sub_f = float(substep_peak_max_finger_n) if math.isfinite(float(substep_peak_max_finger_n)) else (OVER_FORCE_ABORT_N * 2.0)
+        safe_board_f = float(board_force_n) if math.isfinite(float(board_force_n)) else 15.0
+        safe_nbr_f = float(neighbor_force_n) if math.isfinite(float(neighbor_force_n)) else 15.0
+        safe_act = np.where(np.isfinite(act_arr), act_arr, 0.0)
+        safe_prev_act = np.where(np.isfinite(prev_act_arr), prev_act_arr, 0.0)
+        safe_res = np.where(np.isfinite(res_arr), res_arr, 0.0)
+
+        d_turns = safe_turns - self.prev_turns
+        self.prev_turns = safe_turns
 
         pad_frac = float(pad_contacts) / max(int(hand_knob_contacts), 1)
-        tau3 = np.maximum(0.0, np.asarray(finger_torque_cw_nm, dtype=np.float64).reshape(3))
-        n_drv = int(np.sum(tau3 > 0.0005))
-        supported_cw = bool(hand_knob_contacts > 0 and pad_frac >= 0.50 and float(tighten_torque_nm) > 0.0005)
+        n_drv = int(np.sum(safe_tau3 > 0.0005))
+        supported_cw = bool((not invalid_flag) and hand_knob_contacts > 0 and pad_frac >= 0.50 and safe_tau_z > 0.0005)
 
         # MONOTONIC HIGH-WATER MARK: reversing and re-advancing over already-covered angle earns ZERO!
-        d_hwm = max(0.0, float(net_turns) - self.hwm_turns)
-        if float(net_turns) > self.hwm_turns:
-            self.hwm_turns = float(net_turns)
+        d_hwm = 0.0 if invalid_flag else max(0.0, safe_turns - self.hwm_turns)
+        if (not invalid_flag) and safe_turns > self.hwm_turns:
+            self.hwm_turns = safe_turns
 
         if d_hwm > 0.0 and supported_cw:
             coop_mult = 1.15 if n_drv >= 2 else 0.85
             r_prog = 70.0 * d_hwm * coop_mult
         else:
             r_prog = 0.0
-        # Penalize reverse unwinding strictly
         r_rev = -20.0 * max(0.0, -d_turns)
 
         # Smooth <= 4.0 N per-finger compliance barrier (both 50 Hz & 500 Hz substep peak!)
-        f_eff = max(float(max_finger_force_n), 0.85 * float(substep_peak_max_finger_n))
+        f_eff = max(safe_max_f, 0.85 * safe_sub_f)
         r_force_pen = 0.0
         if f_eff > 3.5:
-            r_force_pen += 0.25 * (f_eff - 3.5) ** 2
+            r_force_pen += 0.25 * min(f_eff - 3.5, 25.0) ** 2
         if f_eff > 4.0:
-            r_force_pen += 1.20 * (f_eff - 4.0) ** 2
+            r_force_pen += 1.20 * min(f_eff - 4.0, 25.0) ** 2
 
-        jerk = float(np.mean(np.square(action13 - prev_action13)))
-        res_l2 = float(np.mean(np.square(res12)))
+        jerk = float(np.mean(np.square(safe_act - safe_prev_act)))
+        res_l2 = float(np.mean(np.square(safe_res)))
 
         if hand_knob_contacts == 0:
             self.lost_steps += 1
@@ -134,16 +173,18 @@ class MultiScrewRewardTracker:
             self.lost_steps = 0
 
         over_force_abort = bool(
-            float(max_finger_force_n) > OVER_FORCE_ABORT_N
-            or float(substep_peak_max_finger_n) > (OVER_FORCE_ABORT_N * 1.25)
+            (not math.isfinite(float(max_finger_force_n)))
+            or (not math.isfinite(float(substep_peak_max_finger_n)))
+            or safe_max_f > OVER_FORCE_ABORT_N
+            or safe_sub_f > (OVER_FORCE_ABORT_N * 1.25)
         )
         dropped = bool(self.steps > BLEND_STEPS + 20 and self.lost_steps * self.dt >= 2.5)
-        failed = bool(invalid_physics or over_force_abort or dropped)
-        success = bool((not failed) and self.hwm_turns >= self.goal_turns and float(net_turns) >= self.goal_turns)
+        failed = bool(invalid_flag or over_force_abort or dropped)
+        success = bool((not failed) and self.hwm_turns >= self.goal_turns and safe_turns >= self.goal_turns)
         terminated = bool(failed or success)
         truncated = bool((not terminated) and self.steps >= self.max_steps)
 
-        if r_prog > 0.0:
+        if r_prog > 0.0 and not failed:
             self.earned_pos_reward += r_prog
 
         reward = (
@@ -155,8 +196,8 @@ class MultiScrewRewardTracker:
             - 0.010 * res_l2
             - 0.04 * (1.0 - pad_frac) * float(hand_knob_contacts > 0)
             - 0.25 * float(non_tripod_contacts)
-            - 0.60 * min(float(board_force_n), 15.0)
-            - 0.60 * min(float(neighbor_force_n), 15.0)
+            - 0.60 * min(max(0.0, safe_board_f), 15.0)
+            - 0.60 * min(max(0.0, safe_nbr_f), 15.0)
         )
 
         if success:
@@ -164,13 +205,17 @@ class MultiScrewRewardTracker:
         elif failed:
             # 100% revocation of all earned positive progress + explicit failure penalty
             rem_steps = max(0, self.max_steps - self.steps)
-            reward -= self.earned_pos_reward + 0.05 * rem_steps + (25.0 if (invalid_physics or over_force_abort) else 10.0)
+            reward -= self.earned_pos_reward + 0.05 * rem_steps + (25.0 if (invalid_flag or over_force_abort) else 10.0)
+
+        if not math.isfinite(reward):
+            raise RuntimeError(f"Non-finite reward computed: {reward!r}")
 
         return float(reward), terminated, truncated, {
             "hwm_turns": float(self.hwm_turns),
             "r_prog": float(r_prog),
             "r_force_pen": float(r_force_pen),
             "over_force_abort": bool(over_force_abort),
+            "invalid_physics": bool(invalid_flag),
             "dropped": bool(dropped),
             "is_success": bool(success),
         }
@@ -185,7 +230,7 @@ class A32MultiScrewV12RLCore:
         *,
         gait_ref_path: Path | None = None,
         hand_side: str | None = None,
-        obs_modality: str = "no_tactile",
+        obs_modality: str = MODALITY_NO_TACTILE,
         episode_seconds: float = 20.0,
         goal_turns: float = 9.0,
         dr_level: float = 0.0,
@@ -227,7 +272,9 @@ class A32MultiScrewV12RLCore:
         self.upper12 = np.minimum(self.sim.hand.limits[:12, 1], SDK2_SAFE_UPPER_RAD_20[:12]).copy()
 
         self.obs_hist = MultiScrewObsHistory(self.lower12, self.upper12, obs_modality=self.obs_modality)
-        self.tactile_sim = TactileProxySimulator()
+        self.tactile_cfg = TactileProxyConfig()
+        self.tactile_dr_params = TactileDRParams.nominal()
+        self.tactile_buf = TactileLatencyBuffer(max_delay_steps=max(4, self.tactile_cfg.latency_steps_range[1]))
         self.stall_detector = ProprioceptiveStallDetector(dt=self.dt)
         self.reward_tracker = MultiScrewRewardTracker(
             goal_turns=self.goal_turns, max_steps=self.max_steps, dt=self.dt,
@@ -303,7 +350,8 @@ class A32MultiScrewV12RLCore:
         ], dtype=np.float64)  # 13
 
         priv = np.concatenate([knob_kin, f_feat.ravel(), env_forces, pad_rel, tau_sh, dr_vec])
-        assert priv.shape == (PRIV_OBS_DIM,)
+        if priv.shape != (PRIV_OBS_DIM,):
+            raise RuntimeError(f"Expected PRIV_OBS_DIM={PRIV_OBS_DIM}, got {priv.shape}")
         return np.clip(priv, -20.0, 20.0).astype(np.float32)
 
     def _build_obs(
@@ -311,14 +359,29 @@ class A32MultiScrewV12RLCore:
         raw: dict,
         *,
         push_history: bool = True,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, TactileFrame | None]:
         q12_m, qd12_m = self._noisy_proprio(raw)
         self.obs_meas_queue.append((q12_m, qd12_m))
         while len(self.obs_meas_queue) > self.obs_delay_steps + 1:
             self.obs_meas_queue.popleft()
         q12_obs, qd12_obs = self.obs_meas_queue[0]
 
-        touch_norm, touch_valid = self.tactile_sim.step(raw["slot_force_norm_n"], self.rng)
+        tactile_frame: TactileFrame | None = None
+        if self.obs_modality == MODALITY_WITH_TACTILE:
+            raw_norm_6 = np.clip(
+                np.asarray(raw["slot_force_norm_n"], dtype=np.float64) / TACTILE_FORCE_SCALE_N,
+                0.0,
+                1.0,
+            )
+            tactile_frame = apply_tactile_dr(
+                raw_norm_6,
+                dr_params=self.tactile_dr_params,
+                config=self.tactile_cfg,
+                elapsed_s=float(raw["time_s"]),
+                latency_buffer=self.tactile_buf,
+                rng=self.rng,
+            )
+
         actor_obs = self.obs_hist.build(
             q12_obs,
             qd12_obs,
@@ -326,14 +389,14 @@ class A32MultiScrewV12RLCore:
             self.prev_act13,
             self.phi,
             self.freq_hz,
-            touch_norm_6=touch_norm if self.obs_modality == "with_tactile" else None,
-            touch_valid_6=touch_valid if self.obs_modality == "with_tactile" else None,
+            tactile_frame=tactile_frame,
             push_history=push_history,
         )
         priv = self._priv_obs(raw)
         full = np.concatenate([actor_obs, priv])
-        assert full.shape == (self.critic_obs_dim,)
-        return full, q12_obs, qd12_obs, touch_norm, touch_valid
+        if full.shape != (self.critic_obs_dim,):
+            raise RuntimeError(f"Expected critic obs dim {self.critic_obs_dim}, got {full.shape}")
+        return full, q12_obs, qd12_obs, tactile_frame
 
     def reset(
         self,
@@ -380,7 +443,8 @@ class A32MultiScrewV12RLCore:
             dr_level=self.dr_level,
             explicit_dr=explicit_dr,
         )
-        tactile_dr_info = self.tactile_sim.reset(self.rng, dr_level=self.dr_level)
+        self.tactile_dr_params = sample_tactile_dr_params(self.tactile_cfg, self.rng, dr_scale=self.dr_level)
+        self.tactile_buf.reset()
         self.stall_detector.reset()
         self.reward_tracker.reset()
 
@@ -402,7 +466,7 @@ class A32MultiScrewV12RLCore:
             "obs_modality": self.obs_modality,
             "init_yaw_deg": self.init_yaw_deg,
             "dr_info": dict(self.sim.dr_info),
-            "tactile_dr_info": tactile_dr_info,
+            "tactile_dr_info": self.tactile_dr_params.to_dict(),
             "max_turns": 0.0,
             "max_f3_n": 0.0,
             "max_sub_f3_n": 0.0,
@@ -414,7 +478,8 @@ class A32MultiScrewV12RLCore:
             "total_contacts": 0,
             "ep_return": 0.0,
         }
-        full_obs, _, _, _, _ = self._build_obs(raw, push_history=False)
+        # P0-2: push_history=True on reset() matches deploy_real_multi_screw.py tick 0 bit-exactly!
+        full_obs, _, _, _ = self._build_obs(raw, push_history=True)
         return full_obs
 
     def step(self, action13: np.ndarray, *, full_info: bool = False) -> tuple[np.ndarray, float, bool, bool, dict]:
@@ -422,6 +487,7 @@ class A32MultiScrewV12RLCore:
         if not np.isfinite(act).all():
             raise ValueError("Non-finite action passed to A32MultiScrewV12RLCore.step")
 
+        prev_act_for_reward = self.prev_act13.copy()
         q_des20, self.res12, self.phi, self.freq_hz = compute_residual_target_20(
             act,
             knots12=self.knots12,
@@ -445,55 +511,68 @@ class A32MultiScrewV12RLCore:
         tau3 = np.maximum(0.0, raw["finger_torque_cw_nm"])
         self.tau_ema = 0.94 * self.tau_ema + 0.06 * tau3
 
-        obs, q12_obs, qd12_obs, touch_norm, touch_valid = self._build_obs(raw, push_history=True)
+        # P0-2: update self.prev_act13 BEFORE building obs_{t+1} so sim & deploy match BIT-EXACTLY!
+        self.prev_act13 = act.copy()
+        obs, q12_obs, qd12_obs, tactile_frame = self._build_obs(raw, push_history=True)
         stall_info = self.stall_detector.update(
             q12_obs,
             qd12_obs,
             self.q_cmd20[:12],
-            touch_norm_6=touch_norm if self.obs_modality == "with_tactile" else None,
-            touch_valid_6=touch_valid if self.obs_modality == "with_tactile" else None,
+            touch_norm_6=tactile_frame.force_norm if tactile_frame is not None else None,
+            touch_valid_6=tactile_frame.valid_mask if tactile_frame is not None else None,
         )
 
         max_f = float(raw["max_single_finger_force_n"])
         max_sub_f = float(raw["substep_peak_max_finger_n"])
         board_f = float(raw["substep_peak_board_force_n"])
         nbr_f = float(raw["substep_peak_neighbor_force_n"])
+        net_turns = float(raw["net_turns"])
+        tau_z = float(raw["tighten_torque_nm"])
+        pitch_res = float(raw["pitch_residual_m"])
+        max_qvel = float(raw["max_qvel"])
+
+        scalars_ok = _all_finite(max_f, max_sub_f, board_f, nbr_f, net_turns, tau_z, pitch_res, max_qvel)
         invalid = bool(
             (not raw["all_finite"])
             or raw["mujoco_warning"]
             or (not np.isfinite(obs).all())
-            or abs(raw["pitch_residual_m"]) > 0.0006
+            or (not scalars_ok)
+            or abs(pitch_res) > 0.0006
             or board_f > 20.0
             or nbr_f > 20.0
-            or raw["max_qvel"] > 120.0
+            or max_qvel > 120.0
         )
 
         reward, terminated, truncated, r_meta = self.reward_tracker.compute_step(
-            net_turns=float(raw["net_turns"]),
+            net_turns=net_turns,
             hand_knob_contacts=int(raw["hand_knob_contacts"]),
             pad_contacts=int(raw["pad_contacts"]),
             non_tripod_contacts=int(raw["non_tripod_contacts"]),
-            tighten_torque_nm=float(raw["tighten_torque_nm"]),
+            tighten_torque_nm=tau_z,
             finger_torque_cw_nm=raw["finger_torque_cw_nm"],
             max_finger_force_n=max_f,
             substep_peak_max_finger_n=max_sub_f,
             board_force_n=board_f,
             neighbor_force_n=nbr_f,
             action13=act,
-            prev_action13=self.prev_act13,
+            prev_action13=prev_act_for_reward,
             res12=self.res12,
             invalid_physics=invalid,
         )
-        self.prev_act13 = act.copy()
 
         st = self.stats
-        st["max_turns"] = max(st["max_turns"], float(raw["net_turns"]))
-        st["max_f3_n"] = max(st["max_f3_n"], max_f)
-        st["max_sub_f3_n"] = max(st["max_sub_f3_n"], max_sub_f)
-        st["max_board_n"] = max(st["max_board_n"], board_f)
-        st["max_neighbor_n"] = max(st["max_neighbor_n"], nbr_f)
-        st["steps_le_4N"] += int(max_f <= 4.0)
-        st["sub_steps_le_4N"] += int(max_sub_f <= 4.0)
+        if math.isfinite(net_turns):
+            st["max_turns"] = max(st["max_turns"], net_turns)
+        if math.isfinite(max_f):
+            st["max_f3_n"] = max(st["max_f3_n"], max_f)
+            st["steps_le_4N"] += int(max_f <= 4.0)
+        if math.isfinite(max_sub_f):
+            st["max_sub_f3_n"] = max(st["max_sub_f3_n"], max_sub_f)
+            st["sub_steps_le_4N"] += int(max_sub_f <= 4.0)
+        if math.isfinite(board_f):
+            st["max_board_n"] = max(st["max_board_n"], board_f)
+        if math.isfinite(nbr_f):
+            st["max_neighbor_n"] = max(st["max_neighbor_n"], nbr_f)
         st["pad_contacts"] += int(raw["pad_contacts"])
         st["total_contacts"] += int(raw["hand_knob_contacts"])
         st["ep_return"] += float(reward)
@@ -501,15 +580,15 @@ class A32MultiScrewV12RLCore:
         info: dict[str, Any] = {}
         if terminated or truncated or full_info:
             elapsed = self.steps * self.dt
-            turns = float(raw["net_turns"])
+            safe_t = net_turns if math.isfinite(net_turns) else 0.0
             info = {
                 "hand_side": self.hand_side,
                 "obs_modality": self.obs_modality,
                 "init_yaw_deg": float(self.init_yaw_deg),
                 "time_s": round(elapsed, 3),
-                "net_turns": round(turns, 4),
+                "net_turns": round(safe_t, 4),
                 "hwm_turns": round(float(r_meta["hwm_turns"]), 4),
-                "rpm": round(turns / max(elapsed, 1e-6) * 60.0, 2),
+                "rpm": round(safe_t / max(elapsed, 1e-6) * 60.0, 2),
                 "pct_le_4N": round(st["steps_le_4N"] / max(self.steps, 1) * 100.0, 2),
                 "sub_pct_le_4N": round(st["sub_steps_le_4N"] / max(self.steps, 1) * 100.0, 2),
                 "max_f3_n": round(st["max_f3_n"], 3),
@@ -520,7 +599,7 @@ class A32MultiScrewV12RLCore:
                 "stall_detected": bool(stall_info["stall_detected"]),
                 "stall_reason": str(stall_info["trigger_reason"]),
                 "over_force_abort": bool(r_meta["over_force_abort"]),
-                "invalid_physics": bool(invalid),
+                "invalid_physics": bool(r_meta["invalid_physics"]),
                 "dropped": bool(r_meta["dropped"]),
                 "is_success": bool(r_meta["is_success"]),
                 "ep_return": round(float(st["ep_return"]), 3),
@@ -600,7 +679,7 @@ def main() -> None:
     p.add_argument("--scene-meta", type=Path, required=True)
     p.add_argument("--gait-ref", type=Path, default=None)
     p.add_argument("--hand-side", choices=VALID_HAND_SIDES, default=None)
-    p.add_argument("--obs-modality", choices=VALID_OBS_MODALITIES, default="no_tactile")
+    p.add_argument("--obs-modality", choices=VALID_OBS_MODALITIES, default=MODALITY_NO_TACTILE)
     p.add_argument("--episode-seconds", type=float, default=20.0)
     p.add_argument("--goal-turns", type=float, default=9.0)
     p.add_argument("--dr-level", type=float, default=0.0)
