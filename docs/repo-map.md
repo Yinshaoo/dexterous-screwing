@@ -31,6 +31,7 @@ Compact single-page index for orientation before reading or modifying code. Alwa
 | [`tests/test_switch_bank.py`](../tests/test_switch_bank.py) | CPU unit tests for Demo 2 bistable detent thresholds (`1.5–3.2 N`), `0.0 mm` left/right mirror symmetry, `0/200` knuckle sweep, SDK `2.0.0` compliance & pre-STEP provenance |
 | [`docs/demos/screwdriver-inhand-reorient.md`](demos/screwdriver-inhand-reorient.md) | Public-safe Demo 1 design spec (flat PH2 pickup → fixed-wrist in-hand reorientation to operating grasp) |
 | [`docs/demos/tactile-feedback-everyday-objects.md`](demos/tactile-feedback-everyday-objects.md) | Public-safe Demo 2 design spec (heterogeneous 5-switch mechanical bank #1, click ballpoint pen #2, BOM & servo-bandwidth gate) |
+| [`docs/demos/multi-screw-sequential.md`](demos/multi-screw-sequential.md) | Real-robot-ready sequential multi-screw spec & audit (`a32_multi_knob/` `A3.2_v1.2` + `SDK 2.0.0`, 2×2 `left/right × no_tactile/with_tactile`, fixed-wrist `nu=20` + arm indexing) |
 | [`docs/repo-map.md`](repo-map.md) | This compact full-repository index |
 | [`docs/development-workflow.md`](development-workflow.md) | Context-loading workflow, artifact lifecycle, dual-track async review, and permanent `2×2` (`left/right × no_tactile/with_tactile`) policy standard |
 | [`docs/media/`](media/) | Compact tracked README previews (`4` GIFs + `1` PNG, each `< 7 MB`) |

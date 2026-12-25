@@ -1,13 +1,14 @@
-# `a32_multi_knob`: A3.2 4×5 (20-Knob) 3-Finger Cooperative Residual PPO & Multi-Knob Demo
+# `a32_multi_knob`: Real-Robot-Ready Sequential Multi-Screw Board (`A3.2_v1.2` + `SDK 2.0.0`, 2×2 Matrix)
 
-独立实现 A3.2 左手（`tsensei_v3_2_20d_1204`）在 Newton 1.9 `SolverMuJoCo` 上对 **4×5 二十螺母木板**进行**三指协同残差强化学习旋拧 + 固定五次多项式移栽连续拧紧 4 颗螺母**的完整流水线。
+Canonical sequential multi-screw package for the 4×5 (20-knob) birch board, upgraded to official **`AGIMani/hand-models` `A3.2_v1.2`** (`left` & `right`, 24 convex hulls/hand, `palm_link` origin) + **`AGIMani/a3.2_cpp_sdk_v2` `SDK 2.0.0`** (`v2.0.0-docs-r3`) with mandatory **2×2 matrix** (`left/right × no_tactile/with_tactile`).
 
-## 模块结构
-- `scene_multi.py`: 构建 `a32_train_neighborhood.xml`（1 活动 + 8 邻居）与 `a32_demo_4x5_board.xml`（4×5 = 20 颗花瓣螺母，4 颗活动 + 16 颗碰撞背景 + 3-DoF 零偏航笛卡尔手腕）。
-- `env_multi.py`: Newton `SolverMuJoCo` 物理核心，逐指分解 CW 拧紧力矩 `finger_torque_nm[0..2]`，独立审计底板力与邻域碰撞力。
-- `build_tripod_gait.py` / `gait_math.py`: 64 节点三指错相步态参考轨迹生成与开环物理验证。
-- `rl_worker.py` / `train_coop_ppo.py`: 104D 平移不变观测 + 13D 残差三指协同 PPO（12D 关节残差 + 1D 步频调节），支持 1-GPU CUDA 冒烟、训练与 24 角度审计。
-- `demo_worker.py` / `run_4knob_demo.py`: 4×5 木板连续 4 颗螺母顺序演示 + 固定五次多项式移栽 + 全段开环零误差复现验证。
-- `render_demo_video.py`: 1.0x 原速 `1280×720 @ 25 fps` 双视角渲染（左 4×5 全局 + 右正前方跟随三指特写与 T/I/M 力矩实时条形图）。
+## Real-Robot-Ready `v1.2` Stack (Zero Legacy `1204` / Zero `robot_sim` Dependency)
+- `scene_multi_v12.py`: Builds strictly `A3.2_v1.2` (`left` & `right`) fixed-wrist tightening (`nu == 20`, 1 active knob + 8 neighbor obstacles) and 4×5 sequential board scenes (`0/200` false knuckle hits, wide collision-free `q_start`).
+- `tactile_proxy_v2.py`: Pure-NumPy 6-slot skin tactile proxy aligned strictly to `SDK 2.0.0` `kFunTouchData (0x04)` / `touch()` / `zeroTouch()` (NOT `setTouchIqFeed` CAN `0x212`) with heavy DR and `NaN -> 0.0` + valid mask.
+- `gait_math_v12.py`: Shared 2×2 observation builder (`197D` `no_tactile`, `233D` `with_tactile`), pure-proprioception bottom-out/stall detector (`ProprioceptiveStallDetector` + 3-finger synchronous CW torque probe, zero `screw_z` oracle), and bounded quintic arm-flange indexing contract (`ScrewBoardWaypoint`, `plan_bounded_quintic_transit`).
+- `env_multi_v12.py` / `build_tripod_gait_v12.py` / `verify_scene_v12.py`: Newton 1.9 `SolverMuJoCo` CPU core with full DR (`±5 mm` XY, pitch `±15%`, radius `±8%`, head/board height, friction, thread torque `0.5–15 mNm`, PD `±25%`), side-specific CW tripod gait builder, and negative-control / stall-trigger verifier.
+- `rl_worker_v12.py` / `train_multi_screw_ppo.py`: Asymmetric PPO (`no_tactile` `197D/245D`, `with_tactile` `233D/281D`), monotonic HWM anti-cheat rewards, `<= 4.0 N` barrier, file-backed worker `stderr.log`, immutable `code_snapshot/`, `0.0` privilege leakage, `< 1e-6` NumPy/PyTorch parity, and atomic 2×2 bundle export.
+- `deploy_real_multi_screw.py`: Standalone zero-PyTorch / zero-MuJoCo `SDK 2.0.0` sequential state machine with bounded arm-handoff interlocks (`hardware_confirm_hook` + `--dry-run`), strict `rad_to_sdk2_deg(strict=True)`, bundle side/modality mismatch rejection, safe-release ramp, and E-stop/over-current abort.
+- `run_smoke_gpu.sbatch` / `run_train_gpu.sbatch`: Slurm templates parameterized by `HAND_SIDE={left,right}` and `OBS_MODALITY={no_tactile,with_tactile}`.
 
-详见项目文档：[docs/a32-multi-knob-4x5-demo-20261216.md](../docs/a32-multi-knob-4x5-demo-20261216.md)。
+See full design, legacy audit gap table, and CPU verification metrics in [docs/demos/multi-screw-sequential.md](../docs/demos/multi-screw-sequential.md).
