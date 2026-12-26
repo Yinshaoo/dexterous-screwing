@@ -49,6 +49,7 @@ from a32_knob_sim2real.tactile_proxy import (
     TactileProxyConfig,
     TouchSlotReading,
     apply_tactile_dr,
+    build_modality_metadata,
     decode_sdk2_touch_slots,
     sample_tactile_dr_params,
 )
@@ -67,12 +68,15 @@ from a32_multi_knob.deploy_real_multi_screw import (
 from a32_multi_knob.gait_math_v12 import (
     ACT_DIM,
     PRIV_OBS_DIM,
+    PROPRIO_OBS_DIM,
     ProprioceptiveStallDetector,
     ScrewBoardWaypoint,
     build_board_waypoints,
+    compute_residual_target_20,
     critic_obs_dim_for_modality,
     plan_bounded_quintic_transit,
     policy_obs_dim_for_modality,
+    validate_cadence_params,
 )
 from a32_multi_knob.rl_worker_v12 import OVER_FORCE_ABORT_N, MultiScrewRewardTracker
 from a32_multi_knob.train_multi_screw_ppo import (
@@ -502,6 +506,179 @@ print("PARITY_AND_AABB_OK")
                     self.assertTrue(drep["sdk2_strict_clamping_verified"])
                     if side == "right":
                         self.assertEqual(drep["right_hand_linkage_note"], RIGHT_HAND_SDK2_LINKAGE_NOTE)
+
+    def test_adapt_single_screw_bundle_synthetic_contracts(self) -> None:
+        """Host-independent synthetic unit tests for adapt_single_screw_bundle, cadence bounds, and P1-1/P2 guards."""
+        with tempfile.TemporaryDirectory(prefix="test_synth_adapt_") as td:
+            tmp_root = Path(td)
+
+            def _make_synth_bundle(
+                bdir: Path,
+                *,
+                hand_side: str = "left",
+                modality: str = MODALITY_NO_TACTILE,
+                cfg_overrides: dict | None = None,
+                exp_overrides: dict | None = None,
+                omit_modality_fields: bool = False,
+            ) -> Path:
+                bdir.mkdir(parents=True, exist_ok=True)
+                pdim = policy_obs_dim_for_modality(modality)
+                h = 16
+                np.savez(
+                    bdir / "actor_policy_weights.npz",
+                    policy_obs_dim=np.array(pdim, dtype=np.int32),
+                    act_dim=np.array(ACT_DIM, dtype=np.int32),
+                    obs_mean=np.zeros(pdim, dtype=np.float32),
+                    obs_var=np.ones(pdim, dtype=np.float32),
+                    obs_eps=np.array(1e-8, dtype=np.float32),
+                    clip_obs=np.array(10.0, dtype=np.float32),
+                    w0=np.zeros((h, pdim), dtype=np.float32),
+                    b0=np.zeros(h, dtype=np.float32),
+                    ln0_w=np.ones(h, dtype=np.float32),
+                    ln0_b=np.zeros(h, dtype=np.float32),
+                    ln0_eps=np.array(1e-5, dtype=np.float32),
+                    w1=np.zeros((h, h), dtype=np.float32),
+                    b1=np.zeros(h, dtype=np.float32),
+                    ln1_w=np.ones(h, dtype=np.float32),
+                    ln1_b=np.zeros(h, dtype=np.float32),
+                    ln1_eps=np.array(1e-5, dtype=np.float32),
+                    w_out=np.zeros((ACT_DIM, h), dtype=np.float32),
+                    b_out=np.zeros(ACT_DIM, dtype=np.float32),
+                )
+                urdf_lo = [0.0] * 20
+                urdf_hi = [1.5] * 20
+                for yi in (5, 9, 13, 17):
+                    urdf_lo[yi] = -0.34
+                    urdf_hi[yi] = 0.34
+                cfg: dict = {}
+                if not omit_modality_fields:
+                    cfg.update(
+                        build_modality_metadata(
+                            modality,
+                            proprio_obs_dim=PROPRIO_OBS_DIM,
+                            hand_side=hand_side,
+                            calibrated_for_hardware=(modality == MODALITY_NO_TACTILE),
+                        )
+                    )
+                cfg.update({
+                    "hand_model": A3_HAND_MODEL_V12,
+                    "hand_side": hand_side,
+                    "sdk_version": A3_SDK_VERSION,
+                    "screw_direction": "cw_tighten",
+                    "fixed_wrist": True,
+                    "control_hz": 50.0,
+                    "start_qpos_rad": [0.3] * 20,
+                    "nominal_qpos_rad": [0.4] * 20,
+                    "urdf_lower_20": urdf_lo,
+                    "urdf_upper_20": urdf_hi,
+                    "policy_lower_12": urdf_lo[:12],
+                    "policy_upper_12": urdf_hi[:12],
+                    "gait_knots_12": [[0.35] * 12 for _ in range(16)],
+                })
+                if cfg_overrides:
+                    cfg.update(cfg_overrides)
+                (bdir / "deploy_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+
+                exp = {
+                    "npz_path": str(bdir / "actor_policy_weights.npz"),
+                    "policy_obs_dim": pdim,
+                    "act_dim": ACT_DIM,
+                    "zero_priv_leakage_diff": 0.0,
+                    "numpy_vs_pytorch_max_err": 1.2e-7,
+                }
+                if not omit_modality_fields:
+                    exp["obs_modality"] = modality
+                if exp_overrides:
+                    exp.update(exp_overrides)
+                (bdir / "export_manifest.json").write_text(json.dumps(exp, indent=2) + "\n")
+                return bdir
+
+            # 1. Valid no_tactile (dual-modality schema) + custom base_freq_hz reset check
+            src_nt = _make_synth_bundle(tmp_root / "src_nt", hand_side="left", modality=MODALITY_NO_TACTILE)
+            dst_nt = tmp_root / "dst_nt"
+            res_nt = adapt_single_screw_bundle(src_nt, dst_nt, hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            self.assertEqual(res_nt, dst_nt)
+            self.assertEqual(
+                (src_nt / "actor_policy_weights.npz").read_bytes(),
+                (dst_nt / "actor_policy_weights.npz").read_bytes(),
+            )
+            # Verify RealMultiScrewController resets freq_hz to self.base_freq_hz (P2)
+            cfg_nt = json.loads((dst_nt / "deploy_config.json").read_text())
+            cfg_nt["base_freq_hz"] = 2.15
+            (dst_nt / "deploy_config.json").write_text(json.dumps(cfg_nt, indent=2) + "\n")
+            ctrl = RealMultiScrewController(dst_nt, hand_side="left", obs_modality=MODALITY_NO_TACTILE, dry_run=True)
+            self.assertAlmostEqual(ctrl.freq_hz, 2.15, places=6)
+            ctrl._begin_screw_phase(ctrl.q_start20)
+            self.assertAlmostEqual(ctrl.freq_hz, 2.15, places=6)
+
+            # 2. Valid legacy pre-dual-modality no_tactile (197D)
+            src_leg = _make_synth_bundle(tmp_root / "src_leg", omit_modality_fields=True)
+            adapt_single_screw_bundle(src_leg, tmp_root / "dst_leg", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+
+            # 3. Valid with_tactile (233D)
+            src_wt = _make_synth_bundle(tmp_root / "src_wt", hand_side="right", modality=MODALITY_WITH_TACTILE)
+            adapt_single_screw_bundle(src_wt, tmp_root / "dst_wt", hand_side="right", obs_modality=MODALITY_WITH_TACTILE)
+
+            # 4. P1-1: Refuse src == dst (in-place adaptation)
+            with self.assertRaises(BundleMismatchError):
+                adapt_single_screw_bundle(src_nt, src_nt)
+
+            # 5. P1-1: Reject uses_iq_feed_0x212=True (both dual-modality and legacy no_tactile!)
+            src_iq = _make_synth_bundle(tmp_root / "src_iq", cfg_overrides={"uses_iq_feed_0x212": True})
+            with self.assertRaises(BundleMismatchError):
+                adapt_single_screw_bundle(src_iq, tmp_root / "dst_iq")
+            src_iq_leg = _make_synth_bundle(
+                tmp_root / "src_iq_leg", omit_modality_fields=True, cfg_overrides={"uses_iq_feed_0x212": True}
+            )
+            with self.assertRaises(BundleMismatchError):
+                adapt_single_screw_bundle(src_iq_leg, tmp_root / "dst_iq_leg")
+
+            # 6. P1-1: Reject privileged obs reference in source config (never launder!)
+            src_priv = _make_synth_bundle(tmp_root / "src_priv", cfg_overrides={"extra_obs": "priv_obs_43"})
+            with self.assertRaises(BundleMismatchError):
+                adapt_single_screw_bundle(src_priv, tmp_root / "dst_priv")
+
+            # 7. P1-1: Reject non-bool calibrated_for_hardware (e.g. string "false" or int 1)
+            for bad_cal in ("false", 1, 0, None):
+                src_cal = _make_synth_bundle(
+                    tmp_root / f"src_cal_{bad_cal}", cfg_overrides={"calibrated_for_hardware": bad_cal}
+                )
+                with self.assertRaises(BundleMismatchError):
+                    adapt_single_screw_bundle(src_cal, tmp_root / f"dst_cal_{bad_cal}")
+
+            # 8. P1-1: Reject conflicting modality vs obs_modality or caller modality mismatch
+            src_conf = _make_synth_bundle(
+                tmp_root / "src_conf",
+                modality=MODALITY_NO_TACTILE,
+                cfg_overrides={"obs_modality": MODALITY_WITH_TACTILE},
+            )
+            with self.assertRaises(BundleMismatchError):
+                adapt_single_screw_bundle(src_conf, tmp_root / "dst_conf")
+            with self.assertRaises(BundleMismatchError):
+                adapt_single_screw_bundle(src_nt, tmp_root / "dst_mm", obs_modality=MODALITY_WITH_TACTILE)
+
+            # 9. P2: Validate cadence parameter bounds (rejects bool/NaN/negative/inverted bounds)
+            with self.assertRaises(ValueError):
+                validate_cadence_params(base_freq_hz=float("nan"))
+            with self.assertRaises(ValueError):
+                validate_cadence_params(min_freq_hz=3.0, base_freq_hz=2.0, max_freq_hz=2.5)
+            with self.assertRaises(ValueError):
+                validate_cadence_params(freq_span_hz=-0.5)
+            with self.assertRaises(ValueError):
+                validate_cadence_params(base_freq_hz=True)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                compute_residual_target_20(
+                    np.zeros(ACT_DIM),
+                    knots12=np.zeros((8, 12)),
+                    q_start20=np.zeros(20),
+                    q_rl_curled8=np.zeros(8),
+                    lower12=np.zeros(12),
+                    upper12=np.ones(12),
+                    res12_state=np.zeros(12),
+                    phi=0.0,
+                    step_idx=0,
+                    min_freq_hz=0.0,
+                )
 
     def test_adapt_certified_single_screw_bundle_for_20_screw_reuse(self) -> None:
         """Certified single-screw v1.2 bundles adapt bit-for-bit into multi-screw SDK 2.0.0 controllers."""

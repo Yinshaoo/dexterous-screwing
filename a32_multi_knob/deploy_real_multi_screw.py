@@ -89,6 +89,7 @@ from a32_multi_knob.gait_math_v12 import (
     compute_sync_cw_torque_probe_20,
     plan_bounded_quintic_transit,
     policy_obs_dim_for_modality,
+    validate_cadence_params,
 )
 
 
@@ -362,6 +363,12 @@ def adapt_single_screw_bundle(
     """
     src = Path(single_bundle_dir)
     dst = Path(out_dir)
+    # P1-1: Refuse in-place adaptation so source bundle files are NEVER clobbered or mutated!
+    if src.resolve() == dst.resolve():
+        raise BundleMismatchError(
+            f"Refusing in-place bundle adaptation (src == dst == {src.resolve()}): pass a distinct output directory."
+        )
+
     cfg_path = src / "deploy_config.json"
     npz_path = src / "actor_policy_weights.npz"
     exp_path = src / "export_manifest.json"
@@ -386,16 +393,91 @@ def adapt_single_screw_bundle(
     if hand_side is not None and hand_side != resolved_side:
         raise BundleMismatchError(f"Hand side mismatch: requested {hand_side!r}, bundle has {resolved_side!r}")
 
-    resolved_mod = str(scfg.get("obs_modality") or sexp.get("obs_modality") or MODALITY_NO_TACTILE)
-    if resolved_mod not in VALID_OBS_MODALITIES:
-        raise BundleMismatchError(f"Invalid obs_modality={resolved_mod!r} in single-screw bundle")
+    # P1-1: Read BOTH `modality` and `obs_modality` cleanly from source config & export manifest; fail closed on conflict/unknown!
+    declared_mods: list[tuple[str, Any]] = []
+    for src_lbl, src_dict in (("deploy_config", scfg), ("export_manifest", sexp)):
+        for key in ("modality", "obs_modality"):
+            if key in src_dict and src_dict[key] is not None:
+                val = src_dict[key]
+                if not isinstance(val, str) or val not in VALID_OBS_MODALITIES:
+                    raise BundleMismatchError(
+                        f"Invalid {src_lbl}[{key!r}]={val!r}; expected one of {VALID_OBS_MODALITIES}"
+                    )
+                declared_mods.append((f"{src_lbl}.{key}", val))
+    unique_mods = {v for _, v in declared_mods}
+    if len(unique_mods) > 1:
+        raise BundleMismatchError(f"Conflicting modality declarations in source bundle: {declared_mods}")
+
+    exp_pdim = sexp.get("policy_obs_dim", -1)
+    if isinstance(exp_pdim, bool) or not isinstance(exp_pdim, int):
+        raise BundleMismatchError(f"Invalid export_manifest policy_obs_dim={exp_pdim!r}")
+
+    if len(unique_mods) == 1:
+        resolved_mod = next(iter(unique_mods))
+    else:
+        # Legacy pre-dual-modality pure-proprioception single-screw bundle (only allowed when policy_obs_dim == 197)
+        if exp_pdim != PROPRIO_OBS_DIM:
+            raise BundleMismatchError(
+                f"Source bundle omits modality/obs_modality with non-proprio policy_obs_dim={exp_pdim}"
+            )
+        resolved_mod = MODALITY_NO_TACTILE
+
     if obs_modality is not None and obs_modality != resolved_mod:
         raise BundleMismatchError(f"Obs modality mismatch: requested {obs_modality!r}, bundle has {resolved_mod!r}")
 
     expected_pdim = policy_obs_dim_for_modality(resolved_mod)
-    exp_pdim = sexp.get("policy_obs_dim", -1)
-    if isinstance(exp_pdim, bool) or int(exp_pdim) != expected_pdim:
+    if exp_pdim != expected_pdim:
         raise BundleMismatchError(f"Single-screw policy_obs_dim={exp_pdim!r} != expected {expected_pdim}")
+
+    # P1-1: Strict `isinstance(..., bool)` validation for `calibrated_for_hardware` (never `bool("false") -> True`!)
+    if "calibrated_for_hardware" in scfg:
+        raw_cal = scfg["calibrated_for_hardware"]
+        if not isinstance(raw_cal, bool):
+            raise BundleMismatchError(
+                f"calibrated_for_hardware must be a strict bool, got {type(raw_cal).__name__}: {raw_cal!r}"
+            )
+        cal_hw = raw_cal
+    else:
+        if resolved_mod == MODALITY_WITH_TACTILE:
+            raise BundleMismatchError("with_tactile source bundle missing required boolean 'calibrated_for_hardware'")
+        cal_hw = False
+
+    # P1-1: Validate source `scfg` directly through `tactile_contract_check` so poisoned fields
+    # (`uses_iq_feed_0x212=true`, `setTouchIqFeed`, `priv_obs`, bad tactile dims/schema) are NEVER laundered!
+    _dual_mod_keys = (
+        "modality",
+        "tactile_schema_version",
+        "tactile_feature_dim",
+        "touch_slot_count",
+        "touch_protocol",
+        "total_actor_obs_dim",
+        "proprio_obs_dim",
+    )
+    has_dual_mod_meta = any(k in scfg for k in _dual_mod_keys)
+    if has_dual_mod_meta or resolved_mod == MODALITY_WITH_TACTILE:
+        source_check_meta = scfg
+    else:
+        # Legacy pre-dual-modality no_tactile config: fill missing boilerplate defaults, then overlay ALL keys from scfg
+        # so any forbidden/poisoned key in scfg STILL fails tactile_contract_check!
+        source_check_meta = {
+            **build_modality_metadata(
+                MODALITY_NO_TACTILE,
+                proprio_obs_dim=PROPRIO_OBS_DIM,
+                hand_side=resolved_side,
+                calibrated_for_hardware=cal_hw,
+            ),
+            **scfg,
+        }
+    try:
+        tactile_contract_check(
+            source_check_meta,
+            expected_modality=resolved_mod,
+            actor_obs_dim=expected_pdim,
+            expected_hand_side=resolved_side,
+            require_hardware_calibrated=False,
+        )
+    except TactileContractError as exc:
+        raise BundleMismatchError(f"Source single-screw bundle failed tactile_contract_check: {exc}") from exc
 
     leak = sexp.get("zero_priv_leakage_diff")
     if not _is_finite_non_bool_number(leak) or float(leak) != 0.0:
@@ -426,7 +508,8 @@ def adapt_single_screw_bundle(
         resolved_mod,
         proprio_obs_dim=PROPRIO_OBS_DIM,
         hand_side=resolved_side,
-        calibrated_for_hardware=bool(scfg.get("calibrated_for_hardware", False)),
+        touch_mode=scfg.get("touch_mode") if resolved_mod == MODALITY_WITH_TACTILE else None,
+        calibrated_for_hardware=cal_hw,
     )
     tactile_contract_check(
         mod_meta,
@@ -438,8 +521,7 @@ def adapt_single_screw_bundle(
 
     dst.mkdir(parents=True, exist_ok=True)
     dst_npz = dst / "actor_policy_weights.npz"
-    if src.resolve() != dst.resolve():
-        shutil.copy2(npz_path, dst_npz)
+    shutil.copy2(npz_path, dst_npz)
     src_sha = hashlib.sha256(npz_path.read_bytes()).hexdigest()
     dst_sha = hashlib.sha256(dst_npz.read_bytes()).hexdigest()
     if src_sha != dst_sha:
@@ -700,11 +782,19 @@ class RealMultiScrewController:
 
         self.knots12 = np.asarray(self.cfg["gait_knots_12"], dtype=np.float64)
         self.phase_offsets = tuple(float(v) for v in self.cfg.get("gait_phase_offsets", (0.0, 1.0 / 3.0, 2.0 / 3.0)))
-        self.base_freq_hz = float(self.cfg.get("base_freq_hz", BASE_FREQ_HZ))
-        self.freq_span_hz = float(self.cfg.get("freq_span_hz", FREQ_SPAN_HZ))
-        self.min_freq_hz = float(self.cfg.get("min_freq_hz", MIN_FREQ_HZ))
-        self.max_freq_hz = float(self.cfg.get("max_freq_hz", MAX_FREQ_HZ))
-        self.push_history_on_tick0 = bool(self.cfg.get("push_history_on_tick0", True))
+        try:
+            self.base_freq_hz, self.freq_span_hz, self.min_freq_hz, self.max_freq_hz = validate_cadence_params(
+                base_freq_hz=self.cfg.get("base_freq_hz", BASE_FREQ_HZ),
+                freq_span_hz=self.cfg.get("freq_span_hz", FREQ_SPAN_HZ),
+                min_freq_hz=self.cfg.get("min_freq_hz", MIN_FREQ_HZ),
+                max_freq_hz=self.cfg.get("max_freq_hz", MAX_FREQ_HZ),
+            )
+        except ValueError as exc:
+            raise BundleMismatchError(f"Invalid cadence parameters in deploy_config.json: {exc}") from exc
+        raw_push_t0 = self.cfg.get("push_history_on_tick0", True)
+        if not isinstance(raw_push_t0, bool):
+            raise BundleMismatchError(f"push_history_on_tick0 must be bool, got {raw_push_t0!r}")
+        self.push_history_on_tick0 = raw_push_t0
         self.q_start20 = np.asarray(self.cfg["start_qpos_rad"], dtype=np.float64)
         self.q_rl_curled8 = self.q_start20[12:].copy()
         self.urdf_lo20 = np.asarray(self.cfg["urdf_lower_20"], dtype=np.float64)
@@ -781,7 +871,7 @@ class RealMultiScrewController:
         self.prev_act13 = np.zeros(ACT_DIM, dtype=np.float64)
         self.res12 = np.zeros(12, dtype=np.float64)
         self.phi = 0.0
-        self.freq_hz = BASE_FREQ_HZ
+        self.freq_hz = self.base_freq_hz
         self.screw_step = 0
         self.probe_step = 0
         self.release_step = 0
@@ -798,7 +888,7 @@ class RealMultiScrewController:
         self.prev_act13.fill(0.0)
         self.res12.fill(0.0)
         self.phi = 0.0
-        self.freq_hz = BASE_FREQ_HZ
+        self.freq_hz = self.base_freq_hz
         self.screw_step = 0
         self.probe_step = 0
         self._prev_touch_force = None

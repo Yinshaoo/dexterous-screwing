@@ -206,6 +206,35 @@ class MultiScrewObsHistory:
         return out
 
 
+def validate_cadence_params(
+    *,
+    base_freq_hz: float = BASE_FREQ_HZ,
+    freq_span_hz: float = FREQ_SPAN_HZ,
+    min_freq_hz: float = MIN_FREQ_HZ,
+    max_freq_hz: float = MAX_FREQ_HZ,
+) -> tuple[float, float, float, float]:
+    """Validate finite, positive, ordered cadence parameters (rejects bool/NaN/Inf/inverted bounds)."""
+    vals = {
+        "base_freq_hz": base_freq_hz,
+        "freq_span_hz": freq_span_hz,
+        "min_freq_hz": min_freq_hz,
+        "max_freq_hz": max_freq_hz,
+    }
+    for name, v in vals.items():
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)):
+            raise ValueError(f"Invalid {name}={v!r}; must be a finite non-bool number")
+        if not math.isfinite(float(v)):
+            raise ValueError(f"Non-finite {name}={v!r}")
+    bf, fs, fmin, fmax = float(base_freq_hz), float(freq_span_hz), float(min_freq_hz), float(max_freq_hz)
+    if fmin <= 0.0 or bf <= 0.0 or fmax <= 0.0:
+        raise ValueError(f"Cadence frequencies must be > 0: min={fmin}, base={bf}, max={fmax}")
+    if fs < 0.0:
+        raise ValueError(f"freq_span_hz must be >= 0, got {fs}")
+    if not (fmin <= bf <= fmax):
+        raise ValueError(f"Expected min_freq_hz ({fmin}) <= base_freq_hz ({bf}) <= max_freq_hz ({fmax})")
+    return bf, fs, fmin, fmax
+
+
 def compute_residual_target_20(
     action13: np.ndarray,
     *,
@@ -228,7 +257,15 @@ def compute_residual_target_20(
     act = np.clip(np.asarray(action13, dtype=np.float64).reshape(ACT_DIM), -1.0, 1.0)
     if not np.isfinite(act).all():
         raise ValueError("Non-finite action passed to compute_residual_target_20")
-    freq_hz = float(np.clip(float(base_freq_hz) + float(freq_span_hz) * act[12], float(min_freq_hz), float(max_freq_hz)))
+    if isinstance(dt, (bool, np.bool_)) or not math.isfinite(float(dt)) or float(dt) <= 0.0:
+        raise ValueError(f"Invalid dt={dt!r}; must be finite > 0")
+    bf, fs, fmin, fmax = validate_cadence_params(
+        base_freq_hz=base_freq_hz,
+        freq_span_hz=freq_span_hz,
+        min_freq_hz=min_freq_hz,
+        max_freq_hz=max_freq_hz,
+    )
+    freq_hz = float(np.clip(bf + fs * act[12], fmin, fmax))
     phi_next = (float(phi) + freq_hz * float(dt)) % 1.0
 
     res_next = (1.0 - RES_ALPHA) * res12_state + RES_ALPHA * (RES_SCALE_RAD * act[:12])

@@ -87,7 +87,7 @@ All verification was executed strictly on CPU (`CUDA_VISIBLE_DEVICES=""`, `0` GP
 | `<= 4.0 N` force compliance (mean / min / P90) | **97.11%** / 95.89% / `2.032 N` | **96.42%** / 95.24% / `2.755 N` |
 | Max board collision force (all 20 knobs + 19 hops) | **0.000 N** | **0.000 N** |
 | Max neighbor collision force (screwing + hops) | **0.000 N** | **0.000 N** |
-| `SDK 2.0.0` rotary limit violations | **0** (`6,399` audited frames) | **0** (`7,204` audited frames) |
+| `SDK 2.0.0` rotary limit violations | **0** (`12,795` audited 50 Hz ticks / `6,399` rendered 25 fps trace frames) | **0** (`14,404` audited 50 Hz ticks / `7,204` rendered 25 fps trace frames) |
 | Zero privilege leakage / NumPy parity error | `0.0` / `1.19e-7` | `0.0` / `3.58e-7` |
 | Bit-exact open-loop replay (`max_qpos_err` / `max_turns_err`) | **PASS** (`0.0` / `0.0`, `12,795` steps) | **PASS** (`0.0` / `0.0`, `14,404` steps) |
 

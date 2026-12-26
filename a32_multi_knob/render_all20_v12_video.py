@@ -184,9 +184,11 @@ def _render_one_frame(task: tuple[np.ndarray, dict[str, Any]]) -> np.ndarray:
 
     side_lbl = st["hand_side"].capitalize()
     s = st["summary"]
+    n_knobs_tot = int(s["n_knobs"])
+    n_comp_tot = int(s["n_completed"])
     draw.text(
         (14, 6),
-        f"A3.2_v1.2 {side_lbl} Hand  |  20/20 Sequential Board  |  Certified Single-Screw v1.2 + Fixed Quintic Arm Hops",
+        f"A3.2_v1.2 {side_lbl} Hand  |  {n_comp_tot}/{n_knobs_tot} Sequential Board  |  Certified Single-Screw v1.2 + Fixed Quintic Arm Hops",
         fill=(242, 246, 252),
         font=st["font_lg"],
     )
@@ -206,7 +208,7 @@ def _render_one_frame(task: tuple[np.ndarray, dict[str, Any]]) -> np.ndarray:
     _draw_4x5_grid(draw, 10, H - BOT_H - 142, st["knobs"], tel["completed"], int(tel["k"]), st["font_xs"])
 
     draw.rectangle([VIEW_W + 10, TOP_H + 8, VIEW_W + 218, TOP_H + 30], fill=(14, 18, 26, 198))
-    draw.text((VIEW_W + 16, TOP_H + 12), f"Active Close-Up (Knob {int(tel['k'])+1:02d}/20)", fill=(232, 238, 245), font=st["font_xs"])
+    draw.text((VIEW_W + 16, TOP_H + 12), f"Active Close-Up (Knob {int(tel['k'])+1:02d}/{n_knobs_tot})", fill=(232, 238, 245), font=st["font_xs"])
     _draw_force_panel(draw, W - 300, TOP_H + 8, tel["f3"], tel["sub_f3"], st["font_xs"])
 
     n_done = sum(1 for c in tel["completed"] if c)
@@ -229,7 +231,8 @@ def render_all20_v12_video(
     crf: int = 22,
 ) -> dict[str, Any]:
     trace_meta = json.loads((trace_dir / "demo_all20_v12_trace_meta.json").read_text())
-    qpos_arr = np.load(trace_dir / "demo_all20_v12_trace.npz")["qpos"]
+    with np.load(trace_dir / "demo_all20_v12_trace.npz") as npz:
+        qpos_arr = npz["qpos"].copy()
     frames_tel = trace_meta["frames"]
     n_frames = len(frames_tel)
     assert qpos_arr.shape[0] == n_frames, f"qpos rows {qpos_arr.shape[0]} != frames {n_frames}"

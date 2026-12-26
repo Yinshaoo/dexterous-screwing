@@ -13,7 +13,6 @@ Reuses an ALREADY-CERTIFIED fixed-wrist single-screw `A3.2_v1.2` pure-NumPy Acto
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -31,6 +30,7 @@ from a32_knob_sim2real.sdk_v2 import (
     rad_to_sdk2_deg,
     sdk2_deg_to_rad,
     sdk2_rotary_violations,
+    validate_dual_hand_bundle,
 )
 from a32_knob_sim2real.tactile_proxy import MODALITY_NO_TACTILE
 from a32_multi_knob.deploy_real_multi_screw import (
@@ -49,11 +49,8 @@ from a32_multi_knob.gait_math_v12 import (
     ScrewBoardWaypoint,
     compute_residual_target_20,
     plan_bounded_quintic_transit,
+    validate_cadence_params,
 )
-
-
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _prepare_bundle(
@@ -64,21 +61,40 @@ def _prepare_bundle(
     obs_modality: str,
     ring_little_curled_q8: np.ndarray,
 ) -> Path:
-    """Resolve a multi-screw bundle or adapt a certified single-screw v1.2 bundle cleanly."""
-    cfg_path = bundle_dir / "deploy_config.json"
+    """Resolve a multi-screw bundle or adapt a certified single-screw v1.2 bundle (including dual-hand roots)."""
+    target = Path(bundle_dir)
+    if (target / "matrix_2x2_manifest.json").is_file():
+        return resolve_multi_screw_bundle_dir(
+            target,
+            hand_side=hand_side,
+            obs_modality=obs_modality,
+            require_hardware_calibrated=False,
+        )
+    if (target / "dual_hand_manifest.json").is_file():
+        manifest = validate_dual_hand_bundle(
+            target,
+            require_both_ready=False,
+            expected_screw_direction="cw_tighten",
+        )
+        entry = manifest["sides"][hand_side]
+        if entry["status"] != "ready":
+            raise ValueError(f"Dual-hand bundle side {hand_side!r} is status={entry['status']!r} (not ready)")
+        target = target / entry["subdir"]
+
+    cfg_path = target / "deploy_config.json"
     if cfg_path.is_file():
         cfg = json.loads(cfg_path.read_text())
         if "modality_metadata" not in cfg or cfg.get("task") != "a32_v12_sequential_multi_screw":
             return adapt_single_screw_bundle(
-                bundle_dir,
+                target,
                 out_dir / "adapted_bundle",
                 hand_side=hand_side,
                 obs_modality=obs_modality,
                 ring_little_curled_q8=ring_little_curled_q8,
-                source_run=str(bundle_dir),
+                source_run=str(target),
             )
     return resolve_multi_screw_bundle_dir(
-        bundle_dir,
+        target,
         hand_side=hand_side,
         obs_modality=obs_modality,
         require_hardware_calibrated=False,
@@ -133,10 +149,12 @@ def run_all20_v12_demo(
     urdf_hi20 = np.asarray(cfg["urdf_upper_20"], dtype=np.float64)
     lower12 = np.asarray(cfg["policy_lower_12"], dtype=np.float64)
     upper12 = np.asarray(cfg["policy_upper_12"], dtype=np.float64)
-    base_freq_hz = float(cfg.get("base_freq_hz", BASE_FREQ_HZ))
-    freq_span_hz = float(cfg.get("freq_span_hz", FREQ_SPAN_HZ))
-    min_freq_hz = float(cfg.get("min_freq_hz", MIN_FREQ_HZ))
-    max_freq_hz = float(cfg.get("max_freq_hz", MAX_FREQ_HZ))
+    base_freq_hz, freq_span_hz, min_freq_hz, max_freq_hz = validate_cadence_params(
+        base_freq_hz=cfg.get("base_freq_hz", BASE_FREQ_HZ),
+        freq_span_hz=cfg.get("freq_span_hz", FREQ_SPAN_HZ),
+        min_freq_hz=cfg.get("min_freq_hz", MIN_FREQ_HZ),
+        max_freq_hz=cfg.get("max_freq_hz", MAX_FREQ_HZ),
+    )
     push_hist_t0 = bool(cfg.get("push_history_on_tick0", True))
 
     env = A32MultiScrewV12Env(demo_meta)
@@ -162,9 +180,14 @@ def run_all20_v12_demo(
     completed_flags = [False] * n_knobs
     sdk2_violations_total = 0
     step_global = 0
+    last_recorded_step = -1
 
     def _record_trace(r: dict[str, Any], phase: str, k_idx: int, force_keep: bool = False) -> None:
+        nonlocal last_recorded_step
+        if step_global == last_recorded_step:
+            return
         if (step_global % trace_stride == 0) or force_keep:
+            last_recorded_step = step_global
             trace_qpos.append(env.data.qpos.copy())
             trace_tel.append({
                 "t": round(float(r["time_s"]), 3),
@@ -324,6 +347,8 @@ def run_all20_v12_demo(
         if k + 1 < n_knobs:
             t_max_brd = 0.0
             t_max_nbr = 0.0
+            t_max_next_knob = 0.0
+            t_max_any_knob = 0.0
             q_from = raw["hand_target"].copy()
             for rstep in range(release_steps):
                 a = 0.5 - 0.5 * math.cos(math.pi * (rstep + 1) / float(release_steps))
@@ -335,7 +360,13 @@ def run_all20_v12_demo(
                 t_max_brd = max(t_max_brd, float(raw["substep_peak_board_force_n"]))
                 t_max_nbr = max(t_max_nbr, float(raw["substep_peak_neighbor_force_n"]))
 
+            # P1-2: Gate hand-verified-open tolerance (0.08 rad) BEFORE arm transit starts!
             open_err = float(np.max(np.abs(raw["hand_q"] - q_start20)))
+            max_open_err_rad = 0.08
+            if open_err > max_open_err_rad:
+                raise RuntimeError(
+                    f"SAFE_RELEASE interlock failed before hop {k}->{k+1}: open_err={open_err:.4f} rad > {max_open_err_rad} rad"
+                )
             next_spec = knobs[k + 1]
             cell_next = next_spec.get("cell", [0, 0])
             wp_next = ScrewBoardWaypoint(
@@ -354,15 +385,30 @@ def run_all20_v12_demo(
             vel = np.diff(full_pts, axis=0) / dt
             peak_xy_v = float(np.max(np.linalg.norm(vel[:, :2], axis=1)))
             peak_z_v = float(np.max(np.abs(vel[:, 2])))
+            # P1-2: Gate bounded Cartesian arm speed caps BEFORE executing arm transit!
+            if peak_xy_v > max_xy_speed_m_s * 1.05 or peak_z_v > max_z_speed_m_s * 1.05:
+                raise RuntimeError(
+                    f"ARM_TRANSIT speed cap violation before hop {k}->{k+1}: "
+                    f"peak_xy={peak_xy_v:.4f} (cap {max_xy_speed_m_s}), peak_z={peak_z_v:.4f} (cap {max_z_speed_m_s})"
+                )
 
+            # P1-2: Audit BOTH active_k=k+1 (`substep_peak_max_finger_n` + `hand_knob_contacts`) AND all other 19 knobs (`substep_peak_neighbor_force_n`)!
             for p_arm in traj:
                 raw = _safe_step(q_start20, active_k=k + 1, arm_xyz=p_arm, phase="ARM_TRANSIT")
+                next_k_f = float(raw["substep_peak_max_finger_n"])
+                nbr_f = float(raw["substep_peak_neighbor_force_n"])
                 t_max_brd = max(t_max_brd, float(raw["substep_peak_board_force_n"]))
-                t_max_nbr = max(t_max_nbr, float(raw["substep_peak_neighbor_force_n"]))
+                t_max_nbr = max(t_max_nbr, nbr_f)
+                t_max_next_knob = max(t_max_next_knob, next_k_f)
+                t_max_any_knob = max(t_max_any_knob, next_k_f, nbr_f)
             for _ in range(settle_steps):
                 raw = _safe_step(q_start20, active_k=k + 1, arm_xyz=traj[-1], phase="ARM_TRANSIT")
+                next_k_f = float(raw["substep_peak_max_finger_n"])
+                nbr_f = float(raw["substep_peak_neighbor_force_n"])
                 t_max_brd = max(t_max_brd, float(raw["substep_peak_board_force_n"]))
-                t_max_nbr = max(t_max_nbr, float(raw["substep_peak_neighbor_force_n"]))
+                t_max_nbr = max(t_max_nbr, nbr_f)
+                t_max_next_knob = max(t_max_next_knob, next_k_f)
+                t_max_any_knob = max(t_max_any_knob, next_k_f, nbr_f)
 
             transit_audits.append({
                 "from_knob": int(k),
@@ -376,6 +422,8 @@ def run_all20_v12_demo(
                 "peak_z_speed_m_s": round(peak_z_v, 4),
                 "max_board_n": round(t_max_brd, 4),
                 "max_neighbor_n": round(t_max_nbr, 4),
+                "max_next_knob_n": round(t_max_next_knob, 4),
+                "max_any_knob_n": round(t_max_any_knob, 4),
             })
 
     # Final safe release after last knob so ending looks crisp & open
@@ -437,7 +485,9 @@ def run_all20_v12_demo(
     )
     max_nbr_screw = max([a["max_neighbor_n"] for a in knob_audits] + [0.0])
     max_nbr_transit = max([t["max_neighbor_n"] for t in transit_audits] + [0.0])
-    max_nbr_all = max(max_nbr_screw, max_nbr_transit)
+    max_transit_next_knob = max([t["max_next_knob_n"] for t in transit_audits] + [0.0])
+    max_transit_any_knob = max([t["max_any_knob_n"] for t in transit_audits] + [0.0])
+    max_nbr_all = max(max_nbr_screw, max_transit_any_knob)
     max_arm_drift_mm = max([a["max_arm_drift_mm"] for a in knob_audits] + [0.0])
     max_wrist_yaw_deg = max([a["max_wrist_yaw_deg"] for a in knob_audits] + [0.0])
 
@@ -471,6 +521,8 @@ def run_all20_v12_demo(
         "max_board_force_across_all_n": round(max_board_all, 4),
         "max_neighbor_force_screwing_n": round(max_nbr_screw, 4),
         "max_neighbor_force_transit_n": round(max_nbr_transit, 4),
+        "max_transit_next_knob_force_n": round(max_transit_next_knob, 4),
+        "max_transit_any_knob_force_n": round(max_transit_any_knob, 4),
         "max_neighbor_force_across_all_n": round(max_nbr_all, 4),
         "max_arm_drift_during_screwing_mm": round(max_arm_drift_mm, 4),
         "max_wrist_yaw_deg": round(max_wrist_yaw_deg, 6),
