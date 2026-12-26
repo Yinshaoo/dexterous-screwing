@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from collections.abc import Sequence
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -213,7 +214,12 @@ def resolve_ph2_bundle_dir(
     if (bdir / "matrix_2x2_manifest.json").is_file():
         bdir = bdir / obs_modality
     if (bdir / "dual_hand_manifest.json").is_file():
-        manifest = validate_dual_hand_bundle(bdir, require_both_ready=False, expected_screw_direction="cw_tighten")
+        manifest = validate_dual_hand_bundle(
+            bdir,
+            require_both_ready=False,
+            expected_screw_direction="cw_tighten",
+            expected_obs_modality=obs_modality,
+        )
         entry = manifest["sides"][hand_side]
         if entry["status"] != "ready":
             raise DeploymentContractError(
@@ -246,6 +252,7 @@ class PH2RealHardwareController:
         require_right_linkage_ack: bool = False,
         ack_right_hand_linkage: bool = False,
         require_tactile_calibrated: bool = False,
+        require_reference_cycle: bool = False,
         tactile_config: TactileProxyConfig | None = None,
     ):
         bdir = resolve_ph2_bundle_dir(bundle_dir, hand_side=hand_side, obs_modality=obs_modality)
@@ -341,15 +348,17 @@ class PH2RealHardwareController:
         self.res_max = float(self.cfg.get("residual_max_rad", 0.35))
         self.res_alpha = float(self.cfg.get("residual_alpha", 0.65))
         self.res_gain = float(self.cfg.get("residual_gain", 0.1225))
-        ref_file = self.cfg.get("reference_cycle_file")
         self._ref_seat_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
         self._ref_c0_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
         self._ref_cycle_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
-        if ref_file and (bdir / str(ref_file)).is_file():
-            with np.load(bdir / str(ref_file), allow_pickle=False) as rz:
-                self._ref_seat_cmds = rz["seat_cmds"].astype(np.float64)
-                self._ref_c0_cmds = rz["c0_cmds"].astype(np.float64)
-                self._ref_cycle_cmds = rz["cycle_cmds"].astype(np.float64)
+        expects_ref = (
+            bool(require_reference_cycle)
+            or ("reference_cycle_file" in self.cfg)
+            or ("reference_cycle_sha256" in self.cfg)
+            or ("reference_cycle_steps" in self.cfg)
+        )
+        if expects_ref:
+            self._load_and_validate_reference_cycle(bdir)
         self._has_ref_cycle = len(self._ref_cycle_cmds) > 0
 
         self.dt = float(dt)
@@ -362,6 +371,78 @@ class PH2RealHardwareController:
         self.max_episode_steps = max(1, int(round(max_episode_s / self.dt)))
 
         self.reset(self.q_home20)
+
+    def _load_and_validate_reference_cycle(self, bdir: Path) -> None:
+        """Fail-closed validation of `reference_cycle.npz` (never silently falls back to static `q_home20`)."""
+        ref_file = self.cfg.get("reference_cycle_file")
+        if not isinstance(ref_file, str) or not ref_file or Path(ref_file).name != ref_file:
+            raise DeploymentContractError(
+                f"Invalid or missing reference_cycle_file in deploy_config.json: {ref_file!r}"
+            )
+        ref_path = (bdir / ref_file).resolve()
+        if ref_path.parent != bdir.resolve():
+            raise DeploymentContractError(f"reference_cycle_file escapes bundle dir: {ref_file!r}")
+        if not ref_path.is_file():
+            raise DeploymentContractError(
+                f"Required periodic reference trajectory missing from bundle: {ref_path} "
+                f"(refusing to fall back silently to static q_home20)"
+            )
+        actual_sha = hashlib.sha256(ref_path.read_bytes()).hexdigest()
+        exp_sha = self.cfg.get("reference_cycle_sha256")
+        if exp_sha is not None:
+            if not isinstance(exp_sha, str) or actual_sha != exp_sha:
+                raise DeploymentContractError(
+                    f"reference_cycle.npz SHA-256 mismatch: expected {exp_sha!r}, got {actual_sha!r}"
+                )
+        try:
+            with np.load(ref_path, allow_pickle=False) as rz:
+                for req_key in ("seat_cmds", "c0_cmds", "cycle_cmds"):
+                    if req_key not in rz:
+                        raise DeploymentContractError(f"reference_cycle.npz missing required key {req_key!r}")
+                seat = np.asarray(rz["seat_cmds"], dtype=np.float64)
+                c0 = np.asarray(rz["c0_cmds"], dtype=np.float64)
+                cyc = np.asarray(rz["cycle_cmds"], dtype=np.float64)
+                if "hand_side" in rz:
+                    ref_side = str(np.asarray(rz["hand_side"]).item())
+                    if ref_side != self.hand_side:
+                        raise DeploymentContractError(
+                            f"reference_cycle.npz hand_side={ref_side!r} != controller hand_side={self.hand_side!r}"
+                        )
+        except DeploymentContractError:
+            raise
+        except Exception as exc:
+            raise DeploymentContractError(f"Failed to load reference_cycle.npz ({ref_path}): {exc}") from exc
+
+        if cyc.ndim != 2 or cyc.shape[1] != ACT_DIM or cyc.shape[0] < 2:
+            raise DeploymentContractError(f"Invalid cycle_cmds shape {cyc.shape}; expected (>=2, {ACT_DIM})")
+        for name, arr in (("seat_cmds", seat), ("c0_cmds", c0), ("cycle_cmds", cyc)):
+            if arr.ndim != 2 or arr.shape[1] != ACT_DIM:
+                raise DeploymentContractError(f"Invalid {name} shape {arr.shape}; expected (N, {ACT_DIM})")
+            if not np.isfinite(arr).all():
+                raise DeploymentContractError(f"Non-finite values in reference_cycle.npz '{name}'")
+            if arr.shape[0] > 0:
+                if np.any(arr < self.sdk_lo20 - 1e-5) or np.any(arr > self.sdk_hi20 + 1e-5):
+                    raise DeploymentContractError(
+                        f"reference_cycle.npz '{name}' violates SDK 2.0.0 / URDF joint limits"
+                    )
+                for row in arr:
+                    try:
+                        _ = rad_to_sdk2_deg(row, strict=True)
+                    except Exception as exc:
+                        raise DeploymentContractError(
+                            f"reference_cycle.npz '{name}' failed strict SDK 2.0.0 conversion: {exc}"
+                        ) from exc
+
+        if "reference_cycle_steps" in self.cfg:
+            exp_steps = require_strict_int(self.cfg["reference_cycle_steps"], "deploy_config.reference_cycle_steps")
+            if exp_steps != int(cyc.shape[0]):
+                raise DeploymentContractError(
+                    f"reference_cycle_steps={exp_steps} != cycle_cmds length {cyc.shape[0]}"
+                )
+
+        self._ref_seat_cmds = seat
+        self._ref_c0_cmds = c0
+        self._ref_cycle_cmds = cyc
 
     def _clamp_target20(self, q_des: np.ndarray) -> np.ndarray:
         return clamp_rad_for_sdk2(q_des, urdf_lo20=self.urdf_lo20, urdf_hi20=self.urdf_hi20)

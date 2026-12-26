@@ -263,6 +263,8 @@ def build_and_verify_v12_reference(
     update_scene_meta: bool = True,
 ) -> dict[str, Any]:
     """Generate, extract, and independently verify a periodic `A3.2_v1.2` fixed-wrist CW reference trajectory."""
+    if int(num_cycles) < 2:
+        raise ValueError(f"num_cycles must be >= 2 to average steady-state cycles, got {num_cycles}")
     meta_path = Path(scene_meta_path)
     meta = json.loads(meta_path.read_text())
     hand_side = str(meta["hand_side"])
@@ -371,6 +373,8 @@ def build_and_verify_v12_reference(
         raise RuntimeError(f"Failed to collect clean steady cycles for {hand_side}: {cycle_stats}")
 
     cycle_cmds = np.mean(np.stack(steady_cycles, axis=0), axis=0)
+    if len(cycle_cmds) < 2:
+        raise RuntimeError(f"Expected steady cycle length >= 2, got {len(cycle_cmds)}")
     gap = cycle_cmds[0] - cycle_cmds[-1]
     cycle_cmds[-2] += 0.25 * gap
     cycle_cmds[-1] += 0.65 * gap
@@ -382,6 +386,11 @@ def build_and_verify_v12_reference(
     # 3. Independent open-loop periodic replay verification (a_res = 0) on nominal fixed-wrist A3.2_v1.2!
     env.reset()
     n_ver = int(round(float(verify_seconds) / env.dt))
+    if n_ver <= seat_steps:
+        raise ValueError(
+            f"verify_seconds={verify_seconds} yields n_ver={n_ver} <= seat_steps={seat_steps}; "
+            f"must exceed seating duration ({seat_steps * env.dt:.2f}s)"
+        )
     origin_turns = 0.0
     max_f = 0.0
     le4 = 0
@@ -457,7 +466,18 @@ def build_and_verify_v12_reference(
         "verify_nominal": verify_metrics,
         "closed_loop_cycles": cycle_stats,
     }
-    (out_dir / "reference_meta.json").write_text(json.dumps(ref_meta, indent=2) + "\n")
+    ref_meta_path = out_dir / "reference_meta.json"
+    fd_rm, tmp_rm = tempfile.mkstemp(prefix=".reference_meta.", suffix=".tmp", dir=str(out_dir))
+    try:
+        with os.fdopen(fd_rm, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(ref_meta, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_rm, ref_meta_path)
+    except BaseException:
+        if os.path.exists(tmp_rm):
+            os.unlink(tmp_rm)
+        raise
 
     if update_scene_meta:
         meta["reference_cycle_npz"] = str(out_npz)

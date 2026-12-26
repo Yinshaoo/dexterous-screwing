@@ -16,11 +16,12 @@ Upgraded real-robot-ready package for **fixed-wrist (`nu = 20`) in-hand PH2 Phil
 
 | File | Role |
 | :--- | :--- |
-| `scene_ph2.py` | Official `A3.2_v1.2` (`left` & `right`) fixed-wrist scene builder, multi-size `ToolGeometrySpec`, overhead grasp fitter, and knuckle-carrier sweep audit |
+| `scene_ph2.py` | Official `A3.2_v1.2` (`left` & `right`) fixed-wrist scene builder, multi-size `ToolGeometrySpec`, symmetric overhead grasp fitter, and knuckle-carrier sweep audit |
+| `cyclic_gait.py` | Closed-loop cylindrical-coordinate Jacobian controller (`CylindricalGaitController`) and `build_and_verify_v12_reference()` generating & verifying periodic `reference_cycle.npz` for `left` & `right` hands |
 | `env_ph2.py` | Newton 1.9 / `SolverMuJoCo` CPU physics env with runtime multi-size scaling, zero-penetration reset polish, 6-slot skin tactile extraction, and cam-out/tip-slip telemetry |
-| `rl_env_ph2.py` / `rl_worker_ph2.py` | Asymmetric Actor-Critic RL core (`152D`/`188D` Actor, `56D` privileged Critic, shared 36D `tactile_proxy`), monotonic anti-reward-hacking tracker (`<= 4.0 N` barrier + sustained over-force abort + NaN fail-closed), and binary-IPC Newton worker |
-| `train_ph2_ppo.py` | CPU-default Asymmetric PPO trainer (`--device cpu`), CPU `run_smoke()`, `0.0` privilege leakage verifier, `< 1e-6` pure-NumPy Actor exporter, persistent worker stderr logs with leak-free cleanup, code snapshot, and OOD-qualified 2×2 bundle promotion |
-| `deploy_real_screwdriver.py` | Zero-PyTorch/zero-MuJoCo 50 Hz `SDK 2.0.0` standalone deployer (`--hand-side`, `--obs-modality`, `--bundle-dir`, `--dry-run`, mismatch/`ccw_loosen`/NaN rejection, latched stall/drop/E-stop halt) |
+| `rl_env_ph2.py` / `rl_worker_ph2.py` | Asymmetric Actor-Critic Residual RL core (`PH2ReferenceTrajectory` + 20-step seating blend, `152D`/`188D` Actor, `56D` privileged Critic, shared 36D `tactile_proxy`), non-suicidal monotonic anti-reward-hacking tracker, and binary-IPC Newton worker |
+| `train_ph2_ppo.py` | CPU-default zero-init Residual Asymmetric PPO trainer (`--device cpu`), CPU `run_smoke()`, `0.0` privilege leakage verifier, `< 1e-6` pure-NumPy Actor exporter, turn-gated OOD scoring, atomic `reference_cycle.npz` promotion, and qualified 2×2 bundle export |
+| `deploy_real_screwdriver.py` | Zero-PyTorch/zero-MuJoCo 50 Hz `SDK 2.0.0` standalone deployer with fail-closed `reference_cycle.npz` SHA-256/chirality/SDK-limit validation and latched stall/drop/E-stop halt |
 | `deploy_real_e2e_chain.py` | Full 4-stage E2E real-robot orchestrator (`Pickup/Reorient -> Arm Slot Engage -> Drive Screw -> Safe Release`) compatible with real `a32_screwdriver_reorient` bundles, versioned handoff contract JSON, and `--dry-run` |
 | `run_v12_{verify_cpu,smoke_cpu,train_cpu}.sbatch` | CPU-only (`--gres=none`, `--device cpu`) verification, 2×2 smoke, and training Slurm templates (`flock`-protected scene setup) |
 

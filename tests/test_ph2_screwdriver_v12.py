@@ -76,6 +76,7 @@ from a32_ph2_screwdriver.deploy_real_screwdriver import (
 )
 from a32_ph2_screwdriver.rl_env_ph2 import (
     ACT_DIM,
+    PH2ReferenceTrajectory,
     PH2RewardTracker,
     PRIV_OBS_DIM,
     SUSTAINED_OVER_FORCE_STEPS,
@@ -89,7 +90,10 @@ from a32_ph2_screwdriver.train_ph2_ppo import (
     WORKER_PY,
     evaluate_promotion_gate,
     run_smoke,
+    score_ood_eval,
+    update_2x2_matrix_bundle,
     verify_zero_privilege_leakage,
+    write_ph2_deploy_config,
 )
 from a32_screwdriver_reorient.train_reorient_ppo import write_reorient_deploy_config
 
@@ -438,14 +442,24 @@ print(json.dumps(report))
         self.assertFalse(g_bad["qualified"])
         self.assertGreaterEqual(len(g_bad["reasons"]), 3)
 
-        # Turn-gating regression: 0-turn zero-contact collapse MUST NOT score +10.0!
+        # Turn-gating regression: 0-turn zero-contact collapse MUST NOT score +10.0 AND MUST lose to
+        # genuinely turning checkpoints even with moderate transient force spikes!
         zero_touch_ood = {
             b: {"episodes": 4, "mean_return": -25.8, "mean_best_turns": 0.0, "max_finger_force_n": 0.0, "mean_pct_le_4n": 100.0, "success_rate": 0.0}
             for b in ("small", "nominal", "large")
         }
+        turning_with_spike_ood = {
+            "small": {"episodes": 2, "mean_return": 2.0, "mean_best_turns": 0.35, "max_finger_force_n": 7.5, "mean_pct_le_4n": 98.0, "success_rate": 0.0},
+            "nominal": {"episodes": 2, "mean_return": 40.0, "mean_best_turns": 0.80, "max_finger_force_n": 11.0, "mean_pct_le_4n": 94.0, "success_rate": 0.0},
+            "large": {"episodes": 2, "mean_return": -30.0, "mean_best_turns": 0.08, "max_finger_force_n": 15.0, "mean_pct_le_4n": 88.0, "success_rate": 0.0},
+        }
         g_zt = evaluate_promotion_gate(zero_touch_ood, zero_priv_leakage_diff=0.0, numpy_vs_pytorch_max_err=1e-8)
         self.assertFalse(g_zt["qualified"])
-        self.assertLessEqual(g_zt["metrics"]["composite_score"], 0.0)
+        self.assertLessEqual(g_zt["metrics"]["composite_score"], -35.0)
+        self.assertGreater(
+            score_ood_eval(turning_with_spike_ood)["composite_score"],
+            g_zt["metrics"]["composite_score"],
+        )
 
         # Non-regression guard against existing stronger live bundle
         with tempfile.TemporaryDirectory() as td:
@@ -520,7 +534,12 @@ print(json.dumps(out))
                     smoke_bundles[(side, mod)] = Path(res["bundle_dir"])
 
             for mod in (MODALITY_NO_TACTILE, MODALITY_WITH_TACTILE):
-                validate_dual_hand_bundle(smoke_dual_root / mod, require_both_ready=True, expected_screw_direction="cw_tighten")
+                validate_dual_hand_bundle(
+                    smoke_dual_root / mod,
+                    require_both_ready=True,
+                    expected_screw_direction="cw_tighten",
+                    expected_obs_modality=mod,
+                )
 
             # 2. P0-3 adversarial bundle rejection probes on PH2RealHardwareController
             left_nt = smoke_bundles[("left", MODALITY_NO_TACTILE)]
@@ -709,6 +728,169 @@ print(json.dumps(out))
             with self.assertRaises(Exception):
                 orch_nf.step_sdk2_deg(np.full(20, np.nan))
             self.assertEqual(orch_nf.state, ChainState.ESTOP)
+
+    def test_reference_trajectory_promotion_and_fail_closed_deployer(self) -> None:
+        """P0 + P1 regressions: cyclic_gait reference sanity, 20-step seating blend, atomic promotion hashing & fail-closed deployer."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Verify symmetric A3.2_v1.2 grasp fit (cost < 12 on right) + closed-loop reference sanity in worker env
+            ref_code = f"""
+import json
+from pathlib import Path
+from a32_ph2_screwdriver.scene_ph2 import build_and_save_v12_scene
+from a32_ph2_screwdriver.cyclic_gait import build_and_verify_v12_reference
+
+out = {{}}
+for side in ("left", "right"):
+    sdir = Path({str(root)!r}) / f"scene_{{side}}"
+    _, mp, meta = build_and_save_v12_scene(sdir, hand_side=side)
+    # 3 cycles + 6.0s open-loop verify for fast CI check while still exercising averaging + replay + atomic IO
+    ref_meta = build_and_verify_v12_reference(mp, num_cycles=3, verify_seconds=6.0)
+    out[side] = {{
+        "scene_meta": str(mp),
+        "grasp_cost": meta["grasp_audit"]["cost"],
+        "reference_npz": ref_meta["reference_npz"],
+        "reference_sha256": ref_meta["reference_sha256"],
+        "verify": ref_meta["verify_nominal"],
+        "seat_steps": ref_meta["seat_steps"],
+        "cycle_steps": ref_meta["cycle_steps"],
+    }}
+print(json.dumps(out))
+"""
+            ref_rep = _run_worker_python(ref_code)
+            for side in ("left", "right"):
+                r = ref_rep[side]
+                self.assertLess(r["grasp_cost"], 12.0, f"{side} grasp fit cost too high: {r['grasp_cost']}")
+                self.assertGreater(r["verify"]["net_screw_turns"], 0.40)
+                self.assertFalse(r["verify"]["cam_out"])
+                self.assertTrue(r["verify"]["all_finite"])
+                self.assertEqual(r["verify"]["sdk2_violations"], 0)
+                self.assertEqual(r["seat_steps"], 20)
+                self.assertGreater(r["cycle_steps"], 40)
+
+            # 2. Verify PH2ReferenceTrajectory 20-step smooth seating blend & cyclic wrap
+            l_meta = json.loads(Path(ref_rep["left"]["scene_meta"]).read_text())
+            q_home = np.asarray(l_meta["q_home_rad"], dtype=np.float64)
+            q_open = np.asarray(l_meta["q_open_rad"], dtype=np.float64)
+            traj = PH2ReferenceTrajectory.load(ref_rep["left"]["reference_npz"], q_home)
+            self.assertTrue(traj.has_cyclic_prior)
+            seat_blend = traj.make_seat_blend(q_open)
+            self.assertEqual(seat_blend.shape, (20, 20))
+            # Step 0 starts close to q_open (no step-1 snap!), step 19 matches seat_cmds[-1]
+            self.assertLess(float(np.linalg.norm(seat_blend[0] - q_open)), float(np.linalg.norm(traj.seat_cmds[0] - q_open)))
+            self.assertTrue(np.allclose(seat_blend[19], traj.seat_cmds[19]))
+            _, phi0, is_seat0 = traj.query(0, seat_blend)
+            _, _, is_seat19 = traj.query(19, seat_blend)
+            _, _, is_seat20 = traj.query(20, seat_blend)
+            self.assertTrue(is_seat0 and is_seat19 and not is_seat20)
+            self.assertEqual(phi0, 0.0)
+
+            # 3. Verify update_2x2_matrix_bundle copies & SHA-256 hashes reference_cycle.npz + reference_meta.json
+            #    across BOTH no_tactile and with_tactile without modality mismatch!
+            matrix_root = root / "promoted_2x2"
+            rng = np.random.default_rng(314)
+            for mod in (MODALITY_NO_TACTILE, MODALITY_WITH_TACTILE):
+                pdim = 152 + (TACTILE_FEATURE_DIM if mod == MODALITY_WITH_TACTILE else 0)
+                for side in ("left", "right"):
+                    s_meta = json.loads(Path(ref_rep[side]["scene_meta"]).read_text())
+                    cand = root / f"cand_{mod}_{side}"
+                    cand.mkdir(parents=True)
+                    np.savez(
+                        cand / "actor_policy_weights.npz",
+                        policy_obs_dim=np.array(pdim, dtype=np.int32),
+                        act_dim=np.array(ACT_DIM, dtype=np.int32),
+                        obs_mean=np.zeros(pdim, dtype=np.float64),
+                        obs_var=np.ones(pdim, dtype=np.float64),
+                        obs_eps=np.array(1e-8, dtype=np.float64),
+                        clip_obs=np.array(10.0, dtype=np.float64),
+                        w0=rng.normal(0.0, 0.01, size=(64, pdim)).astype(np.float32),
+                        b0=np.zeros(64, dtype=np.float32),
+                        ln0_w=np.ones(64, dtype=np.float32),
+                        ln0_b=np.zeros(64, dtype=np.float32),
+                        ln0_eps=np.array(1e-5, dtype=np.float32),
+                        w1=rng.normal(0.0, 0.01, size=(64, 64)).astype(np.float32),
+                        b1=np.zeros(64, dtype=np.float32),
+                        ln1_w=np.ones(64, dtype=np.float32),
+                        ln1_b=np.zeros(64, dtype=np.float32),
+                        ln1_eps=np.array(1e-5, dtype=np.float32),
+                        w_out=np.zeros((ACT_DIM, 64), dtype=np.float32),
+                        b_out=np.zeros(ACT_DIM, dtype=np.float32),
+                    )
+                    (cand / "export_manifest.json").write_text(
+                        json.dumps({"zero_priv_leakage_diff": 0.0, "numpy_vs_pytorch_max_err": 1e-8}) + "\n"
+                    )
+                    write_ph2_deploy_config(
+                        s_meta, cand, obs_modality=mod, zero_priv_leakage_diff=0.0, numpy_vs_pytorch_max_err=1e-8
+                    )
+                    update_2x2_matrix_bundle(matrix_root, hand_side=side, obs_modality=mod, bundle_dir=cand)
+
+                dm = validate_dual_hand_bundle(
+                    matrix_root / mod,
+                    require_both_ready=True,
+                    expected_screw_direction="cw_tighten",
+                    expected_obs_modality=mod,
+                )
+                for side in ("left", "right"):
+                    fsha = dm["sides"][side]["files_sha256"]
+                    self.assertIn("reference_cycle.npz", fsha)
+                    self.assertIn("reference_meta.json", fsha)
+                    self.assertEqual(fsha["reference_cycle.npz"], ref_rep[side]["reference_sha256"])
+                    self.assertTrue((matrix_root / mod / side / "reference_cycle.npz").is_file())
+                    ctrl = PH2RealHardwareController(matrix_root, hand_side=side, obs_modality=mod)
+                    self.assertTrue(ctrl._has_ref_cycle)
+
+            # 4. Fail-closed PH2RealHardwareController rejection tests on corrupted/missing reference_cycle.npz
+            good_dir = matrix_root / MODALITY_NO_TACTILE / "left"
+
+            def clone_ref_bundle(name: str, *, drop_ref: bool = False, cfg_patch: dict | None = None, npz_patch: dict | None = None) -> Path:
+                dst = root / name
+                dst.mkdir()
+                for fn in ("actor_policy_weights.npz", "export_manifest.json", "deploy_config.json", "reference_cycle.npz"):
+                    if drop_ref and fn == "reference_cycle.npz":
+                        continue
+                    (dst / fn).write_bytes((good_dir / fn).read_bytes())
+                if npz_patch is not None:
+                    with np.load(dst / "reference_cycle.npz", allow_pickle=False) as rz:
+                        data = {k: rz[k].copy() for k in rz.files}
+                    data.update(npz_patch)
+                    np.savez(dst / "reference_cycle.npz", **data)
+                if cfg_patch is not None:
+                    cfg = json.loads((dst / "deploy_config.json").read_text())
+                    cfg.update(cfg_patch)
+                    (dst / "deploy_config.json").write_text(json.dumps(cfg))
+                return dst
+
+            # (a) Missing reference_cycle.npz -> MUST fail closed (never fall back to static q_home20!)
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(clone_ref_bundle("ref_missing", drop_ref=True), hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            # (b) Path traversal in reference_cycle_file -> MUST reject
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(clone_ref_bundle("ref_trav", cfg_patch={"reference_cycle_file": "../reference_cycle.npz"}), hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            # (c) SHA-256 mismatch -> MUST reject
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(clone_ref_bundle("ref_badsha", cfg_patch={"reference_cycle_sha256": "0" * 64}), hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            # (d) Wrong hand_side inside reference_cycle.npz -> MUST reject
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(
+                    clone_ref_bundle("ref_wrongside", cfg_patch={"reference_cycle_sha256": None}, npz_patch={"hand_side": np.array("right")}),
+                    hand_side="left", obs_modality=MODALITY_NO_TACTILE,
+                )
+            # (e) Non-finite NaN inside cycle_cmds -> MUST reject
+            bad_nan = traj.cycle_cmds.copy()
+            bad_nan[0, 0] = np.nan
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(
+                    clone_ref_bundle("ref_nan", cfg_patch={"reference_cycle_sha256": None}, npz_patch={"cycle_cmds": bad_nan}),
+                    hand_side="left", obs_modality=MODALITY_NO_TACTILE,
+                )
+            # (f) Out-of-bounds SDK 2.0.0 rotary angle (ThumbRoll=2.5 rad > 2.09 rad) -> MUST reject
+            bad_oob = traj.cycle_cmds.copy()
+            bad_oob[0, 0] = 2.50
+            with self.assertRaises(DeploymentContractError):
+                PH2RealHardwareController(
+                    clone_ref_bundle("ref_oob", cfg_patch={"reference_cycle_sha256": None}, npz_patch={"cycle_cmds": bad_oob}),
+                    hand_side="left", obs_modality=MODALITY_NO_TACTILE,
+                )
 
 
 if __name__ == "__main__":

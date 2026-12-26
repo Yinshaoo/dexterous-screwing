@@ -741,7 +741,7 @@ def fit_overhead_grasp(
     hand: HandAsset | None = None,
     *,
     hand_side: str = "left",
-    tilt_deg: float = 18.0,
+    tilt_deg: float = 16.0,
     yaw_deg: float = 0.0,
     tool_geom: ToolGeometrySpec | None = None,
     data_root: Path = DEFAULT_DATA_ROOT,
@@ -767,18 +767,22 @@ def fit_overhead_grasp(
     _dp_1204_to_v12_left = np.array([-0.0135254802056621, -0.0040102301062213, +0.0039990408227802], dtype=np.float64)
     _pos_left_seed = _legacy_pos_1204 - _legacy_rot_1204.apply(_dp_1204_to_v12_left)
     _pos_left_seed[2] += float(geom_spec.handle_center_z_m - NOMINAL_HANDLE_CENTER_Z_M)
+    _dtilt_rot = Rotation.from_euler("y", np.deg2rad(16.0 - float(tilt_deg)))
     if hand.side == "left":
-        rot0 = Rotation.from_euler("z", np.deg2rad(yaw_deg)) * _legacy_rot_1204
+        rot0 = Rotation.from_euler("z", np.deg2rad(yaw_deg)) * _dtilt_rot * _legacy_rot_1204
         pos0 = Rotation.from_euler("z", np.deg2rad(yaw_deg)).apply(_pos_left_seed)
     else:
         _M = np.diag([1.0, -1.0, 1.0])
         _rot_right_seed = Rotation.from_matrix(_M @ _legacy_rot_1204.as_matrix() @ _M)
         _pos_right_seed = _M @ _pos_left_seed
-        rot0 = Rotation.from_euler("z", np.deg2rad(yaw_deg)) * _rot_right_seed
+        rot0 = Rotation.from_euler("z", np.deg2rad(yaw_deg)) * _dtilt_rot * _rot_right_seed
         pos0 = Rotation.from_euler("z", np.deg2rad(yaw_deg)).apply(_pos_right_seed)
 
-    build_ph2_scene(tmp_xml, hand=hand, hand_pos=pos0, hand_rot=rot0, tool_geom=geom_spec, data_root=data_root)
-    model = mujoco.MjModel.from_xml_path(str(tmp_xml))
+    try:
+        build_ph2_scene(tmp_xml, hand=hand, hand_pos=pos0, hand_rot=rot0, tool_geom=geom_spec, data_root=data_root)
+        model = mujoco.MjModel.from_xml_path(str(tmp_xml))
+    finally:
+        tmp_xml.unlink(missing_ok=True)
     data = mujoco.MjData(model)
     mujoco.mj_fwdPosition(model, data)
 
@@ -944,7 +948,6 @@ def fit_overhead_grasp(
         3,
     )
 
-    tmp_xml.unlink(missing_ok=True)
     return {
         "hand_model": hand.model,
         "hand_side": hand.side,

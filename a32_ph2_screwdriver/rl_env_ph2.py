@@ -1,21 +1,25 @@
-"""Asymmetric Actor-Critic RL core for `A3.2_v1.2` + `SDK 2.0.0` PH2 screwdriver driving (2x2 matrix).
+"""Asymmetric Actor-Critic Residual RL core for `A3.2_v1.2` + `SDK 2.0.0` PH2 screwdriver driving (2x2 matrix).
 
-Strict zero-leakage architecture:
+Strict zero-leakage & closed-loop-reference residual architecture:
   - `obs_modality == "no_tactile"` (default):
       * Actor sees `152D` 100% pure proprioception ONLY: noisy joint encoders `(q, qd)`, tracking error
         `(q_cmd - q_meas)`, commanded targets `q_cmd`, action history `(a_{t-1}, a_{t-2})`, 2-step encoder
-        delta, phase oscillator clock, and per-finger pure-encoder tracking-error RMS.
+        delta, phase oscillator clock synchronized to the periodic reference gait, and per-finger encoder RMS.
       * Critic sees `208D = [152D Actor | 56D Privileged]` during training ONLY.
   - `obs_modality == "with_tactile"`:
-      * Actor sees `176D = [152D pure proprioception | 24D SDK 2.0.0 6-slot skin tactile proxy]` aligned
-        to `kFunTouchData (0x04) / touch() / zeroTouch()` with heavy calibration DR (gain `0.5..2.0x`,
-        deadzone, zero-baseline drift, dead-slot + step dropout, saturation, latency, `NaN -> 0.0` + valid mask).
-      * Critic sees `232D = [176D Actor | 56D Privileged]` during training ONLY.
+      * Actor sees `188D = [152D pure proprioception | 36D shared SDK 2.0.0 6-slot skin tactile proxy]` aligned
+        to `kFunTouchData (0x04) / touch() / zeroTouch()` via `a32_knob_sim2real/tactile_proxy.py` with heavy
+        calibration DR (gain `0.5..2.0x`, deadzone, zero-baseline drift, dead-slot + step dropout, saturation,
+        latency, `NaN -> 0.0` + valid mask).
+      * Critic sees `244D = [188D Actor | 56D Privileged]` during training ONLY.
+  - Residual action over verified closed-loop periodic `PH2ReferenceTrajectory` (`seat_cmds`, `c0_cmds`, `cycle_cmds`)
+    with 20-step smooth cosine seating blend from zero-penetration `q_init` (seating excluded from progress).
   - ZERO tool dimensions, mass, CoM, pose, `screw_z`, thread friction, or cam-out oracle EVER enter the Actor!
   - Monotonic anti-reward-hacking `PH2RewardTracker`:
       * High-water-mark CW screw turns (`best_screw_turns`) -> oscillating forward/backward earns 0 net progress!
-      * `STEP_COST (0.06) > max_per_step_shaping (0.04)` -> hovering is strictly net-negative every step!
-      * `<= 4.0 N` gentle-force barrier + sustained over-force abort (`> 4.0 N` for >= 10 steps or `> 12.0 N` spike).
+      * `STEP_COST (0.025) > max_per_step_shaping (0.015)` -> hovering loses >= 0.01/step while 600-step timeout
+        (`-14.0`) strictly beats early abort (`-25.0`), eliminating the zero-contact suicide trap!
+      * `<= 4.0 N` gentle-force barrier + sustained over-force abort (`> 4.0 N` for >= 18 steps / 0.36 s or `> 28.0 N`).
       * Cam-out / tool-drop / over-force -> 100% revocation of all earned positive progress (`-earned - 25.0`).
 """
 

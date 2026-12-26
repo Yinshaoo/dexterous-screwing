@@ -389,6 +389,23 @@ def _npz_weights_identical(left_npz: Path, right_npz: Path) -> bool:
         return False
 
 
+def _bundle_cfg_obs_modality(cfg: dict[str, Any]) -> str:
+    """Resolve bundle modality from either `obs_modality` (PH2/reorient) or legacy `modality` (knob) keys."""
+    mod = cfg.get("obs_modality")
+    if mod is None:
+        mod = cfg.get("modality", "no_tactile")
+    return str(mod)
+
+
+def _validated_bundle_relpath(bundle_dir: Path, rel_name: Any, field_name: str) -> Path:
+    if not isinstance(rel_name, str) or not rel_name or Path(rel_name).name != rel_name:
+        raise ValueError(f"{field_name} must be a plain filename inside bundle directory, got {rel_name!r}")
+    fp = (bundle_dir / rel_name).resolve()
+    if fp.parent != bundle_dir.resolve():
+        raise ValueError(f"{field_name} escapes bundle directory: {rel_name!r}")
+    return fp
+
+
 def _copy_side_bundle(src_dir: Path, dst_dir: Path) -> dict[str, Any]:
     dst_dir.mkdir(parents=True, exist_ok=True)
     copied: dict[str, str] = {}
@@ -402,7 +419,25 @@ def _copy_side_bundle(src_dir: Path, dst_dir: Path) -> dict[str, Any]:
             shutil.copy2(sp, tmp_dp)
             os.replace(tmp_dp, dp)
         copied[fname] = _sha256_file(dp)
-    for opt in ("export_manifest.json", "actor_policy_torchscript.pt"):
+    cfg = json.loads((dst_dir / "deploy_config.json").read_text())
+
+    # If deploy_config.json references a periodic reference trajectory, copy & hash it REQUIRED (never silently drop!).
+    referenced_extras: list[str] = []
+    for key in ("reference_cycle_file", "reference_meta_file"):
+        if key in cfg and cfg[key] is not None:
+            sp = _validated_bundle_relpath(src_dir, cfg[key], f"deploy_config.{key}")
+            if not sp.is_file():
+                raise FileNotFoundError(f"Missing referenced bundle artifact ({key}): {sp}")
+            referenced_extras.append(sp.name)
+
+    opt_names = list(dict.fromkeys([
+        "export_manifest.json",
+        "actor_policy_torchscript.pt",
+        "reference_cycle.npz",
+        "reference_meta.json",
+        *referenced_extras,
+    ]))
+    for opt in opt_names:
         sp = src_dir / opt
         if sp.is_file():
             dp = dst_dir / opt
@@ -411,13 +446,12 @@ def _copy_side_bundle(src_dir: Path, dst_dir: Path) -> dict[str, Any]:
                 shutil.copy2(sp, tmp_dp)
                 os.replace(tmp_dp, dp)
             copied[opt] = _sha256_file(dp)
-    cfg = json.loads((dst_dir / "deploy_config.json").read_text())
     return {"files_sha256": copied, "deploy_config_summary": {
         "hand_model": cfg.get("hand_model", A3_HAND_MODEL_LEGACY),
         "hand_side": cfg.get("hand_side", "left"),
         "sdk_version": cfg.get("sdk_version", A3_SDK_VERSION),
         "screw_direction": cfg.get("screw_direction", "cw_tighten"),
-        "obs_modality": cfg.get("modality", "no_tactile"),
+        "obs_modality": _bundle_cfg_obs_modality(cfg),
     }}
 
 
@@ -474,12 +508,18 @@ def _package_dual_hand_bundle_unlocked(
             raise ChiralityViolationError(
                 f"Screw direction mismatch for {side}/: expected '{screw_direction}', got '{cfg_dir}'."
             )
-        cfg_mod = cfg.get("modality", "no_tactile")
+        cfg_mod = _bundle_cfg_obs_modality(cfg)
         if cfg_mod != obs_modality:
             raise ValueError(
                 f"Modality mismatch for {side}/: bundle {src_p} declares modality={cfg_mod!r}, "
                 f"expected obs_modality={obs_modality!r}."
             )
+        # Pre-validate referenced trajectory artifacts BEFORE mutating destination directory.
+        for key in ("reference_cycle_file", "reference_meta_file"):
+            if key in cfg and cfg[key] is not None:
+                rfp = _validated_bundle_relpath(src_p, cfg[key], f"{side}/deploy_config.{key}")
+                if not rfp.is_file():
+                    raise FileNotFoundError(f"Missing referenced {side}/ bundle artifact ({key}): {rfp}")
         # If referencing an already-packaged side directory inside `out`, verify its SHA-256 against prior_manifest.
         prev_entry = prior_sides.get(side, {})
         if (
@@ -713,11 +753,20 @@ def validate_dual_hand_bundle(
                 raise ChiralityViolationError(
                     f"{side}/deploy_config.json declares screw_direction={cfg_dir!r}, expected {manifest_dir!r}"
                 )
-            cfg_mod = cfg.get("modality", "no_tactile")
+            cfg_mod = _bundle_cfg_obs_modality(cfg)
             if cfg_mod != manifest_mod:
                 raise ValueError(
                     f"{side}/deploy_config.json declares modality={cfg_mod!r}, expected {manifest_mod!r}"
                 )
+            for key in ("reference_cycle_file", "reference_meta_file"):
+                if key in cfg and cfg[key] is not None:
+                    rfp = _validated_bundle_relpath(sdir, cfg[key], f"{side}/deploy_config.{key}")
+                    if rfp.name not in files_sha:
+                        raise ValueError(
+                            f"{side}/deploy_config.json declares {key}={rfp.name!r} but it is missing from files_sha256"
+                        )
+                    if not rfp.is_file():
+                        raise FileNotFoundError(f"Missing referenced {side} bundle artifact ({key}): {rfp}")
         elif st == "pending_retrain":
             if require_both_ready:
                 raise ValueError(f"Side '{side}' is still pending_retrain (require_both_ready=True)")
