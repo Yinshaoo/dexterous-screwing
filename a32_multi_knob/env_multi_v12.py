@@ -612,6 +612,8 @@ class A32MultiScrewV12Env:
 
         finger_force = np.zeros((3, 3), dtype=np.float64)
         slot_force_vec = np.zeros((6, 3), dtype=np.float64)
+        slot_centroid_wsum = np.zeros((6, 2), dtype=np.float64)
+        slot_centroid_wtot = np.zeros(6, dtype=np.float64)
         finger_torque_cw = np.zeros(3, dtype=np.float64)
         finger_count = np.zeros(3, dtype=int)
         finger_pad = np.zeros(3, dtype=int)
@@ -623,6 +625,17 @@ class A32MultiScrewV12Env:
         neighbor_contacts = 0
         neighbor_force_n = 0.0
         tighten_torque_nm = 0.0
+
+        def _accum_centroid(hand_body: int, grp_idx: int, c_obj, f_mag: float) -> None:
+            if not (0 <= grp_idx < 6) or f_mag <= 1e-9:
+                return
+            local_p = (c_obj.pos - d.xpos[hand_body]) @ d.xmat[hand_body].reshape(3, 3)
+            scale = 0.04 if grp_idx == 5 else 0.015
+            u_val = float(np.clip(local_p[0] / scale, -1.0, 1.0))
+            v_val = float(np.clip(local_p[1] / scale, -1.0, 1.0))
+            slot_centroid_wsum[grp_idx, 0] += f_mag * u_val
+            slot_centroid_wsum[grp_idx, 1] += f_mag * v_val
+            slot_centroid_wtot[grp_idx] += f_mag
 
         for idx in range(int(d.ncon)):
             c = d.contact[idx]
@@ -643,6 +656,7 @@ class A32MultiScrewV12Env:
                 total_contacts += 1
                 tighten_torque_nm += tau_cw
                 slot_force_vec[grp] += -f_world_on_knob  # reaction force on skin slot
+                _accum_centroid(other, grp, c, float(np.linalg.norm(fbuf[:3])))
 
                 is_pad = False
                 if self.body_is_active_distal[other]:
@@ -664,6 +678,7 @@ class A32MultiScrewV12Env:
 
             # Hand <-> board or hand <-> neighbor knobs
             if g1 >= 0 or g2 >= 0:
+                hand_body = b1 if g1 >= 0 else b2
                 hand_grp = g1 if g1 >= 0 else g2
                 ob = b2 if g1 >= 0 else b1
                 # mj_contactForce returns force exerted BY geom1 ON geom2 -> force ON hand is -1 when hand is geom1!
@@ -675,6 +690,7 @@ class A32MultiScrewV12Env:
                     board_contacts += 1
                     board_force_n += fn
                     slot_force_vec[hand_grp] += f_vec
+                    _accum_centroid(hand_body, hand_grp, c, fn)
                 elif ob == self.neighbor_body or (ob in self.knob_body_set and ob != act_body):
                     mujoco.mj_contactForce(m, d, idx, fbuf)
                     f_vec = sign_on_hand * (c.frame.reshape(3, 3).T @ fbuf[:3])
@@ -682,8 +698,16 @@ class A32MultiScrewV12Env:
                     neighbor_contacts += 1
                     neighbor_force_n += fn
                     slot_force_vec[hand_grp] += f_vec
+                    _accum_centroid(hand_body, hand_grp, c, fn)
 
         slot_force_norm_n = np.linalg.norm(slot_force_vec, axis=1)
+        slot_centroid_uv = np.zeros((6, 2), dtype=np.float64)
+        nz_slot = slot_centroid_wtot > 1e-12
+        slot_centroid_uv[nz_slot] = np.clip(
+            slot_centroid_wsum[nz_slot] / slot_centroid_wtot[nz_slot, None],
+            -1.0,
+            1.0,
+        )
         finger_force_norm_n = np.linalg.norm(finger_force, axis=1)
         max_single_finger_force_n = float(np.max(finger_force_norm_n))
         return {
@@ -700,6 +724,7 @@ class A32MultiScrewV12Env:
             "finger_force_norm_n": finger_force_norm_n,
             "max_single_finger_force_n": max_single_finger_force_n,
             "slot_force_norm_n": slot_force_norm_n,
+            "slot_centroid_uv": slot_centroid_uv,
             "tighten_torque_nm": float(tighten_torque_nm),
             "finger_torque_cw_nm": finger_torque_cw,
             "finger_count": finger_count,

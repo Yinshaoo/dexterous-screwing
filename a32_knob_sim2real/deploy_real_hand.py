@@ -52,6 +52,7 @@ from a32_knob_sim2real.gait_math import (
     BLEND_STEPS,
     CONTROL_DT,
     POLICY_OBS_DIM,
+    TACTILE_SIM_FORCE_FULL_SCALE_N,
     ProprioceptionHistory,
     compute_residual_target_20,
 )
@@ -236,6 +237,8 @@ class Sim2RealKnobController:
         tactile_zero_baseline: np.ndarray | Sequence[float] | None = None,
         tactile_calibration_gain: np.ndarray | Sequence[float] | None = None,
         tactile_combined_layout: str | None = None,
+        dry_run: bool = False,
+        allow_uncalibrated_tactile: bool = False,
         require_hardware_calibrated: bool = False,
     ):
         if obs_modality is not None and obs_modality not in VALID_MODALITIES:
@@ -277,15 +280,38 @@ class Sim2RealKnobController:
             )
             contract_meta = {**defaults, **self.cfg}
         expected_mod = obs_modality if obs_modality is not None else str(contract_meta.get("modality", MODALITY_NO_TACTILE))
+        self.dry_run = bool(dry_run)
+        self.allow_uncalibrated_tactile = bool(allow_uncalibrated_tactile)
+        effective_require_hw_cal = bool(require_hardware_calibrated) or (
+            (not self.dry_run)
+            and (expected_mod == MODALITY_WITH_TACTILE)
+            and (not self.allow_uncalibrated_tactile)
+        )
         self.modality_contract = tactile_contract_check(
             contract_meta,
             expected_modality=expected_mod,
             actor_obs_dim=self.actor.policy_obs_dim,
             expected_hand_side=self.hand_side,
-            require_hardware_calibrated=require_hardware_calibrated,
+            require_hardware_calibrated=effective_require_hw_cal,
         )
         self.obs_modality = expected_mod
-        self.tactile_config = tactile_config if tactile_config is not None else TactileProxyConfig()
+        raw_tactile_scale = self.cfg.get("tactile_sim_force_full_scale_n", TACTILE_SIM_FORCE_FULL_SCALE_N)
+        if isinstance(raw_tactile_scale, (bool, np.bool_)) or not isinstance(
+            raw_tactile_scale, (int, float, np.integer, np.floating)
+        ):
+            raise TactileContractError(
+                f"Invalid tactile_sim_force_full_scale_n={raw_tactile_scale!r}; expected finite float > 0"
+            )
+        default_force_scale_n = float(raw_tactile_scale)
+        if not (math.isfinite(default_force_scale_n) and default_force_scale_n > 0.0):
+            raise TactileContractError(
+                f"Invalid tactile_sim_force_full_scale_n={raw_tactile_scale!r}; expected finite float > 0"
+            )
+        self.tactile_config = (
+            tactile_config
+            if tactile_config is not None
+            else TactileProxyConfig(force_full_scale=default_force_scale_n)
+        )
         self.tactile_zero_baseline = tactile_zero_baseline
         self.tactile_calibration_gain = tactile_calibration_gain
         self.tactile_combined_layout = tactile_combined_layout
@@ -601,6 +627,7 @@ def run_sdk2_dry_run(
         startup_ramp_s=startup_ramp_s,
         enforce_sdk2_limits=True,
         tactile_combined_layout=combined_layout,
+        dry_run=True,
     )
     if require_v12 and ctrl.hand_model != A3_HAND_MODEL_V12:
         raise ValueError(f"Expected hand_model={A3_HAND_MODEL_V12!r}, got {ctrl.hand_model!r}")
@@ -654,6 +681,7 @@ def run_sdk2_dry_run(
         startup_ramp_s=0.0,
         enforce_sdk2_limits=True,
         tactile_combined_layout=combined_layout,
+        dry_run=True,
     )
     q_frozen_deg = np.zeros(20, dtype=np.float64)
     ctrl_stall.reset_sdk2_deg(q_frozen_deg)
@@ -729,6 +757,11 @@ def main() -> None:
     )
     p.add_argument("--combined-layout", choices=("chw", "hwc"), default="chw", help="3D layout for SDK 2.0.0 Combined TouchSlot")
     p.add_argument("--dry-run", action="store_true", help="Run offline SDK 2.0.0 framing, limit, stall & release verification")
+    p.add_argument(
+        "--allow-uncalibrated-tactile",
+        action="store_true",
+        help="Bench opt-in to load uncalibrated with_tactile bundles in live mode (default: fail closed)",
+    )
     p.add_argument("--seconds", type=float, default=6.0)
     p.add_argument("--startup-ramp-s", type=float, default=1.0)
     p.add_argument("--slew-rate", type=float, default=4.5)

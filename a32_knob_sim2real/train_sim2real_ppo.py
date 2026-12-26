@@ -105,6 +105,10 @@ class BinarySim2RealClient:
         dr_level: float = 0.0,
         polish: bool = False,
         obs_modality: str = MODALITY_NO_TACTILE,
+        enable_external_pushes: bool = False,
+        enable_per_joint_pd_backlash_dr: bool = False,
+        enable_fingertip_compliance_dr: bool = False,
+        enable_sticky_thread_dr: bool = False,
         wait_ready: bool = True,
     ):
         self.obs_modality = str(obs_modality)
@@ -122,6 +126,14 @@ class BinarySim2RealClient:
         ]
         if polish:
             cmd.append("--polish")
+        if enable_external_pushes:
+            cmd.append("--enable-external-pushes")
+        if enable_per_joint_pd_backlash_dr:
+            cmd.append("--enable-per-joint-pd-backlash-dr")
+        if enable_fingertip_compliance_dr:
+            cmd.append("--enable-fingertip-compliance-dr")
+        if enable_sticky_thread_dr:
+            cmd.append("--enable-sticky-thread-dr")
         if gait_ref is not None:
             cmd.extend(["--gait-ref", str(gait_ref)])
         self.proc = subprocess.Popen(
@@ -232,6 +244,10 @@ class NewtonSim2RealVecEnv(VecEnv):
         dr_level: float = 0.35,
         polish: bool = False,
         obs_modality: str = MODALITY_NO_TACTILE,
+        enable_external_pushes: bool = False,
+        enable_per_joint_pd_backlash_dr: bool = False,
+        enable_fingertip_compliance_dr: bool = False,
+        enable_sticky_thread_dr: bool = False,
     ):
         self.obs_modality = str(obs_modality)
         self.policy_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
@@ -249,6 +265,10 @@ class NewtonSim2RealVecEnv(VecEnv):
             dr_level=dr_level,
             polish=polish,
             obs_modality=self.obs_modality,
+            enable_external_pushes=enable_external_pushes,
+            enable_per_joint_pd_backlash_dr=enable_per_joint_pd_backlash_dr,
+            enable_fingertip_compliance_dr=enable_fingertip_compliance_dr,
+            enable_sticky_thread_dr=enable_sticky_thread_dr,
         )
         self._pending_actions: np.ndarray | None = None
 
@@ -886,6 +906,10 @@ def run_train(args: argparse.Namespace) -> None:
             dr_level=init_dr,
             polish=args.polish,
             obs_modality=obs_modality,
+            enable_external_pushes=bool(getattr(args, "enable_external_pushes", False)),
+            enable_per_joint_pd_backlash_dr=bool(getattr(args, "enable_per_joint_pd_backlash_dr", False)),
+            enable_fingertip_compliance_dr=bool(getattr(args, "enable_fingertip_compliance_dr", False)),
+            enable_sticky_thread_dr=bool(getattr(args, "enable_sticky_thread_dr", False)),
         )
         if args.init_vecnorm is not None:
             vecnorm = VecNormalize.load(str(args.init_vecnorm), raw_vec)
@@ -1049,6 +1073,10 @@ def main() -> None:
     p.add_argument("--goal-turns", type=float, default=9.0)
     p.add_argument("--eval-every-updates", type=int, default=8)
     p.add_argument("--polish", action="store_true")
+    p.add_argument("--enable-external-pushes", action="store_true")
+    p.add_argument("--enable-per-joint-pd-backlash-dr", action="store_true")
+    p.add_argument("--enable-fingertip-compliance-dr", action="store_true")
+    p.add_argument("--enable-sticky-thread-dr", action="store_true")
     p.add_argument("--obs-modality", choices=VALID_MODALITIES, default=MODALITY_NO_TACTILE)
     p.add_argument(
         "--device",

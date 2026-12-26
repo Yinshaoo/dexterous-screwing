@@ -304,6 +304,7 @@ def main() -> None:
         hand_side=hand_side,
         obs_modality=args.obs_modality,
         startup_ramp_s=0.0,
+        dry_run=True,
     )
 
     # 1. 24 held-out 360-deg nominal episodes (DR=0.0) + save episode 0 trace for bit-exact replay & video!

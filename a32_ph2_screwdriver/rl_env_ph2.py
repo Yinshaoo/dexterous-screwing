@@ -410,6 +410,10 @@ def sample_tool_dr(
     dr_level: float,
     *,
     eval_bucket: str = "dr",
+    enable_mount_rpy_dr: bool = False,
+    enable_slew_pd_backlash_dr: bool = False,
+    enable_contact_compliance_dr: bool = False,
+    enable_multi_impulse_3d_pushes: bool = False,
 ) -> tuple[ToolGeometrySpec, dict[str, Any]]:
     """Sample multi-size screwdriver geometry & physical DR parameters (or fixed OOD eval bucket)."""
     dr = float(np.clip(dr_level, 0.0, 1.5))
@@ -497,6 +501,51 @@ def sample_tool_dr(
         }
         phys["pushes"][0]["end_k"] = phys["pushes"][0]["start_k"] + 6
 
+        # Opt-in extended robustness/DR hooks (disabled by default so baseline RNG sequence & running jobs are untouched).
+        if enable_mount_rpy_dr:
+            s_rpy = min(dr, 1.2)
+            phys["mount_rpy_deg"] = (
+                float(rng.uniform(-2.5, 2.5) * s_rpy),
+                float(rng.uniform(-2.5, 2.5) * s_rpy),
+                float(rng.uniform(-4.0, 4.0) * s_rpy),
+            )
+        if enable_slew_pd_backlash_dr:
+            s_dr = min(dr, 1.2)
+            phys["slew_rate_scale"] = float(np.clip(1.0 + s_dr * rng.uniform(-0.25, 0.25), 0.65, 1.40))
+            phys["per_joint_kp_scale"] = np.clip(
+                1.0 + s_dr * rng.uniform(-0.12, 0.12, size=ACT_DIM), 0.75, 1.25
+            ).tolist()
+            phys["per_joint_kd_scale"] = np.clip(
+                1.0 + s_dr * rng.uniform(-0.12, 0.12, size=ACT_DIM), 0.75, 1.25
+            ).tolist()
+            phys["joint_backlash_rad"] = rng.uniform(0.0, 0.015 * s_dr, size=ACT_DIM).tolist()
+        if enable_contact_compliance_dr:
+            s_dr = min(dr, 1.2)
+            phys["contact_solref_timeconst_scale"] = float(np.clip(1.0 + s_dr * rng.uniform(-0.45, 0.85), 0.45, 2.20))
+            phys["contact_solref_dampratio_scale"] = float(np.clip(1.0 + s_dr * rng.uniform(-0.20, 0.35), 0.65, 1.60))
+        if enable_multi_impulse_3d_pushes:
+            s_dr = min(dr, 1.2)
+            n_imp = int(rng.integers(2, 5))
+            w_pushes = []
+            for idx_p in range(n_imp):
+                lo_k = 40 + idx_p * 100
+                hi_k = min(480, lo_k + 80)
+                sk = int(rng.integers(lo_k, max(lo_k + 1, hi_k)))
+                dur = int(rng.integers(4, 9))
+                w_pushes.append({
+                    "start_k": sk,
+                    "end_k": sk + dur,
+                    "wrench6": [
+                        float(rng.uniform(-0.35, 0.35) * s_dr),
+                        float(rng.uniform(-0.35, 0.35) * s_dr),
+                        float(rng.uniform(-0.25, 0.25) * s_dr),
+                        float(rng.uniform(-0.005, 0.005) * s_dr),
+                        float(rng.uniform(-0.005, 0.005) * s_dr),
+                        float(rng.uniform(-0.004, 0.004) * s_dr),
+                    ],
+                })
+            phys["pushes_3d_torque"] = w_pushes
+
     return geom, phys
 
 
@@ -512,6 +561,10 @@ class A32PH2RLEnv:
         dr_level: float = 0.0,
         eval_bucket: str = "dr",
         disable_bit_contacts: bool = False,
+        enable_mount_rpy_dr: bool = False,
+        enable_slew_pd_backlash_dr: bool = False,
+        enable_contact_compliance_dr: bool = False,
+        enable_multi_impulse_3d_pushes: bool = False,
     ):
         self.meta_path = Path(scene_meta_path)
         self.meta = json.loads(self.meta_path.read_text())
@@ -522,6 +575,10 @@ class A32PH2RLEnv:
         self.dr_level = float(dr_level)
         self.eval_bucket = str(eval_bucket)
         self.disable_bit_contacts = bool(disable_bit_contacts)
+        self.enable_mount_rpy_dr = bool(enable_mount_rpy_dr)
+        self.enable_slew_pd_backlash_dr = bool(enable_slew_pd_backlash_dr)
+        self.enable_contact_compliance_dr = bool(enable_contact_compliance_dr)
+        self.enable_multi_impulse_3d_pushes = bool(enable_multi_impulse_3d_pushes)
 
         self.q_home = np.asarray(self.meta["q_home_rad"], dtype=np.float64)
         ref_npz = self.meta.get("reference_cycle_npz")
@@ -730,7 +787,15 @@ class A32PH2RLEnv:
         if eval_bucket is not None:
             self.eval_bucket = str(eval_bucket)
 
-        self.geom_spec, self.phys_dr = sample_tool_dr(self.rng, self.dr_level, eval_bucket=self.eval_bucket)
+        self.geom_spec, self.phys_dr = sample_tool_dr(
+            self.rng,
+            self.dr_level,
+            eval_bucket=self.eval_bucket,
+            enable_mount_rpy_dr=self.enable_mount_rpy_dr,
+            enable_slew_pd_backlash_dr=self.enable_slew_pd_backlash_dr,
+            enable_contact_compliance_dr=self.enable_contact_compliance_dr,
+            enable_multi_impulse_3d_pushes=self.enable_multi_impulse_3d_pushes,
+        )
         self.sim.reset(apply_geometry=False)
         clear_info = self.sim.apply_tool_geometry_and_physics(
             self.geom_spec,
@@ -744,6 +809,13 @@ class A32PH2RLEnv:
             effort_scale=self.phys_dr["effort_scale"],
             init_yaw_rad=self.phys_dr["init_yaw_rad"],
             mount_offset_xyz_m=self.phys_dr["mount_offset_xyz_m"],
+            mount_rpy_deg=self.phys_dr.get("mount_rpy_deg", (0.0, 0.0, 0.0)),
+            slew_rate_scale=self.phys_dr.get("slew_rate_scale", 1.0),
+            per_joint_kp_scale=self.phys_dr.get("per_joint_kp_scale"),
+            per_joint_kd_scale=self.phys_dr.get("per_joint_kd_scale"),
+            joint_backlash_rad=self.phys_dr.get("joint_backlash_rad"),
+            contact_solref_timeconst_scale=self.phys_dr.get("contact_solref_timeconst_scale", 1.0),
+            contact_solref_dampratio_scale=self.phys_dr.get("contact_solref_dampratio_scale", 1.0),
             disable_bit_contacts=self.disable_bit_contacts,
         )
         self.tactile_buf.reset()
@@ -788,6 +860,12 @@ class A32PH2RLEnv:
             "tool_geometry": self.geom_spec.to_dict(),
             "clear_info": clear_info,
             "tactile_dr": tactile_summary,
+            "extended_dr_flags": {
+                "mount_rpy_dr": self.enable_mount_rpy_dr,
+                "slew_pd_backlash_dr": self.enable_slew_pd_backlash_dr,
+                "contact_compliance_dr": self.enable_contact_compliance_dr,
+                "multi_impulse_3d_pushes": self.enable_multi_impulse_3d_pushes,
+            },
         }
         return self._build_obs(raw, (0.0, 0.0), blend_alpha=0.0)
 
@@ -813,7 +891,28 @@ class A32PH2RLEnv:
                 fx += float(pe["fx"])
                 fy += float(pe["fy"])
 
-        raw = self.sim.step(q_apply, external_tool_xy_force_n=(fx, fy))
+        ext_w6: tuple[float, float, float, float, float, float] | None = None
+        w3d_list = self.phys_dr.get("pushes_3d_torque", [])
+        if w3d_list:
+            w_acc = np.zeros(6, dtype=np.float64)
+            any_3d = False
+            for pe3 in w3d_list:
+                if pe3["start_k"] <= self.steps < pe3["end_k"]:
+                    w_acc += np.asarray(pe3["wrench6"], dtype=np.float64)
+                    any_3d = True
+            if any_3d:
+                ext_w6 = tuple(float(v) for v in w_acc)
+                fx += float(w_acc[0])
+                fy += float(w_acc[1])
+
+        raw = self.sim.step(
+            q_apply,
+            external_tool_xy_force_n=(fx, fy) if ext_w6 is None else (
+                fx - ext_w6[0],
+                fy - ext_w6[1],
+            ),
+            external_tool_wrench_6d=ext_w6,
+        )
         self._last_raw = raw
         self.steps += 1
         _, self.phi, _ = self.ref_traj.query(self.steps, self.seat_blend_cmds)

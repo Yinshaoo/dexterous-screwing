@@ -51,9 +51,11 @@ class A32KnobSim2RealEnv:
         scene_meta: dict,
         *,
         hand: HandAsset | None = None,
+        allow_external_pushes: bool = False,
     ):
         self.meta = scene_meta
         self.hand = hand or load_hand_from_scene_meta(scene_meta)
+        self.allow_external_pushes = bool(allow_external_pushes)
         self.physics = scene_meta["physics"]
         self.belly_zones = scene_meta["belly_pad_zones"]
         self.pitch = float(self.physics["dimensions_m"]["pitch"])
@@ -128,6 +130,8 @@ class A32KnobSim2RealEnv:
             return int(hits[0])
 
         self.knob_body = mjc_body("knob_screw")
+        self.knob_newton_body = int(self.body_mapping[self.knob_body])
+        self._body_f_buf = np.zeros((self.model.body_count, 6), dtype=np.float32)
         self.board_body = mjc_body("board_fixture")
         self.base_body = mjc_body(self.hand.base)
         self.finger_body_ids = np.array([mjc_body(n) for n in self.hand.fingers], dtype=int)
@@ -244,6 +248,11 @@ class A32KnobSim2RealEnv:
         self.nom_act_biasprm = m.actuator_biasprm.copy()
         self.nom_act_forcerange = m.actuator_forcerange.copy()
         self.nom_eq_data = m.eq_data.copy()
+        self.nom_geom_solref = m.geom_solref.copy()
+        self.joint_backlash_rad = np.zeros(20, dtype=np.float64)
+        self._backlash_q = self.start_q.copy()
+        self._sticky_thread_profile: dict | None = None
+        self._base_thread_friction_nm = float(self.nom_dof_frictionloss[self.screw_dof[1]])
 
     def contract_summary(self) -> dict:
         m = self.native
@@ -271,12 +280,22 @@ class A32KnobSim2RealEnv:
             "self_collision": bool(self.physics["self_collision"]),
         }
 
-    def apply_dr(self, rng: np.random.Generator | None, dr_level: float = 0.0, *, explicit_dr: dict | None = None) -> dict:
+    def apply_dr(
+        self,
+        rng: np.random.Generator | None,
+        dr_level: float = 0.0,
+        *,
+        explicit_dr: dict | None = None,
+        enable_per_joint_pd_backlash_dr: bool = False,
+        enable_fingertip_compliance_dr: bool = False,
+        enable_sticky_thread_dr: bool = False,
+    ) -> dict:
         """Apply episode-level static Sim-to-Real Domain Randomization to native MuJoCo model."""
         m = self.native
         m.body_pos[self.base_body] = self.nom_base_pos
         m.body_quat[self.base_body] = self.nom_base_quat
         m.geom_friction[:] = self.nom_geom_friction
+        m.geom_solref[:] = self.nom_geom_solref
         m.dof_frictionloss[:] = self.nom_dof_frictionloss
         m.dof_damping[:] = self.nom_dof_damping
         m.body_mass[:] = self.nom_body_mass
@@ -286,6 +305,9 @@ class A32KnobSim2RealEnv:
         m.actuator_forcerange[:] = self.nom_act_forcerange
         m.eq_data[:] = self.nom_eq_data
         self.hand_rate[:] = self.nom_hand_rate
+        self.joint_backlash_rad[:] = 0.0
+        self._sticky_thread_profile = None
+        self._base_thread_friction_nm = float(self.nom_dof_frictionloss[self.screw_dof[1]])
 
         dr = float(dr_level)
         if dr <= 0.0 and explicit_dr is None:
@@ -384,19 +406,85 @@ class A32KnobSim2RealEnv:
             m.geom_friction[g, 0] = self.nom_geom_friction[g, 0] * hand_mu
 
         # Apply thread resistance & knob mass
+        self._base_thread_friction_nm = float(thread_f)
         m.dof_frictionloss[self.screw_dof[1]] = thread_f
         m.dof_damping[self.screw_dof[1]] = thread_d
         m.body_mass[self.knob_body] = self.nom_body_mass[self.knob_body] * mass_s
         m.body_inertia[self.knob_body] = self.nom_body_inertia[self.knob_body] * mass_s
 
+        # Opt-in per-joint PD & mechanical backlash DR (disabled by default for backward compatibility)
+        per_j_kp = np.ones(20, dtype=np.float64)
+        per_j_kd = np.ones(20, dtype=np.float64)
+        per_j_active = bool(enable_per_joint_pd_backlash_dr) or (
+            explicit_dr is not None
+            and any(k in explicit_dr for k in ("per_joint_kp_scale", "per_joint_kd_scale", "joint_backlash_rad"))
+        )
+        if per_j_active:
+            if explicit_dr is not None and "per_joint_kp_scale" in explicit_dr:
+                per_j_kp = np.asarray(explicit_dr["per_joint_kp_scale"], dtype=np.float64).reshape(20)
+            elif rng is not None and dr > 0.0:
+                per_j_kp = np.clip(1.0 + dr * rng.uniform(-0.12, 0.12, size=20), 0.75, 1.25)
+            if explicit_dr is not None and "per_joint_kd_scale" in explicit_dr:
+                per_j_kd = np.asarray(explicit_dr["per_joint_kd_scale"], dtype=np.float64).reshape(20)
+            elif rng is not None and dr > 0.0:
+                per_j_kd = np.clip(1.0 + dr * rng.uniform(-0.12, 0.12, size=20), 0.75, 1.25)
+            if explicit_dr is not None and "joint_backlash_rad" in explicit_dr:
+                self.joint_backlash_rad[:] = np.maximum(
+                    0.0, np.asarray(explicit_dr["joint_backlash_rad"], dtype=np.float64).reshape(20)
+                )
+            elif rng is not None and dr > 0.0:
+                self.joint_backlash_rad[:] = rng.uniform(0.0, 0.015 * dr, size=20)
+
         # Apply actuator PD stiffness / damping / torque cap / slew rate
-        for ai, dof_i in zip(self.hand_act_ids, self.native_hand_dof, strict=True):
-            m.actuator_gainprm[ai, 0] = self.nom_act_gainprm[ai, 0] * kp_s
-            m.actuator_biasprm[ai, 1] = self.nom_act_biasprm[ai, 1] * kp_s
-            m.actuator_biasprm[ai, 2] = self.nom_act_biasprm[ai, 2] * kd_s
-            m.dof_damping[dof_i] = self.nom_dof_damping[dof_i] * kd_s
+        for j_idx, (ai, dof_i) in enumerate(zip(self.hand_act_ids, self.native_hand_dof, strict=True)):
+            kp_j = kp_s * float(per_j_kp[j_idx])
+            kd_j = kd_s * float(per_j_kd[j_idx])
+            m.actuator_gainprm[ai, 0] = self.nom_act_gainprm[ai, 0] * kp_j
+            m.actuator_biasprm[ai, 1] = self.nom_act_biasprm[ai, 1] * kp_j
+            m.actuator_biasprm[ai, 2] = self.nom_act_biasprm[ai, 2] * kd_j
+            m.dof_damping[dof_i] = self.nom_dof_damping[dof_i] * kd_j
             m.actuator_forcerange[ai] = self.nom_act_forcerange[ai] * eff_s
         self.hand_rate[:] = self.nom_hand_rate * slew_s
+
+        # Opt-in fingertip contact compliance (MuJoCo geom_solref) DR
+        solref_tc_s = 1.0
+        solref_dr_s = 1.0
+        compliance_active = bool(enable_fingertip_compliance_dr) or (
+            explicit_dr is not None
+            and any(
+                k in explicit_dr
+                for k in ("fingertip_solref_timeconst_scale", "fingertip_solref_dampratio_scale")
+            )
+        )
+        if compliance_active:
+            if explicit_dr is not None and "fingertip_solref_timeconst_scale" in explicit_dr:
+                solref_tc_s = float(explicit_dr["fingertip_solref_timeconst_scale"])
+            elif rng is not None and dr > 0.0:
+                solref_tc_s = float(np.clip(1.0 + dr * rng.uniform(-0.45, 0.85), 0.45, 2.20))
+            if explicit_dr is not None and "fingertip_solref_dampratio_scale" in explicit_dr:
+                solref_dr_s = float(explicit_dr["fingertip_solref_dampratio_scale"])
+            elif rng is not None and dr > 0.0:
+                solref_dr_s = float(np.clip(1.0 + dr * rng.uniform(-0.20, 0.35), 0.65, 1.60))
+            for g in self.hand_geoms:
+                m.geom_solref[g, 0] = max(0.004, float(self.nom_geom_solref[g, 0]) * solref_tc_s)
+                m.geom_solref[g, 1] = max(0.40, float(self.nom_geom_solref[g, 1]) * solref_dr_s)
+
+        # Opt-in mid-episode sticky thread torque variation
+        sticky_active = bool(enable_sticky_thread_dr) or (
+            explicit_dr is not None and "sticky_thread_profile" in explicit_dr
+        )
+        if sticky_active:
+            if explicit_dr is not None and "sticky_thread_profile" in explicit_dr:
+                self._sticky_thread_profile = dict(explicit_dr["sticky_thread_profile"])
+            elif rng is not None and dr > 0.0:
+                self._sticky_thread_profile = {
+                    "amp_mult": float(rng.uniform(0.15, 0.45) * min(dr, 1.5)),
+                    "freq_cycles_per_turn": float(rng.uniform(0.6, 2.0)),
+                    "phase_rad": float(rng.uniform(0.0, 2.0 * math.pi)),
+                    "spot_turn": float(rng.uniform(1.0, 7.0)),
+                    "spot_width_turns": float(rng.uniform(0.35, 1.2)),
+                    "spot_mult": float(rng.uniform(0.4, 1.35) * min(dr, 1.5)),
+                }
 
         mujoco.mj_setConst(m, self.data)
         self.dr_info = {
@@ -412,7 +500,19 @@ class A32KnobSim2RealEnv:
             "kd_scale": round(kd_s, 3),
             "effort_scale": round(eff_s, 3),
             "slew_scale": round(slew_s, 3),
+            "per_joint_pd_backlash_active": bool(per_j_active),
+            "fingertip_compliance_active": bool(compliance_active),
+            "sticky_thread_active": bool(sticky_active),
         }
+        if per_j_active:
+            self.dr_info["per_joint_kp_scale_range"] = [round(float(per_j_kp.min()), 4), round(float(per_j_kp.max()), 4)]
+            self.dr_info["per_joint_kd_scale_range"] = [round(float(per_j_kd.min()), 4), round(float(per_j_kd.max()), 4)]
+            self.dr_info["max_joint_backlash_rad"] = round(float(self.joint_backlash_rad.max()), 5)
+        if compliance_active:
+            self.dr_info["fingertip_solref_timeconst_scale"] = round(solref_tc_s, 4)
+            self.dr_info["fingertip_solref_dampratio_scale"] = round(solref_dr_s, 4)
+        if self._sticky_thread_profile is not None:
+            self.dr_info["sticky_thread_profile"] = dict(self._sticky_thread_profile)
         return self.dr_info
 
     def reset(
@@ -423,9 +523,19 @@ class A32KnobSim2RealEnv:
         dr_rng: np.random.Generator | None = None,
         dr_level: float = 0.0,
         explicit_dr: dict | None = None,
+        enable_per_joint_pd_backlash_dr: bool = False,
+        enable_fingertip_compliance_dr: bool = False,
+        enable_sticky_thread_dr: bool = False,
     ) -> dict:
         self.state_in.clear_forces()
-        self.apply_dr(dr_rng, dr_level=dr_level, explicit_dr=explicit_dr)
+        self.apply_dr(
+            dr_rng,
+            dr_level=dr_level,
+            explicit_dr=explicit_dr,
+            enable_per_joint_pd_backlash_dr=enable_per_joint_pd_backlash_dr,
+            enable_fingertip_compliance_dr=enable_fingertip_compliance_dr,
+            enable_sticky_thread_dr=enable_sticky_thread_dr,
+        )
         self.solver.reset(self.state_in)
 
         q_state = self.initial_state_q.copy()
@@ -446,6 +556,7 @@ class A32KnobSim2RealEnv:
         self.targets = self.initial_targets.copy()
         self.targets[self.q_indices] = q_cmd
         self.command = q_cmd.copy()
+        self._backlash_q = q_cmd.copy()
         self.control.joint_target_q.assign(self.targets)
 
         self.solver._update_mjc_data(self.data, self.model, self.state_in)
@@ -631,12 +742,58 @@ class A32KnobSim2RealEnv:
             **ca,
         }
 
-    def step(self, hand_target_20: np.ndarray) -> dict:
+    def _update_sticky_thread_friction(self) -> None:
+        if self._sticky_thread_profile is None:
+            return
+        prof = self._sticky_thread_profile
+        turns = float((self.data.qpos[self.screw_q[1]] - self.zero_theta) / (2.0 * math.pi))
+        amp = float(prof.get("amp_mult", 0.0))
+        freq = float(prof.get("freq_cycles_per_turn", 1.0))
+        phase = float(prof.get("phase_rad", 0.0))
+        spot_t = float(prof.get("spot_turn", 3.0))
+        spot_w = max(0.1, float(prof.get("spot_width_turns", 0.6)))
+        spot_m = float(prof.get("spot_mult", 0.0))
+        mult = 1.0 + amp * math.sin(2.0 * math.pi * freq * turns + phase) + spot_m * math.exp(
+            -0.5 * ((turns - spot_t) / spot_w) ** 2
+        )
+        eff_f = float(np.clip(self._base_thread_friction_nm * max(0.3, mult), 0.0005, 0.028))
+        self.native.dof_frictionloss[self.screw_dof[1]] = eff_f
+
+    def step(
+        self,
+        hand_target_20: np.ndarray,
+        *,
+        external_knob_wrench_6d: np.ndarray | tuple[float, ...] | None = None,
+    ) -> dict:
         desired = np.clip(
             np.asarray(hand_target_20, dtype=np.float64),
             self.hand.limits[:, 0],
             self.hand.limits[:, 1],
         )
+        if np.any(self.joint_backlash_rad > 0.0):
+            half = 0.5 * self.joint_backlash_rad
+            diff = desired - self._backlash_q
+            self._backlash_q = np.where(
+                diff > half,
+                desired - half,
+                np.where(diff < -half, desired + half, self._backlash_q),
+            )
+            desired = np.clip(self._backlash_q, self.hand.limits[:, 0], self.hand.limits[:, 1])
+
+        self._update_sticky_thread_friction()
+
+        wrench6: np.ndarray | None = None
+        if external_knob_wrench_6d is not None:
+            if not self.allow_external_pushes:
+                raise RuntimeError(
+                    "Contract violation: external_knob_wrench_6d passed while allow_external_pushes=False"
+                )
+            w6 = np.asarray(external_knob_wrench_6d, dtype=np.float64).reshape(6)
+            if not np.isfinite(w6).all():
+                raise ValueError(f"external_knob_wrench_6d must be finite, got {w6!r}")
+            if float(np.max(np.abs(w6))) > 0.0:
+                wrench6 = w6
+
         if np.any(self.data.qfrc_applied) or np.any(self.data.xfrc_applied):
             raise RuntimeError("Contract violation: non-zero external qfrc_applied or xfrc_applied")
 
@@ -649,6 +806,10 @@ class A32KnobSim2RealEnv:
             self.targets[self.q_indices] = self.command
             self.control.joint_target_q.assign(self.targets)
             self.state_in.clear_forces()
+            if wrench6 is not None:
+                self._body_f_buf[self.knob_newton_body, :6] = wrench6.astype(np.float32)
+                self.state_in.body_f.assign(self._body_f_buf)
+                self._body_f_buf[self.knob_newton_body, :6] = 0.0
             self.solver.step(self.state_in, self.state_out, self.control, None, self.sim_dt)
             self.state_in, self.state_out = self.state_out, self.state_in
             self.time += self.sim_dt
@@ -658,8 +819,15 @@ class A32KnobSim2RealEnv:
                 np.maximum(peak_finger_3d, ca_sub["finger_force_norm_n"], out=peak_finger_3d)
                 peak_board_n = max(peak_board_n, ca_sub["board_force_n"])
 
-        if np.any(self.data.qfrc_applied) or np.any(self.data.xfrc_applied):
-            raise RuntimeError("Contract violation after step: non-zero qfrc_applied or xfrc_applied")
+        if wrench6 is not None:
+            # Clear transient push wrench after step so zero residual external force leaks into subsequent steps.
+            self.data.xfrc_applied[:] = 0.0
+            self.state_in.clear_forces()
+            if np.any(self.data.qfrc_applied):
+                raise RuntimeError("Contract violation after step: non-zero qfrc_applied")
+        else:
+            if np.any(self.data.qfrc_applied) or np.any(self.data.xfrc_applied):
+                raise RuntimeError("Contract violation after step: non-zero qfrc_applied or xfrc_applied")
 
         obs = self.observe()
         obs["substep_peak_finger_force_n"] = np.maximum(peak_finger_3d, obs["finger_force_norm_n"])

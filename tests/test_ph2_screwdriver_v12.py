@@ -836,7 +836,10 @@ print(json.dumps(out))
                     self.assertIn("reference_meta.json", fsha)
                     self.assertEqual(fsha["reference_cycle.npz"], ref_rep[side]["reference_sha256"])
                     self.assertTrue((matrix_root / mod / side / "reference_cycle.npz").is_file())
-                    ctrl = PH2RealHardwareController(matrix_root, hand_side=side, obs_modality=mod)
+                    if mod == MODALITY_WITH_TACTILE:
+                        with self.assertRaises(DeploymentContractError):
+                            PH2RealHardwareController(matrix_root, hand_side=side, obs_modality=mod)
+                    ctrl = PH2RealHardwareController(matrix_root, hand_side=side, obs_modality=mod, dry_run=True)
                     self.assertTrue(ctrl._has_ref_cycle)
 
             # 4. Fail-closed PH2RealHardwareController rejection tests on corrupted/missing reference_cycle.npz

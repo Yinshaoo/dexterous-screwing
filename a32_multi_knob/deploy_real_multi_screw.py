@@ -557,6 +557,15 @@ def adapt_single_screw_bundle(
         "policy_upper_12": list(scfg["policy_upper_12"]),
         "adapted_from_single_screw_bundle": str(src),
     }
+    if resolved_mod == MODALITY_WITH_TACTILE:
+        raw_src_scale = scfg.get("tactile_sim_force_full_scale_n", 6.0)
+        if not _is_finite_non_bool_number(raw_src_scale) or float(raw_src_scale) <= 0.0:
+            raise BundleMismatchError(
+                f"Invalid single-screw tactile_sim_force_full_scale_n={raw_src_scale!r}; expected finite float > 0"
+            )
+        adapted_cfg["tactile_sim_force_full_scale_n"] = float(raw_src_scale)
+        adapted_cfg["tactile_source_task"] = "single_screw"
+        adapted_cfg["tactile_centroid_axes"] = "local_xy"
     if "hand_position_in_knob_frame_m" in scfg:
         adapted_cfg["hand_position_in_knob_frame_m"] = list(scfg["hand_position_in_knob_frame_m"])
     if "hand_quaternion_wxyz" in scfg:
@@ -835,7 +844,16 @@ class RealMultiScrewController:
             hold_s=0.20,
             ema_alpha=0.25,
         )
-        self.tactile_cfg = tactile_config if tactile_config is not None else TactileProxyConfig(force_full_scale=TACTILE_FORCE_SCALE_N)
+        raw_tactile_scale = self.cfg.get("tactile_sim_force_full_scale_n", TACTILE_FORCE_SCALE_N)
+        if not _is_finite_non_bool_number(raw_tactile_scale) or float(raw_tactile_scale) <= 0.0:
+            raise BundleMismatchError(
+                f"Invalid tactile_sim_force_full_scale_n={raw_tactile_scale!r}; expected finite float > 0"
+            )
+        self.tactile_cfg = (
+            tactile_config
+            if tactile_config is not None
+            else TactileProxyConfig(force_full_scale=float(raw_tactile_scale))
+        )
         self.zero_touch_baseline_6 = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
         self._prev_touch_force: np.ndarray | None = None
         self._prev_touch_valid: np.ndarray | None = None

@@ -541,6 +541,7 @@ def update_2x2_modality_manifest(
                     dual_dir,
                     require_both_ready=False,
                     expected_screw_direction=screw_direction,
+                    expected_obs_modality=mod,
                 )
             other_side = "right" if side == "left" else "left"
             other_npz = dual_dir / other_side / "actor_policy_weights.npz"
@@ -555,6 +556,7 @@ def update_2x2_modality_manifest(
                 side=side,
                 bundle_dir=bdir,
                 hand_model=hand_model,
+                obs_modality=mod,
                 screw_direction=screw_direction,
                 source_run=source_run,
             )
@@ -566,6 +568,7 @@ def update_2x2_modality_manifest(
                         m_dir,
                         require_both_ready=False,
                         expected_screw_direction=screw_direction,
+                        expected_obs_modality=m_name,
                     )
                     sides_summary = {
                         s: {

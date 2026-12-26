@@ -251,6 +251,8 @@ class PH2RealHardwareController:
         max_episode_s: float = 12.0,
         require_right_linkage_ack: bool = False,
         ack_right_hand_linkage: bool = False,
+        dry_run: bool = False,
+        allow_uncalibrated_tactile: bool = False,
         require_tactile_calibrated: bool = False,
         require_reference_cycle: bool = False,
         tactile_config: TactileProxyConfig | None = None,
@@ -306,6 +308,15 @@ class PH2RealHardwareController:
         if cfg_pdim != self.expected_obs_dim:
             raise DeploymentContractError(f"policy_obs_dim mismatch: config={cfg_pdim}, expected={self.expected_obs_dim}")
 
+        self.dry_run = bool(dry_run)
+        self.allow_uncalibrated_tactile = bool(allow_uncalibrated_tactile)
+        effective_require_hw_cal = (
+            obs_modality == MODALITY_WITH_TACTILE
+            and (
+                bool(require_tactile_calibrated)
+                or ((not self.dry_run) and (not self.allow_uncalibrated_tactile))
+            )
+        )
         mod_meta = self.cfg.get("modality_metadata")
         if not isinstance(mod_meta, dict):
             raise DeploymentContractError("deploy_config.json missing shared 'modality_metadata' block")
@@ -315,7 +326,7 @@ class PH2RealHardwareController:
                 expected_modality=obs_modality,
                 expected_hand_side=hand_side,
                 actor_obs_dim=self.expected_obs_dim,
-                require_hardware_calibrated=(require_tactile_calibrated and obs_modality == MODALITY_WITH_TACTILE),
+                require_hardware_calibrated=effective_require_hw_cal,
             )
         except TactileContractError as exc:
             raise DeploymentContractError(str(exc)) from exc
@@ -757,6 +768,7 @@ def run_dry_run(
         startup_ramp_s=0.10,
         require_right_linkage_ack=False,
         ack_right_hand_linkage=ack_right_hand_linkage,
+        dry_run=True,
     )
     q_meas = ctrl.q_home20.copy()
     ctrl.reset(q_meas)
@@ -818,6 +830,11 @@ def main() -> None:
     p.add_argument("--dry-run-steps", type=int, default=150)
     p.add_argument("--ack-right-hand-linkage", action="store_true")
     p.add_argument("--require-tactile-calibrated", action="store_true")
+    p.add_argument(
+        "--allow-uncalibrated-tactile",
+        action="store_true",
+        help="Bench opt-in to run uncalibrated with_tactile bundles in live mode (default: fail closed)",
+    )
     args = p.parse_args()
 
     if args.dry_run:
@@ -836,6 +853,8 @@ def main() -> None:
             obs_modality=args.obs_modality,
             require_right_linkage_ack=True,
             ack_right_hand_linkage=args.ack_right_hand_linkage,
+            dry_run=False,
+            allow_uncalibrated_tactile=args.allow_uncalibrated_tactile,
             require_tactile_calibrated=args.require_tactile_calibrated,
         )
         raise SystemExit(

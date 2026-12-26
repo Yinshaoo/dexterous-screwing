@@ -56,6 +56,11 @@ def main() -> None:
     p.add_argument("--startup-ramp-s", type=float, default=1.0, help="Smooth cosine ramp from current pose -> safe pre-approach q_start")
     p.add_argument("--slew-rate", type=float, default=4.5, help="Hard per-step slew clamp (rad/s)")
     p.add_argument("--dry-run", action="store_true", help="Run offline benchmark & SDK 2.0.0 safety check without real hardware")
+    p.add_argument(
+        "--allow-uncalibrated-tactile",
+        action="store_true",
+        help="Bench opt-in to run uncalibrated with_tactile bundles in live mode (default: fail closed)",
+    )
     args = p.parse_args()
 
     ctrl = Sim2RealKnobController(
@@ -66,6 +71,8 @@ def main() -> None:
         slew_rate_rad_s=args.slew_rate,
         startup_ramp_s=args.startup_ramp_s,
         enforce_sdk2_limits=True,
+        dry_run=args.dry_run,
+        allow_uncalibrated_tactile=args.allow_uncalibrated_tactile,
     )
     hw = A32SDK2HardwareInterfaceTemplate(np.zeros(20, dtype=np.float64))
 

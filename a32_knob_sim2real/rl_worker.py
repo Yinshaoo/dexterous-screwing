@@ -63,10 +63,19 @@ class A32Sim2RealRLCore:
         dr_level: float = 0.0,
         polish_mode: bool = False,
         obs_modality: str = MODALITY_NO_TACTILE,
+        enable_external_pushes: bool = False,
+        enable_per_joint_pd_backlash_dr: bool = False,
+        enable_fingertip_compliance_dr: bool = False,
+        enable_sticky_thread_dr: bool = False,
     ):
         if obs_modality not in VALID_MODALITIES:
             raise ValueError(f"Invalid obs_modality={obs_modality!r}; expected one of {VALID_MODALITIES}")
         self.obs_modality = str(obs_modality)
+        self.enable_external_pushes = bool(enable_external_pushes)
+        self.enable_per_joint_pd_backlash_dr = bool(enable_per_joint_pd_backlash_dr)
+        self.enable_fingertip_compliance_dr = bool(enable_fingertip_compliance_dr)
+        self.enable_sticky_thread_dr = bool(enable_sticky_thread_dr)
+        self._push_events: list[dict] = []
         self.policy_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
         self.tactile_cfg = TactileProxyConfig()
         self.tactile_dr_params = TactileDRParams.nominal()
@@ -78,7 +87,7 @@ class A32Sim2RealRLCore:
         self.knots12 = np.asarray(self.gait["knots_12"], dtype=np.float64)
 
         from a32_knob_sim2real.env_sim2real import A32KnobSim2RealEnv
-        self.sim = A32KnobSim2RealEnv(self.meta)
+        self.sim = A32KnobSim2RealEnv(self.meta, allow_external_pushes=self.enable_external_pushes)
         self.dt = self.sim.dt
         self.episode_seconds = float(episode_seconds)
         self.max_steps = int(round(self.episode_seconds / self.dt))
@@ -254,7 +263,29 @@ class A32Sim2RealRLCore:
             dr_rng=self.rng,
             dr_level=self.dr_level,
             explicit_dr=explicit_dr,
+            enable_per_joint_pd_backlash_dr=self.enable_per_joint_pd_backlash_dr,
+            enable_fingertip_compliance_dr=self.enable_fingertip_compliance_dr,
+            enable_sticky_thread_dr=self.enable_sticky_thread_dr,
         )
+        self._push_events = []
+        if self.enable_external_pushes and self.dr_level > 0.0:
+            n_pushes = int(self.rng.integers(1, 3))
+            scale = min(self.dr_level, 1.5)
+            for _ in range(n_pushes):
+                start_k = int(self.rng.integers(40, max(45, min(320, self.max_steps - 12))))
+                dur = int(self.rng.integers(4, 9))
+                self._push_events.append({
+                    "start_k": start_k,
+                    "end_k": start_k + dur,
+                    "wrench6": [
+                        float(self.rng.uniform(-0.25, 0.25) * scale),
+                        float(self.rng.uniform(-0.25, 0.25) * scale),
+                        float(self.rng.uniform(-0.15, 0.15) * scale),
+                        0.0,
+                        0.0,
+                        float(self.rng.uniform(-0.004, 0.004) * scale),
+                    ],
+                })
         self.q_cmd20 = init_q.copy()
         self.prev_act13.fill(0.0)
         self.prev_prev_act13.fill(0.0)
@@ -282,7 +313,7 @@ class A32Sim2RealRLCore:
 
         self.stats = {
             "init_yaw_deg": self.init_yaw_deg,
-            "dr_info": dict(self.sim.dr_info),
+            "dr_info": {**dict(self.sim.dr_info), "external_push_events": list(self._push_events)},
             "act_delay_steps": self.act_delay_steps,
             "obs_delay_steps": self.obs_delay_steps,
             "max_turns": 0.0,
@@ -322,7 +353,18 @@ class A32Sim2RealRLCore:
         q_applied20 = self.act_queue.popleft()
         self.q_cmd20 = q_des20.copy()
 
-        raw = self.sim.step(q_applied20)
+        ext_wrench6 = None
+        if self.enable_external_pushes and self._push_events:
+            w_acc = np.zeros(6, dtype=np.float64)
+            active = False
+            for ev in self._push_events:
+                if ev["start_k"] <= self.steps < ev["end_k"]:
+                    w_acc += np.asarray(ev["wrench6"], dtype=np.float64)
+                    active = True
+            if active:
+                ext_wrench6 = w_acc
+
+        raw = self.sim.step(q_applied20, external_knob_wrench_6d=ext_wrench6)
         self.steps += 1
 
         turns = float(raw["net_turns"])
@@ -518,6 +560,10 @@ def main() -> None:
     p.add_argument("--dr-level", type=float, default=0.0)
     p.add_argument("--polish", action="store_true")
     p.add_argument("--obs-modality", choices=VALID_MODALITIES, default=MODALITY_NO_TACTILE)
+    p.add_argument("--enable-external-pushes", action="store_true")
+    p.add_argument("--enable-per-joint-pd-backlash-dr", action="store_true")
+    p.add_argument("--enable-fingertip-compliance-dr", action="store_true")
+    p.add_argument("--enable-sticky-thread-dr", action="store_true")
     args = p.parse_args()
 
     core = A32Sim2RealRLCore(
@@ -528,6 +574,10 @@ def main() -> None:
         dr_level=args.dr_level,
         polish_mode=args.polish,
         obs_modality=args.obs_modality,
+        enable_external_pushes=args.enable_external_pushes,
+        enable_per_joint_pd_backlash_dr=args.enable_per_joint_pd_backlash_dr,
+        enable_fingertip_compliance_dr=args.enable_fingertip_compliance_dr,
+        enable_sticky_thread_dr=args.enable_sticky_thread_dr,
     )
     stdin = sys.stdin.buffer
     stdout = proto_out

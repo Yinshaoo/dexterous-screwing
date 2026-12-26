@@ -647,6 +647,10 @@ class BinaryPH2Client:
         pythonpath_root: Path | None = None,
         wait_ready: bool = True,
         worker_executable: Path | str | None = None,
+        enable_mount_rpy_dr: bool = False,
+        enable_slew_pd_backlash_dr: bool = False,
+        enable_contact_compliance_dr: bool = False,
+        enable_multi_impulse_3d_pushes: bool = False,
     ):
         self.obs_modality = validate_obs_modality(obs_modality)
         self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
@@ -667,6 +671,14 @@ class BinaryPH2Client:
             "--dr-level", str(dr_level),
             "--eval-bucket", str(eval_bucket),
         ]
+        if enable_mount_rpy_dr:
+            cmd.append("--enable-mount-rpy-dr")
+        if enable_slew_pd_backlash_dr:
+            cmd.append("--enable-slew-pd-backlash-dr")
+        if enable_contact_compliance_dr:
+            cmd.append("--enable-contact-compliance-dr")
+        if enable_multi_impulse_3d_pushes:
+            cmd.append("--enable-multi-impulse-3d-pushes")
         try:
             self.proc = subprocess.Popen(
                 cmd,
@@ -796,6 +808,10 @@ class PH2SubprocVecEnv(VecEnv):
         seed_start: int = 1000,
         log_dir: Path,
         pythonpath_root: Path | None = None,
+        enable_mount_rpy_dr: bool = False,
+        enable_slew_pd_backlash_dr: bool = False,
+        enable_contact_compliance_dr: bool = False,
+        enable_multi_impulse_3d_pushes: bool = False,
     ):
         self.obs_modality = validate_obs_modality(obs_modality)
         self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
@@ -820,6 +836,10 @@ class PH2SubprocVecEnv(VecEnv):
                         stderr_log_path=log_dir / f"worker_{i:02d}.stderr.log",
                         pythonpath_root=pythonpath_root,
                         wait_ready=False,
+                        enable_mount_rpy_dr=enable_mount_rpy_dr,
+                        enable_slew_pd_backlash_dr=enable_slew_pd_backlash_dr,
+                        enable_contact_compliance_dr=enable_contact_compliance_dr,
+                        enable_multi_impulse_3d_pushes=enable_multi_impulse_3d_pushes,
                     )
                 )
             for w in self.workers:
@@ -1213,35 +1233,61 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         seed_start=args.seed * 1000,
         log_dir=out / "worker_logs",
         pythonpath_root=snap_dir,
+        enable_mount_rpy_dr=bool(getattr(args, "enable_mount_rpy_dr", False)),
+        enable_slew_pd_backlash_dr=bool(getattr(args, "enable_slew_pd_backlash_dr", False)),
+        enable_contact_compliance_dr=bool(getattr(args, "enable_contact_compliance_dr", False)),
+        enable_multi_impulse_3d_pushes=bool(getattr(args, "enable_multi_impulse_3d_pushes", False)),
     )
-    vec = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=25.0)
+    init_vecnorm = getattr(args, "init_vecnorm", None)
+    init_model = getattr(args, "init_model", None)
+    if (init_model is None) != (init_vecnorm is None):
+        raw_vec.close()
+        raise ValueError("Pass BOTH --init-model and --init-vecnorm together for Stage-2 polish.")
+    if init_vecnorm is not None:
+        vec = VecNormalize.load(str(init_vecnorm), raw_vec)
+        vec.training = True
+        vec.norm_reward = True
+    else:
+        vec = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=25.0)
     try:
-        model = PPO(
-            PH2AsymmetricActorCriticPolicy,
-            vec,
-            learning_rate=lambda rem: args.lr_end + (args.lr_start - args.lr_end) * rem,
-            n_steps=args.n_steps,
-            batch_size=args.batch_size,
-            n_epochs=args.n_epochs,
-            gamma=0.99,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.004,
-            target_kl=0.03,
-            policy_kwargs={
-                "policy_dim": policy_obs_dim,
-                "pi_arch": (256, 256),
-                "vf_arch": (256, 256),
-                "log_std_init": -1.75,
-            },
-            device=args.device,
-            seed=args.seed,
-            verbose=1,
-        )
-        # Zero-initialize action_net so Step-0 starts strictly on the verified closed-loop reference trajectory (run_v3_robust recipe!).
-        with torch.no_grad():
-            model.policy.action_net.weight.zero_()
-            model.policy.action_net.bias.zero_()
+        lr_fn = lambda rem: args.lr_end + (args.lr_start - args.lr_end) * rem
+        if init_model is not None:
+            model = PPO.load(str(init_model), env=vec, device=args.device)
+            if int(model.policy.mlp_extractor.policy_dim) != policy_obs_dim:
+                raise ValueError(
+                    f"Loaded --init-model has policy_dim={model.policy.mlp_extractor.policy_dim} != expected {policy_obs_dim}"
+                )
+            model.learning_rate = lr_fn
+            model.lr_schedule = lr_fn
+            model.ent_coef = 0.002
+            model.target_kl = 0.025
+        else:
+            model = PPO(
+                PH2AsymmetricActorCriticPolicy,
+                vec,
+                learning_rate=lr_fn,
+                n_steps=args.n_steps,
+                batch_size=args.batch_size,
+                n_epochs=args.n_epochs,
+                gamma=0.99,
+                gae_lambda=0.95,
+                clip_range=0.2,
+                ent_coef=0.004,
+                target_kl=0.03,
+                policy_kwargs={
+                    "policy_dim": policy_obs_dim,
+                    "pi_arch": (256, 256),
+                    "vf_arch": (256, 256),
+                    "log_std_init": -1.75,
+                },
+                device=args.device,
+                seed=args.seed,
+                verbose=1,
+            )
+            # Zero-initialize action_net so Step-0 starts strictly on the verified closed-loop reference trajectory (run_v3_robust recipe!).
+            with torch.no_grad():
+                model.policy.action_net.weight.zero_()
+                model.policy.action_net.bias.zero_()
         sb3_logger = configure(str(out / "sb3_logs"), ["stdout", "csv"])
         model.set_logger(sb3_logger)
         dr_cb = DRCurriculumCallback(raw_vec, stages, args.total_timesteps)
@@ -1391,6 +1437,12 @@ def main() -> None:
     p.add_argument("--lr-start", type=float, default=3e-4)
     p.add_argument("--lr-end", type=float, default=3e-5)
     p.add_argument("--dr-stages", type=str, default="0.0:0.0,0.15:0.35,0.40:0.70,0.70:1.00")
+    p.add_argument("--init-model", type=Path, default=None, help="Optional Stage-1 PPO model.zip for Stage-2 polish.")
+    p.add_argument("--init-vecnorm", type=Path, default=None, help="Optional Stage-1 vecnorm.pkl for Stage-2 polish.")
+    p.add_argument("--enable-mount-rpy-dr", action="store_true")
+    p.add_argument("--enable-slew-pd-backlash-dr", action="store_true")
+    p.add_argument("--enable-contact-compliance-dr", action="store_true")
+    p.add_argument("--enable-multi-impulse-3d-pushes", action="store_true")
     # Default CPU per hard cluster rule: small-MLP PPO with CPU MuJoCo rollouts must not occupy GPUs!
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--seed", type=int, default=2026)

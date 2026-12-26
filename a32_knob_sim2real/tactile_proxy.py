@@ -25,6 +25,28 @@ SDK 2.0.0 Skin Tactile Protocol Alignment (`AGIMani/a3.2_cpp_sdk_v2`, `A3_SDK_VE
   - HARDWARE CALIBRATION GATE: Uncalibrated `Adc`, `Force`, and `Combined` readings are NOT physically
     equivalent to simulated Newton forces until per-slot gain/full-scale calibration and host-side 3.0 s
     max-baseline subtraction via `zeroTouch()` have been verified on the target physical hand.
+
+Per-Task Simulation Tactile Contracts (`TASK_TACTILE_CONTRACTS`):
+  Each A3.2_v1.2 task uses the identical 36D SDK 2.0.0 schema, but differs in contact-force normalization,
+  force metric, and local-frame centroid definition. Cross-task bundle reuse MUST check scale & centroid
+  compatibility (never silently feed a 6.0 N single-screw policy with 4.0 N multi-screw normalization!):
+    1. `single_screw` (`a32_knob_sim2real`):
+         - `force_full_scale_n = 6.0` N (3D resultant force norm `||F||_2`)
+         - Centroid: link-local `(X, Y)` normalized by `15 mm` (fingers 0..4) / `40 mm` (palm slot 5)
+    2. `multi_screw` (`a32_multi_knob`):
+         - `force_full_scale_n = 4.0` N (3D resultant force norm `||F||_2`)
+         - Centroid: `(0.0, 0.0)` placeholder during native multi-screw RL training
+    3. `ph2_screwdriver` (`a32_ph2_screwdriver`):
+         - `force_full_scale_n = 4.0` N (substep peak normal force `max_substep F_n`)
+         - Centroid: link-local `(X, Z)` normalized by `18 mm` (fingers 0..4) / `45 mm` (palm slot 5)
+
+Multi-Taxel Grid Aggregation Caveat (`taxel_aggregation`):
+  - `TactileProxyConfig.taxel_aggregation` defaults to `"mean"` across finite taxels in a `(rows, cols)` slot.
+  - On real physical multi-taxel skin arrays (e.g. 4x4 or 8x8) under localized fingertip contact, `"mean"`
+    dilutes the apparent force by the active-taxel fraction (`k_active / (rows * cols)`), whereas `"sum"`
+    preserves total slot force (for per-taxel force units) and `"max"` tracks peak localized pressure.
+  - Calibrate `taxel_aggregation`, `force_full_scale`, and `calibration_gain` empirically on the target hand
+    before setting `calibrated_for_hardware=True`.
 """
 
 from __future__ import annotations
@@ -99,6 +121,98 @@ TACTILE_CALIBRATION_NOTE = (
     "policy on physical hardware, characterize per-slot full-scale gain/offset on the real skin sensors "
     "and run the host-side 3.0 s max-baseline subtraction zeroTouch() procedure."
 )
+
+TACTILE_TAXEL_AGGREGATION_NOTE = (
+    "taxel_aggregation='mean' averages across all finite taxels in a (rows x cols) TouchSlot grid. "
+    "On real multi-taxel skin grids under localized fingertip contact, 'mean' dilutes the signal by the "
+    "active-taxel fraction (k_active / (rows * cols)); use 'sum' for total slot force (per-taxel N) or "
+    "'max' for peak taxel load, matched to empirical hardware calibration."
+)
+
+
+@dataclass(frozen=True)
+class TaskTactileContract:
+    """Explicit per-task simulation-to-deployment tactile normalization & centroid contract."""
+
+    task_id: str
+    force_full_scale_n: float
+    force_metric: str
+    centroid_axes: str
+    finger_centroid_scale_m: float
+    palm_centroid_scale_m: float
+    notes: str
+
+
+TASK_TACTILE_CONTRACTS: dict[str, TaskTactileContract] = {
+    "single_screw": TaskTactileContract(
+        task_id="single_screw",
+        force_full_scale_n=6.0,
+        force_metric="3d_resultant_l2",
+        centroid_axes="local_xy",
+        finger_centroid_scale_m=0.015,
+        palm_centroid_scale_m=0.040,
+        notes=(
+            "Single-screw (a32_knob_sim2real): 6.0 N full-scale 3D resultant ||F||_2, "
+            "link-local (X, Y) centroid scaled by 15 mm (fingers) / 40 mm (palm)."
+        ),
+    ),
+    "multi_screw": TaskTactileContract(
+        task_id="multi_screw",
+        force_full_scale_n=4.0,
+        force_metric="3d_resultant_l2",
+        centroid_axes="zero_placeholder",
+        finger_centroid_scale_m=0.0,
+        palm_centroid_scale_m=0.0,
+        notes=(
+            "Multi-screw (a32_multi_knob): 4.0 N full-scale 3D resultant ||F||_2, "
+            "(0, 0) centroid placeholder in native RL training."
+        ),
+    ),
+    "ph2_screwdriver": TaskTactileContract(
+        task_id="ph2_screwdriver",
+        force_full_scale_n=4.0,
+        force_metric="normal_substep_peak",
+        centroid_axes="local_xz",
+        finger_centroid_scale_m=0.018,
+        palm_centroid_scale_m=0.045,
+        notes=(
+            "PH2 screwdriver (a32_ph2_screwdriver): 4.0 N full-scale normal substep peak, "
+            "link-local (X, Z) centroid scaled by 18 mm (fingers) / 45 mm (palm)."
+        ),
+    ),
+}
+
+
+def get_task_tactile_contract(task_id: str) -> TaskTactileContract:
+    """Return the canonical `TaskTactileContract` for a registered A3.2_v1.2 task."""
+    if task_id not in TASK_TACTILE_CONTRACTS:
+        raise TactileContractError(
+            f"Unknown tactile task_id={task_id!r}; expected one of {tuple(TASK_TACTILE_CONTRACTS)}"
+        )
+    return TASK_TACTILE_CONTRACTS[task_id]
+
+
+def validate_tactile_scale_compatibility(
+    source_scale_n: float,
+    target_scale_n: float,
+    *,
+    context: str = "",
+    rtol: float = 1e-6,
+) -> None:
+    """Fail closed if two tactile pipelines normalize contact force with mismatched full-scale Newtons."""
+    for label, val in (("source_scale_n", source_scale_n), ("target_scale_n", target_scale_n)):
+        if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+            raise TactileContractError(f"{label} must be a non-bool finite float > 0, got {val!r}")
+        if not (math.isfinite(float(val)) and float(val) > 0.0):
+            raise TactileContractError(f"{label} must be finite > 0, got {val!r}")
+    src_f, dst_f = float(source_scale_n), float(target_scale_n)
+    if not math.isclose(src_f, dst_f, rel_tol=rtol, abs_tol=1e-9):
+        prefix = f"{context}: " if context else ""
+        raise TactileContractError(
+            f"{prefix}Tactile force full-scale mismatch ({src_f:.3f} N vs {dst_f:.3f} N, "
+            f"ratio={src_f / dst_f:.3f}x). Explicitly align/adapt tactile force_full_scale "
+            f"(and centroid axes) before cross-task reuse."
+        )
 
 # Fixed-length Actor feature layout for `with_tactile` policies (6 slots x 6 features = 36D).
 TACTILE_SCHEMA_VERSION = 1
@@ -180,7 +294,10 @@ class TactileProxyConfig:
     contact_threshold_norm: float = 0.02
 
     # Normalization divisors for `decode_sdk2_touch_slots` (default 1.0 for pre-normalized [0, 1] inputs;
-    # replace with real calibrated full-scale values on physical hardware).
+    # task deployers MUST pass their task's calibrated Newton full-scale — e.g. 6.0 N for single-screw,
+    # 4.0 N for multi-screw and PH2 — or empirical physical sensor full-scale on real hardware).
+    # Note on `taxel_aggregation`: "mean" dilutes localized contact on multi-taxel grids by active-taxel
+    # fraction; prefer "sum" (total slot force) or "max" (peak taxel) when calibrated on real MxN grids.
     adc_full_scale: float = 1.0
     force_full_scale: float = 1.0
     combined_full_scale: float = 1.0
@@ -1086,6 +1203,7 @@ def tactile_contract_check(
     actor_obs_dim: int | None = None,
     expected_hand_side: str | None = None,
     require_hardware_calibrated: bool = False,
+    expected_force_full_scale_n: float | None = None,
 ) -> dict[str, Any]:
     """Validate a policy bundle's modality contract at deploy time, rejecting any mismatch.
 
@@ -1164,6 +1282,17 @@ def tactile_contract_check(
             raise TactileContractError(
                 f"with_tactile bundle is not marked calibrated_for_hardware=True. {TACTILE_CALIBRATION_NOTE}"
             )
+        if expected_force_full_scale_n is not None:
+            declared_scale = bundle_meta.get(
+                "tactile_sim_force_full_scale_n",
+                bundle_meta.get("tactile_force_scale_n"),
+            )
+            if declared_scale is not None:
+                validate_tactile_scale_compatibility(
+                    declared_scale,
+                    expected_force_full_scale_n,
+                    context="tactile_contract_check",
+                )
     else:
         slot_count = bundle_meta.get("touch_slot_count", 0)
         if not _is_strict_int(slot_count) or int(slot_count) != 0:

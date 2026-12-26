@@ -643,8 +643,13 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
                     touch_slots=_synthetic_sdk2_touch_slots(1, combined_layout="chw"),
                 )
 
-            # Runtime requirement: omitting touch_slots on with_tactile controller is rejected
-            ctrl_wt = Sim2RealKnobController(wt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
+            # Fail-closed live mode: uncalibrated with_tactile bundle MUST be rejected when dry_run=False
+            with self.assertRaises(TactileContractError):
+                Sim2RealKnobController(wt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
+
+            # Runtime requirement: omitting touch_slots on with_tactile controller is rejected (dry_run=True)
+            ctrl_wt = Sim2RealKnobController(wt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE, dry_run=True)
+            self.assertAlmostEqual(ctrl_wt.tactile_config.force_full_scale, 6.0, places=6)
             with self.assertRaises(TactileContractError):
                 ctrl_wt.step_sdk2_deg(np.zeros(20, dtype=np.float64))
 
@@ -654,7 +659,7 @@ class TestA32V12SDK2DualHand(unittest.TestCase):
             bad_cfg["uses_iq_feed_0x212"] = True
             bad_cfg_path.write_text(json.dumps(bad_cfg))
             with self.assertRaises(TactileContractError):
-                Sim2RealKnobController(wt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
+                Sim2RealKnobController(wt_l, hand_side="left", obs_modality=MODALITY_WITH_TACTILE, dry_run=True)
 
     def test_deploy_dry_run_both_modalities_left_and_right_and_dual_bundle_isolation(self) -> None:
         import subprocess

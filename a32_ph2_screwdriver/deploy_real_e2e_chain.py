@@ -515,6 +515,8 @@ class E2EScrewdrivingOrchestrator:
         expected_obs_modality: str | None = None,
         require_right_linkage_ack: bool = False,
         ack_right_hand_linkage: bool = False,
+        dry_run: bool = False,
+        allow_uncalibrated_tactile: bool = False,
         tactile_config: TactileProxyConfig | None = None,
     ):
         self.validation = validate_e2e_handoff_contract(
@@ -554,6 +556,8 @@ class E2EScrewdrivingOrchestrator:
             max_episode_s=float(self.gates["stage4_max_drive_s"]),
             require_right_linkage_ack=require_right_linkage_ack,
             ack_right_hand_linkage=ack_right_hand_linkage,
+            dry_run=dry_run,
+            allow_uncalibrated_tactile=allow_uncalibrated_tactile,
             tactile_config=self.tactile_cfg,
         )
         self.state = ChainState.IDLE
@@ -827,6 +831,7 @@ def run_e2e_dry_run(
         expected_obs_modality=expected_obs_modality,
         require_right_linkage_ack=False,
         ack_right_hand_linkage=ack_right_hand_linkage,
+        dry_run=True,
     )
     q_meas = orch.stage12.stage1_q.copy()
     orch.start(rad_to_sdk2_deg(q_meas, strict=False))

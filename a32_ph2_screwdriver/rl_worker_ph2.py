@@ -49,6 +49,10 @@ def main() -> None:
     p.add_argument("--dr-level", type=float, default=0.0)
     p.add_argument("--eval-bucket", choices=["dr", "small", "nominal", "large"], default="dr")
     p.add_argument("--disable-bit-contacts", action="store_true")
+    p.add_argument("--enable-mount-rpy-dr", action="store_true")
+    p.add_argument("--enable-slew-pd-backlash-dr", action="store_true")
+    p.add_argument("--enable-contact-compliance-dr", action="store_true")
+    p.add_argument("--enable-multi-impulse-3d-pushes", action="store_true")
     args = p.parse_args()
 
     core = A32PH2RLEnv(
@@ -58,6 +62,10 @@ def main() -> None:
         dr_level=args.dr_level,
         eval_bucket=args.eval_bucket,
         disable_bit_contacts=args.disable_bit_contacts,
+        enable_mount_rpy_dr=args.enable_mount_rpy_dr,
+        enable_slew_pd_backlash_dr=args.enable_slew_pd_backlash_dr,
+        enable_contact_compliance_dr=args.enable_contact_compliance_dr,
+        enable_multi_impulse_3d_pushes=args.enable_multi_impulse_3d_pushes,
     )
     stdin = sys.stdin.buffer
     stdout.write(struct.pack("<BIII", IPC_MAGIC, core.policy_obs_dim, core.critic_obs_dim, ACT_DIM))

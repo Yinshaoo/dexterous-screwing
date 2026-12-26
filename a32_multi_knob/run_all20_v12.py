@@ -13,6 +13,7 @@ Reuses an ALREADY-CERTIFIED fixed-wrist single-screw `A3.2_v1.2` pure-NumPy Acto
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -32,19 +33,30 @@ from a32_knob_sim2real.sdk_v2 import (
     sdk2_rotary_violations,
     validate_dual_hand_bundle,
 )
-from a32_knob_sim2real.tactile_proxy import MODALITY_NO_TACTILE
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_NO_TACTILE,
+    MODALITY_WITH_TACTILE,
+    VALID_MODALITIES,
+    TactileContractError,
+    TactileDRParams,
+    TactileLatencyBuffer,
+    TactileProxyConfig,
+    apply_tactile_dr,
+    sample_tactile_dr_params,
+    validate_tactile_scale_compatibility,
+)
 from a32_multi_knob.deploy_real_multi_screw import (
     PureNumpyMultiScrewActor,
     adapt_single_screw_bundle,
     resolve_multi_screw_bundle_dir,
 )
-from a32_multi_knob.env_multi_v12 import A32MultiScrewV12Env
 from a32_multi_knob.gait_math_v12 import (
     BASE_FREQ_HZ,
     BLEND_STEPS,
     FREQ_SPAN_HZ,
     MAX_FREQ_HZ,
     MIN_FREQ_HZ,
+    TACTILE_FORCE_SCALE_N,
     MultiScrewObsHistory,
     ScrewBoardWaypoint,
     compute_residual_target_20,
@@ -101,6 +113,67 @@ def _prepare_bundle(
     )
 
 
+def _resolve_tactile_runtime_contract(
+    cfg: dict[str, Any],
+    *,
+    obs_modality: str,
+    allow_tactile_scale_adaptation: bool,
+    tactile_force_scale_n: float | None,
+) -> dict[str, Any]:
+    """Resolve and validate per-task tactile scale & centroid alignment for 20-screw rollouts."""
+    if obs_modality == MODALITY_NO_TACTILE:
+        return {
+            "enabled": False,
+            "force_full_scale_n": None,
+            "centroid_axes": "none",
+            "adapted_from_single_screw": False,
+        }
+
+    is_adapted_single = bool(cfg.get("adapted_from_single_screw_bundle"))
+    default_bundle_scale = 6.0 if is_adapted_single else float(TACTILE_FORCE_SCALE_N)
+    raw_scale = cfg.get("tactile_sim_force_full_scale_n", default_bundle_scale)
+    if isinstance(raw_scale, (bool, np.bool_)) or not isinstance(raw_scale, (int, float, np.integer, np.floating)):
+        raise TactileContractError(
+            f"Invalid tactile_sim_force_full_scale_n={raw_scale!r} in deploy_config.json"
+        )
+    bundle_scale_n = float(raw_scale)
+    if not (math.isfinite(bundle_scale_n) and bundle_scale_n > 0.0):
+        raise TactileContractError(
+            f"Invalid tactile_sim_force_full_scale_n={raw_scale!r} in deploy_config.json"
+        )
+
+    if tactile_force_scale_n is not None:
+        validate_tactile_scale_compatibility(
+            tactile_force_scale_n,
+            bundle_scale_n,
+            context="run_all20_v12 caller --tactile-force-scale-n vs bundle",
+        )
+
+    native_multi_scale_n = float(TACTILE_FORCE_SCALE_N)
+    scale_differs_from_multi = not math.isclose(bundle_scale_n, native_multi_scale_n, rel_tol=1e-6, abs_tol=1e-9)
+    if scale_differs_from_multi and not allow_tactile_scale_adaptation:
+        validate_tactile_scale_compatibility(
+            bundle_scale_n,
+            native_multi_scale_n,
+            context=(
+                "run_all20_v12 with_tactile scale mismatch between reused bundle and native multi-screw "
+                "(pass --allow-tactile-scale-adaptation to explicitly adapt force scale & local_xy centroids)"
+            ),
+        )
+
+    centroid_axes = str(
+        cfg.get("tactile_centroid_axes", "local_xy" if is_adapted_single else "zero_placeholder")
+    )
+    return {
+        "enabled": True,
+        "force_full_scale_n": bundle_scale_n,
+        "native_multi_screw_scale_n": native_multi_scale_n,
+        "centroid_axes": centroid_axes,
+        "adapted_from_single_screw": is_adapted_single,
+        "scale_adaptation_active": bool(scale_differs_from_multi and allow_tactile_scale_adaptation),
+    }
+
+
 def run_all20_v12_demo(
     demo_meta_path: Path,
     bundle_path: Path,
@@ -108,6 +181,10 @@ def run_all20_v12_demo(
     *,
     hand_side: str | None = None,
     obs_modality: str = MODALITY_NO_TACTILE,
+    dr_level: float = 0.0,
+    dr_seed: int = 2026,
+    allow_tactile_scale_adaptation: bool = False,
+    tactile_force_scale_n: float | None = None,
     goal_turns: float = 9.0,
     max_knob_seconds: float = 22.0,
     clearance_z_m: float = 0.045,
@@ -119,8 +196,11 @@ def run_all20_v12_demo(
     verify_replay: bool = True,
 ) -> dict[str, Any]:
     """Execute one unbroken 20-knob sequential rollout + bit-exact open-loop replay on CPU."""
-    if obs_modality != MODALITY_NO_TACTILE:
-        raise ValueError(f"run_all20_v12 currently supports obs_modality={MODALITY_NO_TACTILE!r}, got {obs_modality!r}")
+    if obs_modality not in VALID_MODALITIES:
+        raise ValueError(f"Invalid obs_modality={obs_modality!r}; expected one of {VALID_MODALITIES}")
+    dr_lv = float(dr_level)
+    if not (math.isfinite(dr_lv) and dr_lv >= 0.0):
+        raise ValueError(f"dr_level must be finite >= 0.0, got {dr_level!r}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     demo_meta = json.loads(demo_meta_path.read_text())
@@ -140,6 +220,12 @@ def run_all20_v12_demo(
     )
     cfg = json.loads((adapted_dir / "deploy_config.json").read_text())
     exp = json.loads((adapted_dir / "export_manifest.json").read_text())
+    tactile_runtime = _resolve_tactile_runtime_contract(
+        cfg,
+        obs_modality=obs_modality,
+        allow_tactile_scale_adaptation=allow_tactile_scale_adaptation,
+        tactile_force_scale_n=tactile_force_scale_n,
+    )
     actor = PureNumpyMultiScrewActor(adapted_dir / "actor_policy_weights.npz")
 
     knots12 = np.asarray(cfg["gait_knots_12"], dtype=np.float64)
@@ -157,6 +243,8 @@ def run_all20_v12_demo(
     )
     push_hist_t0 = bool(cfg.get("push_history_on_tick0", True))
 
+    from a32_multi_knob.env_multi_v12 import A32MultiScrewV12Env
+
     env = A32MultiScrewV12Env(demo_meta)
     dt = env.dt
     n_knobs = env.n_knobs
@@ -164,10 +252,42 @@ def run_all20_v12_demo(
     init_yaws_deg = [round((i * 73.5 + 15.0) % 360.0, 2) for i in range(n_knobs)]
     init_yaws_rad = [math.radians(y) for y in init_yaws_deg]
 
+    dr_rng = np.random.default_rng(int(dr_seed)) if dr_lv > 0.0 else None
+    obs_rng = np.random.default_rng(int(dr_seed) + 10007)
+    per_knob_xy_err_m = np.zeros((n_knobs, 2), dtype=np.float64)
+    if dr_lv > 0.0:
+        # Realistic per-screw arm-indexing calibration residual (<= 3.5 mm XY, 4.2 mm radial cap @ DR=1.0).
+        xy_lim = 0.0035 * dr_lv
+        r_cap = 0.0042 * dr_lv
+        for k_i in range(n_knobs):
+            dx, dy = obs_rng.uniform(-xy_lim, xy_lim, size=2)
+            r_xy = math.hypot(float(dx), float(dy))
+            if r_xy > r_cap and r_xy > 1e-9:
+                dx *= r_cap / r_xy
+                dy *= r_cap / r_xy
+            per_knob_xy_err_m[k_i] = (dx, dy)
+
+    init_arm_xyz: np.ndarray | None = None
+    if dr_lv > 0.0:
+        xy0 = knobs[0]["xy"]
+        init_arm_xyz = np.array(
+            [float(xy0[0]) + float(per_knob_xy_err_m[0, 0]), float(xy0[1]) + float(per_knob_xy_err_m[0, 1]), 0.0],
+            dtype=np.float64,
+        )
+
     t_wall0 = time.perf_counter()
-    raw = env.reset(init_q_override=q_start20, init_yaws_rad=init_yaws_rad, active_knob_idx=0)
-    if int(env.data.ncon) != 0:
-        raise RuntimeError(f"Expected 0 initial contacts on reset, found {int(env.data.ncon)}")
+    raw = env.reset(
+        init_q_override=q_start20,
+        init_yaws_rad=init_yaws_rad,
+        init_arm_xyz=init_arm_xyz,
+        active_knob_idx=0,
+        dr_rng=dr_rng,
+        dr_level=dr_lv,
+    )
+    if dr_lv == 0.0 and int(env.data.ncon) != 0:
+        raise RuntimeError(f"Expected 0 initial contacts on nominal reset, found {int(env.data.ncon)}")
+    init_ncon = int(env.data.ncon)
+    tactile_cfg = TactileProxyConfig()
 
     cmd_hand: list[np.ndarray] = []
     cmd_arm: list[np.ndarray | None] = []
@@ -226,8 +346,36 @@ def run_all20_v12_demo(
         spec = knobs[k]
         # --- PHASE 1: FIXED-WRIST SCREWING ON KNOB k (arm flange strictly LOCKED!) ---
         hist = MultiScrewObsHistory(lower12, upper12, obs_modality=obs_modality)
-        hist.reset(raw["hand_q"][:12], q_start20[:12])
+        q_bias12 = obs_rng.uniform(-0.006 * dr_lv, 0.006 * dr_lv, size=12) if dr_lv > 0.0 else np.zeros(12, dtype=np.float64)
+        if dr_lv > 0.0:
+            p_d2 = min(0.30, 0.25 * dr_lv)
+            p_d1 = min(0.50, 0.50 * dr_lv)
+            p_d0 = max(0.0, 1.0 - p_d1 - p_d2)
+            act_delay_k = int(obs_rng.choice([0, 1, 2], p=[p_d0, p_d1, p_d2]))
+            obs_delay_k = int(obs_rng.random() < min(0.55, 0.50 * dr_lv))
+        else:
+            act_delay_k = 0
+            obs_delay_k = 0
+
+        def _read_noisy_q12(r: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+            q12 = r["hand_q"][:12].copy()
+            qd12 = r["hand_qd"][:12].copy()
+            if dr_lv > 0.0:
+                q12 = q12 + q_bias12 + obs_rng.normal(0.0, 0.003 * dr_lv, size=12)
+                qd12 = qd12 + obs_rng.normal(0.0, 0.12 * dr_lv, size=12)
+            return q12, qd12
+
+        q12_init, qd12_init = _read_noisy_q12(raw)
+        hist.reset(q12_init, q_start20[:12])
         q_cmd20 = q_start20.copy()
+        act_queue_k: deque[np.ndarray] = deque([q_cmd20.copy() for _ in range(act_delay_k)])
+        obs_queue_k: deque[tuple[np.ndarray, np.ndarray]] = deque([(q12_init, qd12_init) for _ in range(obs_delay_k + 1)])
+        tactile_buf_k = TactileLatencyBuffer(max_delay_steps=8)
+        tactile_dr_k = (
+            sample_tactile_dr_params(tactile_cfg, rng=obs_rng, dr_scale=dr_lv)
+            if (obs_modality == MODALITY_WITH_TACTILE and dr_lv > 0.0)
+            else TactileDRParams.nominal()
+        )
         prev_act13 = np.zeros(13, dtype=np.float64)
         res12 = np.zeros(12, dtype=np.float64)
         phi = 0.0
@@ -248,14 +396,39 @@ def run_all20_v12_demo(
         sdk2_k0 = sdk2_violations_total
 
         for step_k in range(max_knob_steps):
+            if step_k > 0:
+                obs_queue_k.append(_read_noisy_q12(raw))
+                while len(obs_queue_k) > obs_delay_k + 1:
+                    obs_queue_k.popleft()
+            q12_obs, qd12_obs = obs_queue_k[0]
+
+            t_frame_k = None
+            if obs_modality == MODALITY_WITH_TACTILE:
+                scale_n = float(tactile_runtime["force_full_scale_n"])
+                raw_slot_norm = np.asarray(raw["slot_force_norm_n"], dtype=np.float64) / scale_n
+                raw_uv = (
+                    np.asarray(raw["slot_centroid_uv"], dtype=np.float64)
+                    if tactile_runtime["centroid_axes"] == "local_xy"
+                    else None
+                )
+                t_frame_k = apply_tactile_dr(
+                    raw_slot_norm,
+                    dr_params=tactile_dr_k,
+                    config=tactile_cfg,
+                    raw_centroid_uv=raw_uv,
+                    elapsed_s=float(step_k) * dt,
+                    latency_buffer=tactile_buf_k,
+                    rng=obs_rng,
+                )
+
             obs_vec = hist.build(
-                raw["hand_q"][:12],
-                raw["hand_qd"][:12],
+                q12_obs,
+                qd12_obs,
                 q_cmd20[:12],
                 prev_act13,
                 phi,
                 freq_hz,
-                tactile_frame=None,
+                tactile_frame=t_frame_k,
                 push_history=(True if push_hist_t0 else (step_k > 0)),
             )
             act13 = actor(obs_vec).astype(np.float64)
@@ -277,7 +450,9 @@ def run_all20_v12_demo(
                 max_freq_hz=max_freq_hz,
             )
             q_cmd20 = clamp_rad_for_sdk2(q_des20, urdf_lo20=urdf_lo20, urdf_hi20=urdf_hi20)
-            raw = _safe_step(q_cmd20, active_k=k, arm_xyz=None, phase="SCREWING")
+            act_queue_k.append(q_cmd20.copy())
+            q_apply20 = act_queue_k.popleft()
+            raw = _safe_step(q_apply20, active_k=k, arm_xyz=None, phase="SCREWING")
             prev_act13 = act13.copy()
 
             f_list.append(float(raw["max_single_finger_force_n"]))
@@ -373,7 +548,10 @@ def run_all20_v12_demo(
                 screw_index=k + 1,
                 col=int(cell_next[0]),
                 row=int(cell_next[1]),
-                xy_m=(float(next_spec["xy"][0]), float(next_spec["xy"][1])),
+                xy_m=(
+                    float(next_spec["xy"][0]) + float(per_knob_xy_err_m[k + 1, 0]),
+                    float(next_spec["xy"][1]) + float(per_knob_xy_err_m[k + 1, 1]),
+                ),
                 engage_z_m=0.0,
                 clearance_z_m=float(clearance_z_m),
                 max_xy_speed_m_s=float(max_xy_speed_m_s),
@@ -443,7 +621,15 @@ def run_all20_v12_demo(
         print(f"Verifying bit-exact open-loop replay across all {len(cmd_hand)} commands...", flush=True)
         t_rep0 = time.perf_counter()
         env_rep = A32MultiScrewV12Env(demo_meta)
-        env_rep.reset(init_q_override=q_start20, init_yaws_rad=init_yaws_rad, active_knob_idx=0)
+        dr_rng_rep = np.random.default_rng(int(dr_seed)) if dr_lv > 0.0 else None
+        env_rep.reset(
+            init_q_override=q_start20,
+            init_yaws_rad=init_yaws_rad,
+            init_arm_xyz=init_arm_xyz,
+            active_knob_idx=0,
+            dr_rng=dr_rng_rep,
+            dr_level=dr_lv,
+        )
         raw_rep = None
         for q_h, a_xyz, k_i in zip(cmd_hand, cmd_arm, cmd_kidx, strict=True):
             raw_rep = env_rep.step(
@@ -495,6 +681,12 @@ def run_all20_v12_demo(
         "hand_model": A3_HAND_MODEL_V12,
         "hand_side": resolved_side,
         "obs_modality": obs_modality,
+        "dr_level": round(dr_lv, 4),
+        "dr_seed": int(dr_seed),
+        "init_ncon": int(init_ncon),
+        "env_dr_info": dict(env.dr_info),
+        "per_knob_xy_err_mm": np.round(per_knob_xy_err_m * 1000.0, 3).tolist(),
+        "tactile_runtime_contract": tactile_runtime,
         "sdk_version": A3_SDK_VERSION,
         "screw_direction": "cw_tighten",
         "fixed_wrist_during_tightening": True,
@@ -557,7 +749,20 @@ def main() -> None:
     p.add_argument("--demo-meta", type=Path, default=None)
     p.add_argument("--bundle", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--obs-modality", default=MODALITY_NO_TACTILE)
+    p.add_argument("--obs-modality", choices=VALID_MODALITIES, default=MODALITY_NO_TACTILE)
+    p.add_argument("--dr-level", type=float, default=0.0, help="Sim-to-Real DR intensity (0.0 nominal .. 1.0 full DR)")
+    p.add_argument("--dr-seed", type=int, default=2026, help="Deterministic RNG seed for DR sampling")
+    p.add_argument(
+        "--allow-tactile-scale-adaptation",
+        action="store_true",
+        help="Explicitly adapt single-screw 6.0 N / local_xy tactile bundle on multi-screw board",
+    )
+    p.add_argument(
+        "--tactile-force-scale-n",
+        type=float,
+        default=None,
+        help="Optional expected tactile force full-scale (N); fails closed on mismatch with bundle",
+    )
     p.add_argument("--goal-turns", type=float, default=9.0)
     p.add_argument("--max-knob-seconds", type=float, default=22.0)
     p.add_argument("--clearance-z", type=float, default=0.045)
@@ -577,6 +782,10 @@ def main() -> None:
         args.out_dir,
         hand_side=args.hand_side,
         obs_modality=args.obs_modality,
+        dr_level=args.dr_level,
+        dr_seed=args.dr_seed,
+        allow_tactile_scale_adaptation=args.allow_tactile_scale_adaptation,
+        tactile_force_scale_n=args.tactile_force_scale_n,
         goal_turns=args.goal_turns,
         max_knob_seconds=args.max_knob_seconds,
         clearance_z_m=args.clearance_z,
