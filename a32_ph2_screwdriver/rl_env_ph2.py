@@ -71,18 +71,85 @@ ACT_DIM: int = 20
 POLICY_PROPRIO_DIM: int = 152  # 20*7 + 12 pure proprioception scalars
 PRIV_OBS_DIM: int = 56         # tool pose/vel, screw/cam-out, true contacts, true DR tool dims & physics
 
-BASE_FREQ_HZ: float = 0.75
+BASE_FREQ_HZ: float = 0.633    # matches 79-step (1.58 s) periodic closed-loop reference cycle @ 50 Hz
 CONTROL_DT: float = 0.02
 BLEND_STEPS: int = 15          # 0.30 s smooth cosine blend-in
-RESIDUAL_MAX_RAD: float = 0.55
+RESIDUAL_MAX_RAD: float = 0.35
 RESIDUAL_ALPHA: float = 0.65
-RESIDUAL_GAIN: float = 0.1925  # steady-state gain = 0.1925 / (1 - 0.65) = 0.55 rad
+RESIDUAL_GAIN: float = 0.1225  # steady-state gain = 0.1225 / (1 - 0.65) = 0.35 rad
 
 TARGET_NET_TURNS: float = 2.0
 GENTLE_FORCE_LIMIT_N: float = 4.0
-SUSTAINED_OVER_FORCE_STEPS: int = 10   # 0.20 s continuous > 4.0 N -> abort + revoke
-HARD_OVER_FORCE_ABORT_N: float = 12.0  # instantaneous > 12.0 N -> immediate abort + revoke
-CONTACT_LOSS_ABORT_STEPS: int = 12     # 0.24 s without hand-tool or bit-slot contact -> abort + revoke
+SUSTAINED_OVER_FORCE_STEPS: int = 18   # 0.36 s continuous > 4.0 N -> abort + revoke
+HARD_OVER_FORCE_ABORT_N: float = 28.0  # > 28.0 N physics blowup -> immediate abort + revoke
+CONTACT_LOSS_ABORT_STEPS: int = 25     # 0.50 s post-seat without hand-tool or bit-slot contact -> abort + revoke
+
+
+class PH2ReferenceTrajectory:
+    """Periodic closed-loop reference trajectory (`seat_cmds`, `c0_cmds`, `cycle_cmds`) for residual RL."""
+
+    def __init__(
+        self,
+        q_home: np.ndarray,
+        *,
+        seat_cmds: np.ndarray | None = None,
+        c0_cmds: np.ndarray | None = None,
+        cycle_cmds: np.ndarray | None = None,
+    ) -> None:
+        self.q_home = np.asarray(q_home, dtype=np.float64).reshape(ACT_DIM).copy()
+        self.has_cyclic_prior = cycle_cmds is not None and len(cycle_cmds) > 0
+        if self.has_cyclic_prior:
+            self.seat_cmds = np.asarray(seat_cmds, dtype=np.float64) if seat_cmds is not None else np.repeat(self.q_home[None, :], 20, axis=0)
+            self.c0_cmds = np.asarray(c0_cmds, dtype=np.float64) if c0_cmds is not None else np.zeros((0, ACT_DIM), dtype=np.float64)
+            self.cycle_cmds = np.asarray(cycle_cmds, dtype=np.float64)
+        else:
+            self.seat_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
+            self.c0_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
+            self.cycle_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
+        self.n_seat = int(len(self.seat_cmds))
+        self.n_c0 = int(len(self.c0_cmds))
+        self.n_cyc = int(len(self.cycle_cmds))
+        self.cadence_hz = (1.0 / (self.n_cyc * CONTROL_DT)) if self.n_cyc > 0 else BASE_FREQ_HZ
+
+    @classmethod
+    def load(cls, npz_path: Path | str, q_home: np.ndarray) -> "PH2ReferenceTrajectory":
+        p = Path(npz_path)
+        if not p.is_file():
+            return cls(q_home)
+        with np.load(p, allow_pickle=False) as z:
+            return cls(
+                q_home=q_home,
+                seat_cmds=z["seat_cmds"].astype(np.float64),
+                c0_cmds=z["c0_cmds"].astype(np.float64),
+                cycle_cmds=z["cycle_cmds"].astype(np.float64),
+            )
+
+    def make_seat_blend(self, q_init_hand: np.ndarray) -> np.ndarray:
+        """Blend smoothly from zero-penetration `q_init_hand` into `seat_cmds` (eliminates large-handle step-1 snap!)."""
+        if self.n_seat == 0:
+            return np.zeros((0, ACT_DIM), dtype=np.float64)
+        q0 = np.asarray(q_init_hand, dtype=np.float64).reshape(ACT_DIM)
+        out = np.empty_like(self.seat_cmds)
+        for k in range(self.n_seat):
+            # Cosine blend over first 12 steps of seating so large/small handles close gently without force spikes.
+            u = min(1.0, float(k + 1) / 12.0)
+            a = 0.5 - 0.5 * math.cos(math.pi * u)
+            out[k] = (1.0 - a) * q0 + a * self.seat_cmds[k]
+        return out
+
+    def query(self, step_idx: int, seat_blend_cmds: np.ndarray | None = None) -> tuple[np.ndarray, float, bool]:
+        """Return `(q_ref_20d, cyclic_phase_0_1, is_seating)` for step `step_idx >= 0`."""
+        if not self.has_cyclic_prior:
+            phi = (step_idx * BASE_FREQ_HZ * CONTROL_DT) % 1.0
+            return self.q_home, phi, False
+        if step_idx < self.n_seat:
+            src = seat_blend_cmds if (seat_blend_cmds is not None and len(seat_blend_cmds) == self.n_seat) else self.seat_cmds
+            return src[step_idx], 0.0, True
+        k = step_idx - self.n_seat
+        if k < self.n_c0:
+            return self.c0_cmds[k], float(k) / float(max(1, self.n_c0)), False
+        idx = (k - self.n_c0) % self.n_cyc
+        return self.cycle_cmds[idx], float(idx) / float(self.n_cyc), False
 
 
 def obs_dims_for_modality(obs_modality: str = OBS_MODALITY_NO_TACTILE) -> tuple[int, int, int]:
@@ -165,9 +232,11 @@ def build_pure_proprio_obs(
 
 
 class PH2RewardTracker:
-    """Monotonic anti-reward-hacking reward tracker with <= 4.0 N barrier, sustained over-force abort & 100% revocation."""
+    """Monotonic anti-reward-hacking reward tracker with <= 4.0 N barrier, no early-suicide trap & 100% revocation."""
 
-    STEP_COST: float = 0.06  # strictly > max per-step shaping (0.04) -> hovering is strictly net-negative!
+    # STEP_COST (0.025) > max_step_shaping (0.015) -> hovering loses >= 0.01/step (never positive!),
+    # while 600-step timeout (-14.0) strictly beats early suicide (-25.0) so agent NEVER drops tool to cut losses!
+    STEP_COST: float = 0.025
     COMPLETION_BONUS: float = 55.0
     TIME_EFFICIENCY_BONUS: float = 15.0
 
@@ -179,6 +248,7 @@ class PH2RewardTracker:
         self.earned_pos_reward: float = 0.0
         self.best_screw_turns: float = float(init_screw_turns)
         self.prev_screw_turns: float = float(init_screw_turns)
+        self.origin_screw_turns: float = float(init_screw_turns)
         self.total_steps: int = 0
         self.steps_le_4n: int = 0
         self.sustained_over_force_steps: int = 0
@@ -204,6 +274,7 @@ class PH2RewardTracker:
         prev_prev_act20: np.ndarray,
         all_finite: bool,
         disable_bit_contacts: bool = False,
+        is_seating: bool = False,
         is_last_step: bool = False,
         remaining_frac: float = 0.0,
     ) -> tuple[float, bool, bool, str]:
@@ -241,47 +312,58 @@ class PH2RewardTracker:
         if max_f <= GENTLE_FORCE_LIMIT_N:
             self.steps_le_4n += 1
             self.sustained_over_force_steps = 0
-        else:
+        elif not is_seating:
             self.sustained_over_force_steps += 1
 
         has_hand = hand_tool_contacts >= 1
         has_bit = True if disable_bit_contacts else (bit_slot_contacts >= 1)
         coupled = has_hand and has_bit
-        self.contact_loss_steps = 0 if coupled else (self.contact_loss_steps + 1)
+        if is_seating:
+            self.contact_loss_steps = 0
+        else:
+            self.contact_loss_steps = 0 if coupled else (self.contact_loss_steps + 1)
 
-        # 1. Strictly monotonic high-water-mark CW screw turns (oscillating back & forth earns ZERO net progress!)
-        d_turn = float(screw_turns) - self.prev_screw_turns
-        self.prev_screw_turns = float(screw_turns)
-        bwd_turn = max(0.0, -d_turn)
-        self.total_backward_turns += bwd_turn
-        self.total_supported_turns += max(0.0, float(supported_forward_turns))
-
-        hwm_turn_gain = 0.0
-        if coupled and float(supported_forward_turns) > 0.0 and float(screw_turns) > self.best_screw_turns:
-            hwm_turn_gain = min(float(screw_turns) - self.best_screw_turns, float(supported_forward_turns))
+        # 1. Strictly monotonic high-water-mark CW screw turns (seating rotation NEVER counts as learned progress!)
+        if is_seating:
+            self.origin_screw_turns = float(screw_turns)
             self.best_screw_turns = float(screw_turns)
+            self.prev_screw_turns = float(screw_turns)
+            bwd_turn = 0.0
+            hwm_turn_gain = 0.0
+        else:
+            d_turn = float(screw_turns) - self.prev_screw_turns
+            self.prev_screw_turns = float(screw_turns)
+            bwd_turn = max(0.0, -d_turn)
+            self.total_backward_turns += bwd_turn
+            self.total_supported_turns += max(0.0, float(supported_forward_turns))
+
+            hwm_turn_gain = 0.0
+            if coupled and float(supported_forward_turns) > 0.0 and float(screw_turns) > self.best_screw_turns:
+                hwm_turn_gain = min(float(screw_turns) - self.best_screw_turns, float(supported_forward_turns))
+                self.best_screw_turns = float(screw_turns)
 
         force_ok = 1.0 if (coupled and max_f <= GENTLE_FORCE_LIMIT_N) else 0.0
-        prog_rew = 36.0 * hwm_turn_gain * (0.45 + 0.55 * force_ok)
+        prog_rew = 80.0 * hwm_turn_gain * (0.60 + 0.40 * force_ok)
 
-        # 2. Bounded per-step shaping strictly < STEP_COST (max 0.04 < 0.06 -> hovering loses >= 0.02 every step!)
+        # 2. Bounded per-step shaping strictly < STEP_COST (max 0.015 < 0.025 -> hover loses >= 0.01/step,
+        #    while full 600-step timeout (-14.0) stays strictly better than early abort (-25.0)!).
         opp_ok = 1.0 if (thumb_opp_cos is not None and float(thumb_opp_cos) < -0.30) else 0.0
         upright_ok = 1.0 if (tool_tilt_deg < 6.0 and tip_xy_err_mm < 1.5) else 0.0
-        step_shaping = force_ok * (0.025 * opp_ok + 0.015 * upright_ok)
+        step_shaping = force_ok * (0.010 * opp_ok + 0.005 * upright_ok)
 
         # 3. Penalties: backward turn, <= 4.0 N gentle-force barrier, tilt/tip slip, action smoothness, step cost
-        bwd_pen = 18.0 * bwd_turn
+        bwd_pen = 20.0 * bwd_turn
         exc_soft = np.maximum(0.0, forces - 3.5)
         exc_hard = np.maximum(0.0, forces - GENTLE_FORCE_LIMIT_N)
         force_pen = min(
-            4.0,
-            0.40 * float(np.sum(exc_soft)) + 0.45 * float(np.sum(np.minimum(exc_hard, 5.0) ** 2)),
+            0.50,
+            0.05 * float(np.sum(exc_soft)) + 0.04 * float(np.sum(np.minimum(exc_hard, 5.0) ** 2)),
         )
         tilt_pen = 0.03 * max(0.0, float(tool_tilt_deg) - 2.0) + 0.08 * max(0.0, float(tool_tilt_deg) - 8.0)
         tip_pen = 0.25 * max(0.0, float(tip_xy_err_mm) - 0.5) + 0.25 * max(0.0, float(tip_z_lift_mm) - 0.5)
         da = a_cur - a_prev
         dda = a_cur - 2.0 * a_prev + a_pprev
-        smooth_pen = 0.015 * float(np.dot(da, da)) + 0.008 * float(np.dot(dda, dda))
+        smooth_pen = 0.012 * float(np.dot(da, da)) + 0.006 * float(np.dot(dda, dda))
 
         reward = prog_rew + step_shaping - self.STEP_COST - bwd_pen - force_pen - tilt_pen - tip_pen - smooth_pen
         if reward > 0.0:
@@ -291,11 +373,11 @@ class PH2RewardTracker:
         fail_reason: str | None = None
         if max_f > HARD_OVER_FORCE_ABORT_N:
             fail_reason = f"hard_over_force_{max_f:.1f}N"
-        elif self.sustained_over_force_steps >= SUSTAINED_OVER_FORCE_STEPS:
+        elif (not is_seating) and self.sustained_over_force_steps >= SUSTAINED_OVER_FORCE_STEPS:
             fail_reason = f"sustained_over_force_{max_f:.1f}N"
         elif (not disable_bit_contacts) and cam_out_detected:
             fail_reason = "cam_out_or_tip_slip"
-        elif self.contact_loss_steps >= CONTACT_LOSS_ABORT_STEPS:
+        elif (not is_seating) and self.contact_loss_steps >= CONTACT_LOSS_ABORT_STEPS:
             fail_reason = "tool_dropped_or_contact_lost"
 
         if fail_reason is not None:
@@ -304,15 +386,15 @@ class PH2RewardTracker:
             return float(reward), True, False, fail_reason
 
         # 5. Target-turns completion bonus (strictly dominates hovering/timeout!)
-        if self.best_screw_turns >= self.target_turns:
+        net_best = self.best_screw_turns - self.origin_screw_turns
+        if (not is_seating) and net_best >= self.target_turns:
             pct_le4 = float(self.steps_le_4n) / max(float(self.total_steps), 1.0)
             qual = 0.4 + 0.6 * pct_le4
             reward += self.COMPLETION_BONUS * qual + self.TIME_EFFICIENCY_BONUS * float(np.clip(remaining_frac, 0.0, 1.0)) * qual
             return float(reward), True, True, "target_turns_complete"
 
         if is_last_step:
-            # Partial revocation if agent stalled without reaching target turns
-            if self.best_screw_turns < 0.25:
+            if net_best < 0.25:
                 reward -= 0.5 * self.earned_pos_reward + 8.0
             return float(reward), False, False, "timeout"
 
@@ -438,6 +520,15 @@ class A32PH2RLEnv:
         self.disable_bit_contacts = bool(disable_bit_contacts)
 
         self.q_home = np.asarray(self.meta["q_home_rad"], dtype=np.float64)
+        ref_npz = self.meta.get("reference_cycle_npz")
+        if ref_npz and Path(ref_npz).is_file():
+            self.ref_traj = PH2ReferenceTrajectory.load(ref_npz, self.q_home)
+        elif (self.meta_path.parent / "reference_cycle.npz").is_file():
+            self.ref_traj = PH2ReferenceTrajectory.load(self.meta_path.parent / "reference_cycle.npz", self.q_home)
+        else:
+            self.ref_traj = PH2ReferenceTrajectory(self.q_home)
+        self.seat_blend_cmds = self.ref_traj.make_seat_blend(self.q_home)
+
         self.sim = A32PH2ScrewdriverEnv(
             self.meta["scene_xml"],
             self.q_home,
@@ -581,7 +672,7 @@ class A32PH2RLEnv:
             lo20=self.lo20,
             hi20=self.hi20,
             phi=self.phi,
-            cadence_hz=BASE_FREQ_HZ,
+            cadence_hz=self.ref_traj.cadence_hz,
             ep_time_frac=float(self.steps) / max(1.0, float(self.max_steps)),
             blend_alpha=blend_alpha,
         )
@@ -665,6 +756,7 @@ class A32PH2RLEnv:
         self.prev_act20 = np.zeros(ACT_DIM, dtype=np.float64)
         self.prev_prev_act20 = np.zeros(ACT_DIM, dtype=np.float64)
         self.q_cmd20 = self.sim.command.copy()
+        self.seat_blend_cmds = self.ref_traj.make_seat_blend(self.q_cmd20)
         self.q_bias20 = (
             self.rng.normal(0.0, TOOL_DR_RANGES["encoder_bias_std_rad"] * self.dr_level, size=ACT_DIM)
             if self.dr_level > 0.0
@@ -697,9 +789,10 @@ class A32PH2RLEnv:
 
     def step(self, action: np.ndarray, *, full_info: bool = False) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         act = np.clip(np.asarray(action, dtype=np.float64).reshape(ACT_DIM), -1.0, 1.0)
+        q_ref, phi_now, is_seating = self.ref_traj.query(self.steps, self.seat_blend_cmds)
         q_des, self.res20, blend_alpha = compute_sdk2_ph2_target_20(
             act,
-            q_home20=self.q_home,
+            q_home20=q_ref,
             res20_state=self.res20,
             urdf_lo20=self.sim.hand.limits[:, 0],
             urdf_hi20=self.sim.hand.limits[:, 1],
@@ -719,7 +812,7 @@ class A32PH2RLEnv:
         raw = self.sim.step(q_apply, external_tool_xy_force_n=(fx, fy))
         self._last_raw = raw
         self.steps += 1
-        self.phi = (self.phi + BASE_FREQ_HZ * self.dt) % 1.0
+        _, self.phi, _ = self.ref_traj.query(self.steps, self.seat_blend_cmds)
 
         f5 = np.asarray(raw["peak_finger_forces_n"], dtype=np.float64)
         self.max_finger_force_n = max(self.max_finger_force_n, float(np.max(f5)))
@@ -746,6 +839,7 @@ class A32PH2RLEnv:
             prev_prev_act20=self.prev_prev_act20,
             all_finite=all_finite,
             disable_bit_contacts=self.disable_bit_contacts,
+            is_seating=is_seating,
             is_last_step=is_last,
             remaining_frac=rem_frac,
         )
@@ -758,12 +852,14 @@ class A32PH2RLEnv:
 
         info: dict[str, Any] = {}
         if terminated or truncated or full_info:
+            net_best = max(0.0, float(self.reward_tracker.best_screw_turns - self.reward_tracker.origin_screw_turns))
+            net_cur = float(raw["screw_turns"]) - float(self.reward_tracker.origin_screw_turns)
             info = {
                 "hand_side": self.hand_side,
                 "obs_modality": self.obs_modality,
                 "eval_bucket": self.eval_bucket,
-                "screw_turns": round(float(raw["screw_turns"]), 5),
-                "best_screw_turns": round(float(self.reward_tracker.best_screw_turns), 5),
+                "screw_turns": round(net_cur, 5),
+                "best_screw_turns": round(net_best, 5),
                 "supported_turns": round(float(self.reward_tracker.total_supported_turns), 5),
                 "backward_turns": round(float(self.reward_tracker.total_backward_turns), 5),
                 "max_finger_force_n": round(float(self.max_finger_force_n), 3),

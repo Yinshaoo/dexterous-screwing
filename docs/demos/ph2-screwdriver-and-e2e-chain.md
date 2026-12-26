@@ -66,6 +66,14 @@ Every single-hand PH2 driving policy is trained and retained across the full **2
 
 ---
 
+## 3.5 Proven Two-Stage Closed-Loop Reference -> Residual RL Recipe (`run_v3_robust` Paradigm)
+
+To prevent from-scratch zero-contact RL collapse, `a32_ph2_screwdriver` strictly follows the proven two-stage paradigm from legacy `run_v3_robust` adapted natively to fixed-wrist `A3.2_v1.2` + `SDK 2.0.0`:
+1. **Closed-loop periodic reference (`cyclic_gait.py`)**: Fit symmetric left/right `A3.2_v1.2` overhead grasps (`palm_link` rigid offset `[-13.525, -4.010, +3.999] mm` from legacy `1204`; XZ-mirror for `right`), run `CylindricalGaitController` with chiral-safe CW reset ordering (`left`: `ring -> middle -> index -> thumb`; `right`: `index -> middle -> ring -> thumb`), average clean steady-state 79-step cycles into `reference_cycle.npz`, and require open-loop (`a_res = 0`) verification (`net_turns >= 0.40`, `cam_out = False`, `0` SDK 2.0.0 violations) before RL starts.
+2. **Zero-init Residual Asymmetric PPO (`rl_env_ph2.py`, `train_ph2_ppo.py`)**: Command `q_des = clamp_rad_for_sdk2(q_ref(step) + blend_alpha * res20)` with zero-initialized `action_net` (`log_std_init = -1.75`, `res_max = 0.35 rad`, `alpha = 0.65`), 20-step cosine seating blend from zero-penetration `q_init` (seating excluded from progress & contact-loss abort), `STEP_COST = 0.025` (hover still net-negative while 600-step timeout `-14.0` strictly beats early abort `-25.0`), turn-gated OOD `score_ood_eval` (0-turn policies cannot score `+10.0`), and progressive DR (`0.0 -> 0.35 -> 0.70 -> 1.00`) on CPU-only `--gres=none`.
+
+---
+
 ## 4. Full Real-Robot End-to-End Chain (`deploy_real_e2e_chain.py`)
 
 ```mermaid

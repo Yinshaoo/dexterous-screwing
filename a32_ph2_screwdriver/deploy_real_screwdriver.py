@@ -336,11 +336,21 @@ class PH2RealHardwareController:
         self.urdf_hi20 = np.asarray(self.cfg["urdf_upper_20"], dtype=np.float64)
         self.sdk_lo20 = np.asarray(self.cfg["sdk2_lower_20"], dtype=np.float64)
         self.sdk_hi20 = np.asarray(self.cfg["sdk2_upper_20"], dtype=np.float64)
-        self.base_freq_hz = float(self.cfg.get("base_freq_hz", 0.75))
+        self.base_freq_hz = float(self.cfg.get("base_freq_hz", 0.633))
         self.blend_steps = int(self.cfg.get("blend_steps", 15))
-        self.res_max = float(self.cfg.get("residual_max_rad", 0.55))
+        self.res_max = float(self.cfg.get("residual_max_rad", 0.35))
         self.res_alpha = float(self.cfg.get("residual_alpha", 0.65))
-        self.res_gain = float(self.cfg.get("residual_gain", 0.1925))
+        self.res_gain = float(self.cfg.get("residual_gain", 0.1225))
+        ref_file = self.cfg.get("reference_cycle_file")
+        self._ref_seat_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
+        self._ref_c0_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
+        self._ref_cycle_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
+        if ref_file and (bdir / str(ref_file)).is_file():
+            with np.load(bdir / str(ref_file), allow_pickle=False) as rz:
+                self._ref_seat_cmds = rz["seat_cmds"].astype(np.float64)
+                self._ref_c0_cmds = rz["c0_cmds"].astype(np.float64)
+                self._ref_cycle_cmds = rz["cycle_cmds"].astype(np.float64)
+        self._has_ref_cycle = len(self._ref_cycle_cmds) > 0
 
         self.dt = float(dt)
         self.slew_rate = float(slew_rate_rad_s)
@@ -415,6 +425,21 @@ class PH2RealHardwareController:
         self._prev_tactile_force = frame.force_norm.astype(np.float64).copy()
         self._prev_tactile_valid = frame.valid_mask.astype(np.float64).copy()
         return frame
+
+    def _query_ref_q(self, policy_step_idx: int) -> tuple[np.ndarray, float]:
+        if not self._has_ref_cycle:
+            return self.q_home20, (policy_step_idx * self.base_freq_hz * self.dt) % 1.0
+        n_seat = len(self._ref_seat_cmds)
+        if policy_step_idx < n_seat:
+            u = min(1.0, float(policy_step_idx + 1) / 12.0)
+            a = 0.5 - 0.5 * math.cos(math.pi * u)
+            return (1.0 - a) * self.q_home20 + a * self._ref_seat_cmds[policy_step_idx], 0.0
+        k = policy_step_idx - n_seat
+        n_c0 = len(self._ref_c0_cmds)
+        if k < n_c0:
+            return self._ref_c0_cmds[k], float(k) / float(max(1, n_c0))
+        idx = (k - n_c0) % len(self._ref_cycle_cmds)
+        return self._ref_cycle_cmds[idx], float(idx) / float(len(self._ref_cycle_cmds))
 
     def step(
         self,
@@ -565,7 +590,8 @@ class PH2RealHardwareController:
 
         act20 = self.actor(actor_in).astype(np.float64)
         self.res20 = np.clip(self.res_alpha * self.res20 + self.res_gain * act20, -self.res_max, self.res_max)
-        q_des = self._clamp_target20(self.q_home20 + blend_alpha * self.res20)
+        q_ref, _ = self._query_ref_q(self.policy_step_idx)
+        q_des = self._clamp_target20(q_ref + blend_alpha * self.res20)
 
         if apply_slew_clamp:
             dq_max = self.slew_rate * self.dt
@@ -576,7 +602,7 @@ class PH2RealHardwareController:
         self.prev_prev_act20 = self.prev_act20.copy()
         self.prev_act20 = act20.copy()
         self.q_cmd20 = q_out.copy()
-        self.phi = (self.phi + self.base_freq_hz * self.dt) % 1.0
+        _, self.phi = self._query_ref_q(self.policy_step_idx + 1)
         self.step_idx += 1
         self.policy_step_idx += 1
 

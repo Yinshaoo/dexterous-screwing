@@ -397,6 +397,14 @@ def write_ph2_deploy_config(
     }
     if ood_eval is not None:
         cfg["ood_eval_summary"] = ood_eval
+    ref_npz = scene_meta.get("reference_cycle_npz")
+    if ref_npz and Path(ref_npz).is_file():
+        dst_ref = out_dir / "reference_cycle.npz"
+        shutil.copy2(ref_npz, dst_ref)
+        cfg["reference_cycle_file"] = "reference_cycle.npz"
+        with np.load(dst_ref, allow_pickle=False) as rz:
+            cfg["reference_cycle_steps"] = int(len(rz["cycle_cmds"]))
+            cfg["base_freq_hz"] = round(1.0 / (max(1, len(rz["cycle_cmds"])) * CONTROL_DT), 4)
     if hand_side == "right":
         cfg["right_hand_linkage_note"] = RIGHT_HAND_SDK2_LINKAGE_NOTE
     p = out_dir / "deploy_config.json"
@@ -405,7 +413,7 @@ def write_ph2_deploy_config(
 
 
 def score_ood_eval(ood_eval: dict[str, Any]) -> dict[str, float]:
-    """Compute scalar qualification summary across blind OOD `small`/`nominal`/`large` buckets."""
+    """Compute turn-gated scalar qualification summary across blind OOD `small`/`nominal`/`large` buckets."""
     required = ("small", "nominal", "large")
     missing = [b for b in required if b not in ood_eval]
     if missing:
@@ -415,14 +423,17 @@ def score_ood_eval(ood_eval: dict[str, Any]) -> dict[str, float]:
     forces = [_require_finite_float(ood_eval[b]["max_finger_force_n"], f"{b}.max_finger_force_n") for b in required]
     pct4 = [_require_finite_float(ood_eval[b]["mean_pct_le_4n"], f"{b}.mean_pct_le_4n") for b in required]
     rets = [_require_finite_float(ood_eval[b]["mean_return"], f"{b}.mean_return") for b in required]
+    mean_turns = float(np.mean(turns))
+    # Turn-gate the gentle-force bonus so zero-contact / 0-turn collapse can NEVER score +10.0!
+    turn_gate = min(1.0, max(0.0, mean_turns) / 0.25)
     composite = float(
-        10.0 * float(np.mean(turns))
+        10.0 * mean_turns
         + 25.0 * float(np.mean(succs))
-        + 0.1 * float(np.mean(pct4))
+        + 0.1 * float(np.mean(pct4)) * turn_gate
         - 2.0 * max(0.0, float(np.max(forces)) - 4.0)
     )
     return {
-        "mean_ood_turns": round(float(np.mean(turns)), 4),
+        "mean_ood_turns": round(mean_turns, 4),
         "min_ood_turns": round(float(np.min(turns)), 4),
         "mean_ood_success": round(float(np.mean(succs)), 4),
         "max_ood_force_n": round(float(np.max(forces)), 3),
@@ -1185,12 +1196,16 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
                 "policy_dim": policy_obs_dim,
                 "pi_arch": (256, 256),
                 "vf_arch": (256, 256),
-                "log_std_init": -1.5,
+                "log_std_init": -1.75,
             },
             device=args.device,
             seed=args.seed,
             verbose=1,
         )
+        # Zero-initialize action_net so Step-0 starts strictly on the verified closed-loop reference trajectory (run_v3_robust recipe!).
+        with torch.no_grad():
+            model.policy.action_net.weight.zero_()
+            model.policy.action_net.bias.zero_()
         sb3_logger = configure(str(out / "sb3_logs"), ["stdout", "csv"])
         model.set_logger(sb3_logger)
         dr_cb = DRCurriculumCallback(raw_vec, stages, args.total_timesteps)
@@ -1339,7 +1354,7 @@ def main() -> None:
     p.add_argument("--n-epochs", type=int, default=8)
     p.add_argument("--lr-start", type=float, default=3e-4)
     p.add_argument("--lr-end", type=float, default=3e-5)
-    p.add_argument("--dr-stages", type=str, default="0.0:0.25,0.20:0.65,0.50:1.00")
+    p.add_argument("--dr-stages", type=str, default="0.0:0.0,0.15:0.35,0.40:0.70,0.70:1.00")
     # Default CPU per hard cluster rule: small-MLP PPO with CPU MuJoCo rollouts must not occupy GPUs!
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--seed", type=int, default=2026)

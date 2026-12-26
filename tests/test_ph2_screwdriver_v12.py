@@ -438,6 +438,15 @@ print(json.dumps(report))
         self.assertFalse(g_bad["qualified"])
         self.assertGreaterEqual(len(g_bad["reasons"]), 3)
 
+        # Turn-gating regression: 0-turn zero-contact collapse MUST NOT score +10.0!
+        zero_touch_ood = {
+            b: {"episodes": 4, "mean_return": -25.8, "mean_best_turns": 0.0, "max_finger_force_n": 0.0, "mean_pct_le_4n": 100.0, "success_rate": 0.0}
+            for b in ("small", "nominal", "large")
+        }
+        g_zt = evaluate_promotion_gate(zero_touch_ood, zero_priv_leakage_diff=0.0, numpy_vs_pytorch_max_err=1e-8)
+        self.assertFalse(g_zt["qualified"])
+        self.assertLessEqual(g_zt["metrics"]["composite_score"], 0.0)
+
         # Non-regression guard against existing stronger live bundle
         with tempfile.TemporaryDirectory() as td:
             live_cfg = Path(td) / "deploy_config.json"
