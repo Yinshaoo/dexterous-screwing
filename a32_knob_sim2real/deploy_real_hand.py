@@ -768,7 +768,24 @@ def main() -> None:
     p.add_argument("--require-v12", action="store_true", help="Fail if bundle hand_model is not A3.2_v1.2")
     args = p.parse_args()
     if not args.dry_run:
-        raise SystemExit("Hardware transport bridge must be wired in host app; pass --dry-run for offline verification.")
+        ctrl = Sim2RealKnobController(
+            args.bundle,
+            hand_side=args.hand_side,
+            obs_modality=args.obs_modality,
+            dt=CONTROL_DT,
+            slew_rate_rad_s=args.slew_rate,
+            startup_ramp_s=args.startup_ramp_s,
+            enforce_sdk2_limits=True,
+            tactile_combined_layout=args.combined_layout,
+            dry_run=False,
+            allow_uncalibrated_tactile=args.allow_uncalibrated_tactile,
+        )
+        if args.require_v12 and ctrl.hand_model != A3_HAND_MODEL_V12:
+            raise ValueError(f"Expected hand_model={A3_HAND_MODEL_V12!r}, got {ctrl.hand_model!r}")
+        raise SystemExit(
+            f"Controller initialized and verified for {ctrl.hand_side}/{ctrl.obs_modality} (SDK {A3_SDK_VERSION}). "
+            f"Hardware transport bridge must be wired in host app; pass --dry-run for offline verification."
+        )
     summary = run_sdk2_dry_run(
         args.bundle,
         hand_side=args.hand_side,

@@ -1210,6 +1210,70 @@ def _parse_dr_stages(spec: str) -> list[tuple[float, float]]:
     return out
 
 
+def load_and_validate_stage2_checkpoint(
+    raw_vec: VecEnv,
+    *,
+    init_model: Path | str,
+    init_vecnorm: Path | str,
+    policy_obs_dim: int,
+    priv_obs_dim: int,
+    critic_obs_dim: int,
+    lr_fn,
+    device: str = "cpu",
+) -> tuple[VecNormalize, PPO]:
+    """Load & strictly validate Stage-1 `VecNormalize` + `PPO` checkpoints for Stage-2 polish (fail closed)."""
+    vn_path = Path(init_vecnorm)
+    md_path = Path(init_model)
+    if not vn_path.is_file():
+        raise FileNotFoundError(f"Missing --init-vecnorm checkpoint: {vn_path}")
+    if not md_path.is_file():
+        raise FileNotFoundError(f"Missing --init-model checkpoint: {md_path}")
+
+    try:
+        vec = VecNormalize.load(str(vn_path), raw_vec)
+    except AssertionError as exc:
+        raise ValueError(
+            f"Loaded --init-vecnorm {vn_path} incompatible with current critic_obs_dim={critic_obs_dim}: {exc}"
+        ) from exc
+    obs_rms = getattr(vec, "obs_rms", None)
+    if obs_rms is None or not hasattr(obs_rms, "mean") or not hasattr(obs_rms, "var"):
+        raise ValueError(f"Loaded --init-vecnorm {vn_path} missing valid obs_rms statistics")
+    mean_arr = np.asarray(obs_rms.mean, dtype=np.float64)
+    var_arr = np.asarray(obs_rms.var, dtype=np.float64)
+    if mean_arr.shape != (critic_obs_dim,) or var_arr.shape != (critic_obs_dim,):
+        raise ValueError(
+            f"Loaded --init-vecnorm obs_rms shape mismatch: mean={mean_arr.shape}, var={var_arr.shape}, "
+            f"expected ({critic_obs_dim},) for current obs_modality (no_tactile=208D / with_tactile=244D)"
+        )
+    if not (np.isfinite(mean_arr).all() and np.isfinite(var_arr).all()) or np.any(var_arr < 0.0):
+        raise ValueError(f"Loaded --init-vecnorm {vn_path} contains non-finite or negative obs_rms stats")
+    vec.training = True
+    vec.norm_reward = True
+
+    model = PPO.load(str(md_path), env=vec, device=device)
+    if not isinstance(model.policy, PH2AsymmetricActorCriticPolicy):
+        raise TypeError(
+            f"Loaded --init-model has policy type {type(model.policy).__name__}, "
+            f"expected PH2AsymmetricActorCriticPolicy"
+        )
+    obs_shape = tuple(getattr(model.observation_space, "shape", ()) or ())
+    if obs_shape != (critic_obs_dim,):
+        raise ValueError(
+            f"Loaded --init-model observation_space.shape={obs_shape} != expected ({critic_obs_dim},)"
+        )
+    loaded_pdim = int(model.policy.mlp_extractor.policy_dim)
+    if loaded_pdim != policy_obs_dim:
+        raise ValueError(
+            f"Loaded --init-model has policy_dim={loaded_pdim} != expected {policy_obs_dim}"
+        )
+    verify_zero_privilege_leakage(model, policy_obs_dim=policy_obs_dim, priv_obs_dim=priv_obs_dim)
+    model.learning_rate = lr_fn
+    model.lr_schedule = lr_fn
+    model.ent_coef = 0.002
+    model.target_kl = 0.025
+    return vec, model
+
+
 def run_train(args: argparse.Namespace) -> dict[str, Any]:
     """Train Asymmetric PPO (default `--device cpu`), evaluate OOD FIRST, and only promote qualified bundles."""
     t0 = time.time()
@@ -1219,7 +1283,11 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
     mod = validate_obs_modality(args.obs_modality)
     if args.hand_side and str(meta["hand_side"]) != args.hand_side:
         raise ValueError(f"Scene hand_side={meta['hand_side']!r} != --hand-side={args.hand_side!r}")
-    policy_obs_dim, priv_obs_dim, _ = obs_dims_for_modality(mod)
+    policy_obs_dim, priv_obs_dim, critic_obs_dim = obs_dims_for_modality(mod)
+    init_vecnorm = getattr(args, "init_vecnorm", None)
+    init_model = getattr(args, "init_model", None)
+    if (init_model is None) != (init_vecnorm is None):
+        raise ValueError("Pass BOTH --init-model and --init-vecnorm together for Stage-2 polish.")
     snap_dir = create_code_snapshot(out)
     set_random_seed(args.seed)
 
@@ -1238,30 +1306,22 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         enable_contact_compliance_dr=bool(getattr(args, "enable_contact_compliance_dr", False)),
         enable_multi_impulse_3d_pushes=bool(getattr(args, "enable_multi_impulse_3d_pushes", False)),
     )
-    init_vecnorm = getattr(args, "init_vecnorm", None)
-    init_model = getattr(args, "init_model", None)
-    if (init_model is None) != (init_vecnorm is None):
-        raw_vec.close()
-        raise ValueError("Pass BOTH --init-model and --init-vecnorm together for Stage-2 polish.")
-    if init_vecnorm is not None:
-        vec = VecNormalize.load(str(init_vecnorm), raw_vec)
-        vec.training = True
-        vec.norm_reward = True
-    else:
-        vec = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=25.0)
+    vec: VecNormalize | None = None
     try:
         lr_fn = lambda rem: args.lr_end + (args.lr_start - args.lr_end) * rem
         if init_model is not None:
-            model = PPO.load(str(init_model), env=vec, device=args.device)
-            if int(model.policy.mlp_extractor.policy_dim) != policy_obs_dim:
-                raise ValueError(
-                    f"Loaded --init-model has policy_dim={model.policy.mlp_extractor.policy_dim} != expected {policy_obs_dim}"
-                )
-            model.learning_rate = lr_fn
-            model.lr_schedule = lr_fn
-            model.ent_coef = 0.002
-            model.target_kl = 0.025
+            vec, model = load_and_validate_stage2_checkpoint(
+                raw_vec,
+                init_model=init_model,
+                init_vecnorm=init_vecnorm,
+                policy_obs_dim=policy_obs_dim,
+                priv_obs_dim=priv_obs_dim,
+                critic_obs_dim=critic_obs_dim,
+                lr_fn=lr_fn,
+                device=args.device,
+            )
         else:
+            vec = VecNormalize(raw_vec, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=25.0)
             model = PPO(
                 PH2AsymmetricActorCriticPolicy,
                 vec,
@@ -1410,7 +1470,10 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         _atomic_write_json(out / "train_summary.json", summary)
         return summary
     finally:
-        vec.close()
+        if vec is not None:
+            vec.close()
+        else:
+            raw_vec.close()
 
 
 def main() -> None:

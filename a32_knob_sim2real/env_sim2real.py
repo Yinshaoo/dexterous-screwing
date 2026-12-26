@@ -326,6 +326,9 @@ class A32KnobSim2RealEnv:
                 "kd_scale": 1.0,
                 "effort_scale": 1.0,
                 "slew_scale": 1.0,
+                "per_joint_pd_backlash_active": False,
+                "fingertip_compliance_active": False,
+                "sticky_thread_active": False,
             }
             mujoco.mj_setConst(m, self.data)
             return self.dr_info

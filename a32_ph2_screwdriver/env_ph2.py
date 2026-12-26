@@ -724,13 +724,18 @@ class A32PH2ScrewdriverEnv:
             pos = np.asarray(positions, dtype=np.float64).reshape(20)
             if not np.all(np.isfinite(pos)):
                 raise ValueError("Expected 20 finite hand joint targets")
+            pos = clamp_rad_for_sdk2(pos, urdf_lo20=self.hand.limits[:, 0], urdf_hi20=self.hand.limits[:, 1])
             if np.any(self.joint_backlash_rad > 0.0):
                 half = 0.5 * self.joint_backlash_rad
                 diff = pos - self._backlash_q
-                self._backlash_q = np.where(
-                    diff > half,
-                    pos - half,
-                    np.where(diff < -half, pos + half, self._backlash_q),
+                self._backlash_q = clamp_rad_for_sdk2(
+                    np.where(
+                        diff > half,
+                        pos - half,
+                        np.where(diff < -half, pos + half, self._backlash_q),
+                    ),
+                    urdf_lo20=self.hand.limits[:, 0],
+                    urdf_hi20=self.hand.limits[:, 1],
                 )
                 pos = self._backlash_q.copy()
             # Enforce SDK 2.0.0 strict rotary limits on every control tick!
@@ -742,6 +747,7 @@ class A32PH2ScrewdriverEnv:
                 urdf_lo20=self.hand.limits[:, 0],
                 urdf_hi20=self.hand.limits[:, 1],
             )
+            _ = rad_to_sdk2_deg(self.command, strict=True)
         self.targets[self.q_indices] = self.command
         self.control.joint_target_q.assign(self.targets)
 

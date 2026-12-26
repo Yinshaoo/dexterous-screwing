@@ -635,6 +635,7 @@ def validate_2x2_modality_manifest(
                 m_dir,
                 require_both_ready=require_all_four_ready,
                 expected_screw_direction=expected_screw_direction,
+                expected_obs_modality=mod,
             )
             pdim_exp, _, _ = obs_dims_for_modality(mod)
             for s in VALID_HAND_SIDES:
@@ -1423,6 +1424,7 @@ def run_train(args: argparse.Namespace) -> None:
                     side=side,
                     bundle_dir=out_dir / "deploy_bundle",
                     hand_model=str(meta.get("hand_model", A3_HAND_MODEL_V12)),
+                    obs_modality=obs_modality,
                     screw_direction=str(meta.get("handoff_target_screw_direction", "cw_tighten")),
                     source_run=str(out_dir),
                 )

@@ -164,6 +164,11 @@ def _resolve_tactile_runtime_contract(
     centroid_axes = str(
         cfg.get("tactile_centroid_axes", "local_xy" if is_adapted_single else "zero_placeholder")
     )
+    valid_centroid_axes = ("local_xy", "zero_placeholder")
+    if centroid_axes not in valid_centroid_axes:
+        raise TactileContractError(
+            f"Unsupported tactile_centroid_axes={centroid_axes!r}; expected one of {valid_centroid_axes}"
+        )
     return {
         "enabled": True,
         "force_full_scale_n": bundle_scale_n,
@@ -172,6 +177,40 @@ def _resolve_tactile_runtime_contract(
         "adapted_from_single_screw": is_adapted_single,
         "scale_adaptation_active": bool(scale_differs_from_multi and allow_tactile_scale_adaptation),
     }
+
+
+def _peek_bundle_deploy_config(
+    bundle_dir: Path,
+    *,
+    hand_side: str,
+    obs_modality: str,
+) -> dict[str, Any] | None:
+    """Read-only peek at a source bundle's `deploy_config.json` before writing any adapted bundle to disk."""
+    target = Path(bundle_dir)
+    if (target / "matrix_2x2_manifest.json").is_file():
+        target = target / obs_modality
+    if (target / "dual_hand_manifest.json").is_file():
+        manifest = validate_dual_hand_bundle(
+            target,
+            require_both_ready=False,
+            expected_screw_direction="cw_tighten",
+        )
+        entry = manifest["sides"][hand_side]
+        if entry["status"] != "ready":
+            raise ValueError(f"Dual-hand bundle side {hand_side!r} is status={entry['status']!r} (not ready)")
+        target = target / entry["subdir"]
+    cfg_path = target / "deploy_config.json"
+    if not cfg_path.is_file():
+        return None
+    raw_cfg = json.loads(cfg_path.read_text())
+    if "modality_metadata" not in raw_cfg or raw_cfg.get("task") != "a32_v12_sequential_multi_screw":
+        preview = dict(raw_cfg)
+        preview.setdefault("adapted_from_single_screw_bundle", str(target))
+        if obs_modality == MODALITY_WITH_TACTILE:
+            preview.setdefault("tactile_sim_force_full_scale_n", 6.0)
+            preview.setdefault("tactile_centroid_axes", "local_xy")
+        return preview
+    return raw_cfg
 
 
 def run_all20_v12_demo(
@@ -202,7 +241,6 @@ def run_all20_v12_demo(
     if not (math.isfinite(dr_lv) and dr_lv >= 0.0):
         raise ValueError(f"dr_level must be finite >= 0.0, got {dr_level!r}")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     demo_meta = json.loads(demo_meta_path.read_text())
     resolved_side = hand_side or str(demo_meta["hand_side"])
     if resolved_side != str(demo_meta["hand_side"]):
@@ -210,6 +248,21 @@ def run_all20_v12_demo(
     if demo_meta.get("hand_model") != A3_HAND_MODEL_V12:
         raise ValueError(f"Expected hand_model={A3_HAND_MODEL_V12!r}, got {demo_meta.get('hand_model')!r}")
 
+    # Pre-write tactile contract check BEFORE creating out_dir or writing adapted_bundle to disk!
+    preview_cfg = _peek_bundle_deploy_config(
+        bundle_path,
+        hand_side=resolved_side,
+        obs_modality=obs_modality,
+    )
+    if preview_cfg is not None:
+        _resolve_tactile_runtime_contract(
+            preview_cfg,
+            obs_modality=obs_modality,
+            allow_tactile_scale_adaptation=allow_tactile_scale_adaptation,
+            tactile_force_scale_n=tactile_force_scale_n,
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     rl_curled8 = np.asarray(demo_meta["start_qpos_rad"][12:], dtype=np.float64)
     adapted_dir = _prepare_bundle(
         bundle_path,

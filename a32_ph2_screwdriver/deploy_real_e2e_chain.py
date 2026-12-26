@@ -223,6 +223,7 @@ def _validate_stage12_reorient_bundle(
     *,
     side: str,
     mod: str,
+    require_hardware_calibrated: bool = False,
 ) -> dict[str, Any]:
     """Validate Stage 1-2 bundle supporting BOTH real `a32_screwdriver_reorient` schema & 2x2 schema."""
     cfg = json.loads((bdir / "deploy_config.json").read_text())
@@ -266,6 +267,7 @@ def _validate_stage12_reorient_bundle(
     if p_dim != exp_dim:
         raise DeploymentContractError(f"stage1_2 policy_obs_dim={p_dim} != expected {exp_dim} for modality={mod!r}")
 
+    req_cal = bool(require_hardware_calibrated) and (mod == MODALITY_WITH_TACTILE)
     if "modality_metadata" in cfg and isinstance(cfg["modality_metadata"], dict):
         try:
             tactile_contract_check(
@@ -273,9 +275,20 @@ def _validate_stage12_reorient_bundle(
                 expected_modality=mod,
                 expected_hand_side=side,
                 actor_obs_dim=exp_dim,
+                require_hardware_calibrated=req_cal,
             )
         except TactileContractError as exc:
             raise DeploymentContractError(f"stage1_2 tactile_contract_check failed: {exc}") from exc
+        if req_cal and "calibrated_for_hardware" in cfg and cfg.get("calibrated_for_hardware") is not True:
+            raise DeploymentContractError(
+                "stage1_2 with_tactile bundle top-level calibrated_for_hardware is not True in live mode"
+            )
+    elif req_cal:
+        if cfg.get("calibrated_for_hardware") is not True:
+            raise DeploymentContractError(
+                "stage1_2 with_tactile bundle is not marked calibrated_for_hardware=True in live mode "
+                "(pass dry_run=True or allow_uncalibrated_tactile=True for bench testing)"
+            )
 
     return {
         "dir": str(bdir),
@@ -294,6 +307,7 @@ def validate_e2e_handoff_contract(
     *,
     expected_hand_side: str | None = None,
     expected_obs_modality: str | None = None,
+    require_hardware_calibrated: bool = False,
 ) -> dict[str, Any]:
     """Strictly validate E2E handoff contract JSON and BOTH Stage 1-2 & Stage 4 bundles (zero NaN/bool bypasses!)."""
     sv = require_strict_int(contract.get("schema_version"), "contract.schema_version")
@@ -344,7 +358,12 @@ def validate_e2e_handoff_contract(
     s12_dir = resolve_ph2_bundle_dir(contract["stage1_2_reorient_bundle"], hand_side=side, obs_modality=mod)
     s4_dir = resolve_ph2_bundle_dir(contract["stage4_drive_bundle"], hand_side=side, obs_modality=mod)
 
-    s12_summary = _validate_stage12_reorient_bundle(s12_dir, side=side, mod=mod)
+    s12_summary = _validate_stage12_reorient_bundle(
+        s12_dir,
+        side=side,
+        mod=mod,
+        require_hardware_calibrated=require_hardware_calibrated,
+    )
 
     # Validate Stage 4 bundle via PH2RealHardwareController's exact contract checks.
     s4_cfg = json.loads((s4_dir / "deploy_config.json").read_text())
@@ -375,6 +394,7 @@ def validate_e2e_handoff_contract(
             expected_modality=mod,
             expected_hand_side=side,
             actor_obs_dim=s4_pdim,
+            require_hardware_calibrated=(bool(require_hardware_calibrated) and mod == MODALITY_WITH_TACTILE),
         )
     except TactileContractError as exc:
         raise DeploymentContractError(f"stage4 tactile_contract_check failed: {exc}") from exc
@@ -519,10 +539,14 @@ class E2EScrewdrivingOrchestrator:
         allow_uncalibrated_tactile: bool = False,
         tactile_config: TactileProxyConfig | None = None,
     ):
+        self.dry_run = bool(dry_run)
+        self.allow_uncalibrated_tactile = bool(allow_uncalibrated_tactile)
+        require_hw_cal = (not self.dry_run) and (not self.allow_uncalibrated_tactile)
         self.validation = validate_e2e_handoff_contract(
             contract,
             expected_hand_side=expected_hand_side,
             expected_obs_modality=expected_obs_modality,
+            require_hardware_calibrated=require_hw_cal,
         )
         self.contract = contract
         self.hand_side = self.validation["hand_side"]
@@ -894,6 +918,11 @@ def main() -> None:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--max-ticks", type=int, default=380)
     p.add_argument("--ack-right-hand-linkage", action="store_true")
+    p.add_argument(
+        "--allow-uncalibrated-tactile",
+        action="store_true",
+        help="Bench opt-in to validate uncalibrated with_tactile E2E bundles in live mode (default: fail closed)",
+    )
     args = p.parse_args()
 
     contract = json.loads(args.contract_json.read_text())
@@ -913,6 +942,7 @@ def main() -> None:
             contract,
             expected_hand_side=args.hand_side,
             expected_obs_modality=args.obs_modality,
+            require_hardware_calibrated=(not args.allow_uncalibrated_tactile),
         )
         if val["hand_side"] == "right" and not args.ack_right_hand_linkage:
             raise DeploymentContractError(

@@ -46,7 +46,15 @@ from a32_multi_knob.deploy_real_multi_screw import (
     RealMultiScrewController,
     adapt_single_screw_bundle,
 )
-from a32_multi_knob.run_all20_v12 import _resolve_tactile_runtime_contract
+from a32_multi_knob.run_all20_v12 import _resolve_tactile_runtime_contract, run_all20_v12_demo
+from a32_ph2_screwdriver.deploy_real_e2e_chain import (
+    E2EScrewdrivingOrchestrator,
+    MockDryRunArm,
+    REORIENT_PROPRIO_DIM,
+    default_handoff_contract_dict,
+    main as e2e_cli_main,
+    validate_e2e_handoff_contract,
+)
 from a32_ph2_screwdriver.deploy_real_screwdriver import (
     ACT_DIM as PH2_ACT_DIM,
     POLICY_PROPRIO_DIM as PH2_PROPRIO_DIM,
@@ -299,6 +307,36 @@ class TestTactile6xAndCrossTaskContracts(unittest.TestCase):
             ctrl_s_cal = Sim2RealKnobController(s_cal, hand_side="left", obs_modality=MODALITY_WITH_TACTILE, dry_run=False)
             self.assertFalse(ctrl_s_cal.dry_run)
 
+            # Nit 1: deploy_real_hand CLI live mode wires --allow-uncalibrated-tactile cleanly
+            import sys
+            from unittest.mock import patch
+            from a32_knob_sim2real.deploy_real_hand import main as hand_cli_main
+
+            with patch.object(
+                sys,
+                "argv",
+                ["deploy_real_hand.py", "--bundle", str(s_uncal), "--hand-side", "left", "--obs-modality", MODALITY_WITH_TACTILE],
+            ):
+                with self.assertRaises(TactileContractError):
+                    hand_cli_main()
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "deploy_real_hand.py",
+                    "--bundle",
+                    str(s_uncal),
+                    "--hand-side",
+                    "left",
+                    "--obs-modality",
+                    MODALITY_WITH_TACTILE,
+                    "--allow-uncalibrated-tactile",
+                ],
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    hand_cli_main()
+                self.assertIn("Controller initialized and verified", str(cm.exception))
+
             # 2. Multi-screw RealMultiScrewController (also verifies 6.0 N scale propagation on adapted bundle!)
             m_uncal = adapt_single_screw_bundle(s_uncal, root / "m_uncal", hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
             m_cal = adapt_single_screw_bundle(s_cal, root / "m_cal", hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
@@ -397,7 +435,6 @@ class TestTactile6xAndCrossTaskContracts(unittest.TestCase):
 
         # Verify run_all20_v12_demo signature exposes dr_level (default 0.0) & with_tactile flags
         import inspect
-        from a32_multi_knob.run_all20_v12 import run_all20_v12_demo
 
         sig = inspect.signature(run_all20_v12_demo)
         self.assertIn("dr_level", sig.parameters)
@@ -405,6 +442,365 @@ class TestTactile6xAndCrossTaskContracts(unittest.TestCase):
         self.assertIn("allow_tactile_scale_adaptation", sig.parameters)
         self.assertIs(sig.parameters["allow_tactile_scale_adaptation"].default, False)
         self.assertIn("tactile_force_scale_n", sig.parameters)
+
+        # Nit: reject unknown centroid_axes fail closed
+        with self.assertRaises(TactileContractError):
+            _resolve_tactile_runtime_contract(
+                {"tactile_sim_force_full_scale_n": 4.0, "tactile_centroid_axes": "local_xz"},
+                obs_modality=MODALITY_WITH_TACTILE,
+                allow_tactile_scale_adaptation=True,
+                tactile_force_scale_n=None,
+            )
+
+        # Nit: pre-write contract check fails BEFORE creating out_dir or writing adapted_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s_wt = _make_single_screw_bundle(root / "single_wt", hand_side="left", modality=MODALITY_WITH_TACTILE)
+            fake_meta = root / "demo_meta.json"
+            fake_meta.write_text(
+                json.dumps(
+                    {
+                        "hand_model": A3_HAND_MODEL_V12,
+                        "hand_side": "left",
+                        "start_qpos_rad": [0.0] * 20,
+                    }
+                )
+            )
+            out_dir = root / "should_not_be_written"
+            with self.assertRaises(TactileContractError):
+                run_all20_v12_demo(
+                    fake_meta,
+                    s_wt,
+                    out_dir,
+                    hand_side="left",
+                    obs_modality=MODALITY_WITH_TACTILE,
+                    allow_tactile_scale_adaptation=False,
+                )
+            self.assertFalse(out_dir.exists())
+
+    def test_e2e_live_calibration_gating_stage12_and_stage4_and_cli(self) -> None:
+        """Blocking #2: E2EScrewdrivingOrchestrator & live CLI enforce calibrated_for_hardware=True on BOTH stages."""
+        import sys
+        from unittest.mock import patch
+
+        def _make_stage12_bundle(bdir: Path, *, calibrated: bool, with_mod_meta: bool = True) -> Path:
+            bdir.mkdir(parents=True, exist_ok=True)
+            pdim = REORIENT_PROPRIO_DIM + TACTILE_FEATURE_DIM
+            _write_dummy_actor_npz(bdir / "actor_policy_weights.npz", obs_dim=pdim, act_dim=PH2_ACT_DIM)
+            lo20 = SDK2_SAFE_LOWER_RAD_20.tolist()
+            hi20 = SDK2_SAFE_UPPER_RAD_20.tolist()
+            q0 = np.clip(np.zeros(20, dtype=np.float64), SDK2_SAFE_LOWER_RAD_20, SDK2_SAFE_UPPER_RAD_20).tolist()
+            cfg = {
+                "hand_model": A3_HAND_MODEL_V12,
+                "sdk_version": A3_SDK_VERSION,
+                "hand_side": "left",
+                "screw_direction": "cw_tighten",
+                "obs_modality": MODALITY_WITH_TACTILE,
+                "policy_obs_dim": pdim,
+                "zero_priv_leakage_diff": 0.0,
+                "calibrated_for_hardware": calibrated,
+                "stage1_q_rad": q0,
+                "stage2_q_rad": q0,
+                "urdf_lower_20": lo20,
+                "urdf_upper_20": hi20,
+                "sdk2_lower_20": lo20,
+                "sdk2_upper_20": hi20,
+            }
+            if with_mod_meta:
+                cfg["modality_metadata"] = build_modality_metadata(
+                    MODALITY_WITH_TACTILE,
+                    proprio_obs_dim=REORIENT_PROPRIO_DIM,
+                    hand_side="left",
+                    calibrated_for_hardware=calibrated,
+                )
+            (bdir / "deploy_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+            exp = {
+                "hand_model": A3_HAND_MODEL_V12,
+                "hand_side": "left",
+                "obs_modality": MODALITY_WITH_TACTILE,
+                "policy_obs_dim": pdim,
+                "zero_priv_leakage_diff": 0.0,
+                "numpy_vs_pytorch_max_err": 1.0e-7,
+            }
+            (bdir / "export_manifest.json").write_text(json.dumps(exp, indent=2) + "\n")
+            return bdir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s12_uncal = _make_stage12_bundle(root / "s12_uncal", calibrated=False, with_mod_meta=True)
+            s12_uncal_nometa = _make_stage12_bundle(root / "s12_uncal_nometa", calibrated=False, with_mod_meta=False)
+            s12_cal = _make_stage12_bundle(root / "s12_cal", calibrated=True, with_mod_meta=True)
+            s4_uncal = _make_ph2_bundle(root / "s4_uncal", hand_side="left", modality=MODALITY_WITH_TACTILE, calibrated=False)
+            s4_cal = _make_ph2_bundle(root / "s4_cal", hand_side="left", modality=MODALITY_WITH_TACTILE, calibrated=True)
+
+            # Stage 1-2 uncalibrated (even with calibrated Stage 4) MUST fail closed in live mode!
+            for bad_s12 in (s12_uncal, s12_uncal_nometa):
+                c_s12_bad = default_handoff_contract_dict(
+                    hand_side="left",
+                    obs_modality=MODALITY_WITH_TACTILE,
+                    stage1_2_reorient_bundle=bad_s12,
+                    stage4_drive_bundle=s4_cal,
+                )
+                with self.assertRaises(DeploymentContractError):
+                    E2EScrewdrivingOrchestrator(c_s12_bad, MockDryRunArm(), dry_run=False)
+                # dry_run=True and allow_uncalibrated_tactile=True both succeed for bench testing
+                orch_dry = E2EScrewdrivingOrchestrator(c_s12_bad, MockDryRunArm(), dry_run=True)
+                self.assertTrue(orch_dry.dry_run)
+                orch_opt = E2EScrewdrivingOrchestrator(
+                    c_s12_bad, MockDryRunArm(), dry_run=False, allow_uncalibrated_tactile=True
+                )
+                self.assertTrue(orch_opt.allow_uncalibrated_tactile)
+
+            # Stage 4 uncalibrated (even with calibrated Stage 1-2) MUST fail closed in live mode!
+            c_s4_bad = default_handoff_contract_dict(
+                hand_side="left",
+                obs_modality=MODALITY_WITH_TACTILE,
+                stage1_2_reorient_bundle=s12_cal,
+                stage4_drive_bundle=s4_uncal,
+            )
+            with self.assertRaises(DeploymentContractError):
+                E2EScrewdrivingOrchestrator(c_s4_bad, MockDryRunArm(), dry_run=False)
+            with self.assertRaises(DeploymentContractError):
+                validate_e2e_handoff_contract(c_s4_bad, require_hardware_calibrated=True)
+
+            # Both calibrated succeeds in live mode
+            c_both_cal = default_handoff_contract_dict(
+                hand_side="left",
+                obs_modality=MODALITY_WITH_TACTILE,
+                stage1_2_reorient_bundle=s12_cal,
+                stage4_drive_bundle=s4_cal,
+            )
+            orch_live = E2EScrewdrivingOrchestrator(c_both_cal, MockDryRunArm(), dry_run=False)
+            self.assertFalse(orch_live.dry_run)
+
+            # Live CLI main() rejects uncalibrated contract unless --allow-uncalibrated-tactile is passed
+            c_s12_path = root / "c_s12_bad.json"
+            c_s12_path.write_text(
+                json.dumps(
+                    default_handoff_contract_dict(
+                        hand_side="left",
+                        obs_modality=MODALITY_WITH_TACTILE,
+                        stage1_2_reorient_bundle=s12_uncal,
+                        stage4_drive_bundle=s4_cal,
+                    )
+                )
+            )
+            with patch.object(sys, "argv", ["deploy_real_e2e_chain.py", "--contract-json", str(c_s12_path)]):
+                with self.assertRaises(DeploymentContractError):
+                    e2e_cli_main()
+            with patch.object(
+                sys,
+                "argv",
+                ["deploy_real_e2e_chain.py", "--contract-json", str(c_s12_path), "--allow-uncalibrated-tactile"],
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    e2e_cli_main()
+                self.assertIn("E2E contract validated", str(cm.exception))
+
+    def test_ph2_stage2_checkpoint_validation_mismatch_and_no_leaked_envs(self) -> None:
+        """Blocking #1: PH2 Stage-2 VecNormalize/init_model mismatch fails closed and closes raw_vec cleanly."""
+        try:
+            import gymnasium as gym
+            from stable_baselines3 import PPO
+            from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+            from a32_ph2_screwdriver.train_ph2_ppo import (
+                PH2AsymmetricActorCriticPolicy,
+                load_and_validate_stage2_checkpoint,
+            )
+            from a32_ph2_screwdriver.rl_env_ph2 import obs_dims_for_modality
+        except ImportError:
+            self.skipTest("SB3/PyTorch runtime not installed in this Python env")
+
+        class _TrackCloseEnv(gym.Env):
+            def __init__(self, obs_dim: int, tracker: list[bool]):
+                super().__init__()
+                self.observation_space = gym.spaces.Box(-20.0, 20.0, shape=(obs_dim,), dtype=np.float32)
+                self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(PH2_ACT_DIM,), dtype=np.float32)
+                self._obs_dim = obs_dim
+                self._tracker = tracker
+
+            def reset(self, *, seed=None, options=None):
+                return np.zeros(self._obs_dim, dtype=np.float32), {}
+
+            def step(self, action):
+                return np.zeros(self._obs_dim, dtype=np.float32), 0.0, False, False, {}
+
+            def close(self):
+                self._tracker.append(True)
+
+        p_nt, priv_d, c_nt = obs_dims_for_modality(MODALITY_NO_TACTILE)
+        p_wt, _, c_wt = obs_dims_for_modality(MODALITY_WITH_TACTILE)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nt_vec = VecNormalize(DummyVecEnv([lambda: _TrackCloseEnv(c_nt, [])]))
+            nt_model = PPO(
+                PH2AsymmetricActorCriticPolicy,
+                nt_vec,
+                n_steps=8,
+                batch_size=8,
+                policy_kwargs={"policy_dim": p_nt, "pi_arch": (32, 32), "vf_arch": (32, 32)},
+                device="cpu",
+                seed=7,
+            )
+            nt_model_p = root / "nt_model.zip"
+            nt_vn_p = root / "nt_vecnorm.pkl"
+            nt_model.save(str(nt_model_p))
+            nt_vec.save(str(nt_vn_p))
+            nt_vec.close()
+
+            # 1. Cross-modality mismatch (no_tactile 208D vecnorm loaded into with_tactile 244D run) MUST fail closed
+            closed_flags: list[bool] = []
+            raw_wt = DummyVecEnv([lambda: _TrackCloseEnv(c_wt, closed_flags)])
+            try:
+                with self.assertRaises(ValueError):
+                    load_and_validate_stage2_checkpoint(
+                        raw_wt,
+                        init_model=nt_model_p,
+                        init_vecnorm=nt_vn_p,
+                        policy_obs_dim=p_wt,
+                        priv_obs_dim=priv_d,
+                        critic_obs_dim=c_wt,
+                        lr_fn=lambda _r: 1e-4,
+                        device="cpu",
+                    )
+            finally:
+                raw_wt.close()
+            self.assertEqual(len(closed_flags), 1)
+
+            # 2. Matching modality (no_tactile 208D) succeeds cleanly
+            raw_nt = DummyVecEnv([lambda: _TrackCloseEnv(c_nt, [])])
+            loaded_vec = None
+            try:
+                loaded_vec, loaded_model = load_and_validate_stage2_checkpoint(
+                    raw_nt,
+                    init_model=nt_model_p,
+                    init_vecnorm=nt_vn_p,
+                    policy_obs_dim=p_nt,
+                    priv_obs_dim=priv_d,
+                    critic_obs_dim=c_nt,
+                    lr_fn=lambda _r: 1e-4,
+                    device="cpu",
+                )
+                self.assertEqual(loaded_vec.obs_rms.mean.shape, (c_nt,))
+                self.assertIsInstance(loaded_model.policy, PH2AsymmetricActorCriticPolicy)
+            finally:
+                if loaded_vec is not None:
+                    loaded_vec.close()
+                else:
+                    raw_nt.close()
+
+            # 3. Non-PH2 standard MlpPolicy checkpoint MUST be rejected by policy type check
+            bad_pol_vec = VecNormalize(DummyVecEnv([lambda: _TrackCloseEnv(c_nt, [])]))
+            bad_pol_model = PPO("MlpPolicy", bad_pol_vec, n_steps=8, batch_size=8, device="cpu", seed=9)
+            bad_pol_p = root / "bad_pol.zip"
+            bad_pol_model.save(str(bad_pol_p))
+            bad_pol_vec.close()
+            raw_nt2 = DummyVecEnv([lambda: _TrackCloseEnv(c_nt, [])])
+            try:
+                with self.assertRaises(TypeError):
+                    load_and_validate_stage2_checkpoint(
+                        raw_nt2,
+                        init_model=bad_pol_p,
+                        init_vecnorm=nt_vn_p,
+                        policy_obs_dim=p_nt,
+                        priv_obs_dim=priv_d,
+                        critic_obs_dim=c_nt,
+                        lr_fn=lambda _r: 1e-4,
+                        device="cpu",
+                    )
+            finally:
+                raw_nt2.close()
+
+    def test_reorient_with_tactile_dual_and_2x2_publishing(self) -> None:
+        """Blocking #3: reorient with_tactile publishing passes obs_modality & validates expected_obs_modality."""
+        try:
+            from a32_knob_sim2real.sdk_v2 import update_dual_hand_bundle, validate_dual_hand_bundle
+            from a32_screwdriver_reorient.env_reorient import obs_dims_for_modality as reorient_obs_dims
+            from a32_screwdriver_reorient.train_reorient_ppo import (
+                update_2x2_modality_manifest,
+                validate_2x2_modality_manifest,
+            )
+        except ImportError:
+            self.skipTest("SB3/PyTorch runtime not installed in this Python env")
+
+        pdim_wt, _, _ = reorient_obs_dims(MODALITY_WITH_TACTILE)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / "reorient_wt_left"
+            bdir.mkdir()
+            _write_dummy_actor_npz(bdir / "actor_policy_weights.npz", obs_dim=pdim_wt, act_dim=PH2_ACT_DIM)
+            (bdir / "deploy_config.json").write_text(
+                json.dumps(
+                    {
+                        "hand_model": A3_HAND_MODEL_V12,
+                        "sdk_version": A3_SDK_VERSION,
+                        "hand_side": "left",
+                        "obs_modality": MODALITY_WITH_TACTILE,
+                        "modality": MODALITY_WITH_TACTILE,
+                        "screw_direction": "cw_tighten",
+                        "policy_obs_dim": pdim_wt,
+                        "zero_priv_leakage_diff": 0.0,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+            (bdir / "export_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "hand_model": A3_HAND_MODEL_V12,
+                        "hand_side": "left",
+                        "obs_modality": MODALITY_WITH_TACTILE,
+                        "policy_obs_dim": pdim_wt,
+                        "zero_priv_leakage_diff": 0.0,
+                        "numpy_vs_pytorch_max_err": 1.0e-7,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+
+            # 1. Direct --dual-bundle-root path with obs_modality="with_tactile"
+            droot = root / "dual_wt"
+            update_dual_hand_bundle(
+                droot,
+                side="left",
+                bundle_dir=bdir,
+                hand_model=A3_HAND_MODEL_V12,
+                obs_modality=MODALITY_WITH_TACTILE,
+                screw_direction="cw_tighten",
+                source_run="unit_test_reorient",
+            )
+            dm = validate_dual_hand_bundle(
+                droot,
+                require_both_ready=False,
+                expected_screw_direction="cw_tighten",
+                expected_obs_modality=MODALITY_WITH_TACTILE,
+            )
+            self.assertEqual(dm["obs_modality"], MODALITY_WITH_TACTILE)
+
+            # 2. 2x2 modality manifest publishing + validation enforces expected_obs_modality
+            mroot = root / "matrix_2x2"
+            update_2x2_modality_manifest(
+                mroot,
+                obs_modality=MODALITY_WITH_TACTILE,
+                side="left",
+                bundle_dir=bdir,
+                hand_model=A3_HAND_MODEL_V12,
+                screw_direction="cw_tighten",
+                source_run="unit_test_reorient",
+            )
+            m2 = validate_2x2_modality_manifest(mroot, require_all_four_ready=False)
+            self.assertEqual(m2["modalities"][MODALITY_WITH_TACTILE]["sides"]["left"]["status"], "ready")
+
+            # Tampering sub-manifest obs_modality to no_tactile inside with_tactile/ MUST be rejected!
+            sub_m_path = mroot / MODALITY_WITH_TACTILE / "dual_hand_manifest.json"
+            sub_m = json.loads(sub_m_path.read_text())
+            sub_m["obs_modality"] = MODALITY_NO_TACTILE
+            sub_m_path.write_text(json.dumps(sub_m, indent=2) + "\n")
+            with self.assertRaises(ValueError):
+                validate_2x2_modality_manifest(mroot, require_all_four_ready=False)
 
     def test_ph2_sample_tool_dr_opt_in_flags_default_off_and_active_when_on(self) -> None:
         g_off, p_off = sample_tool_dr(np.random.default_rng(123), 1.0)
@@ -453,6 +849,10 @@ class TestOptInPhysicsDRHooks(unittest.TestCase):
         env = A32KnobSim2RealEnv(meta)
 
         # Default: external push MUST fail closed and opt-in DR hooks MUST remain inactive!
+        env.reset(dr_level=0.0)
+        self.assertFalse(env.dr_info["per_joint_pd_backlash_active"])
+        self.assertFalse(env.dr_info["fingertip_compliance_active"])
+        self.assertFalse(env.dr_info["sticky_thread_active"])
         env.reset(dr_rng=np.random.default_rng(7), dr_level=1.0)
         self.assertFalse(env.dr_info["per_joint_pd_backlash_active"])
         self.assertFalse(env.dr_info["fingertip_compliance_active"])
@@ -513,6 +913,10 @@ class TestOptInPhysicsDRHooks(unittest.TestCase):
         obs1, rew, term, trunc, _ = rl_env.step(np.zeros(20, dtype=np.float32))
         self.assertTrue(np.isfinite(obs1).all())
         self.assertTrue(math.isfinite(rew))
+        # Nit 3: backlash hysteresis MUST keep both _backlash_q and command strictly within SDK2/URDF limits
+        rl_env.sim.step(np.full(20, 99.0, dtype=np.float64))
+        self.assertTrue(np.all(rl_env.sim._backlash_q <= rl_env.sim.sdk_hi20 + 1e-6))
+        self.assertTrue(np.all(rl_env.sim.command <= rl_env.sim.sdk_hi20 + 1e-6))
 
 
 if __name__ == "__main__":
