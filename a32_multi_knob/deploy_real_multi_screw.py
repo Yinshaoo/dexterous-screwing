@@ -29,9 +29,11 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from enum import Enum
+import hashlib
 import json
 import math
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Callable
 
@@ -39,6 +41,7 @@ import numpy as np
 
 from a32_knob_sim2real.sdk_v2 import (
     A3_HAND_MODEL_V12,
+    A3_SDK_INTERFACE_RELEASE,
     A3_SDK_VERSION,
     A32_URDF_JOINT_ORDER,
     RIGHT_HAND_SDK2_LINKAGE_NOTE,
@@ -58,6 +61,7 @@ from a32_knob_sim2real.tactile_proxy import (
     TactileFrame,
     TactileProxyConfig,
     TouchSlotReading,
+    build_modality_metadata,
     decode_sdk2_touch_slots,
     tactile_contract_check,
 )
@@ -69,6 +73,11 @@ from a32_multi_knob.gait_math_v12 import (
     CONTINUOUS_HARD_STALL_ERR_THRESH_RAD,
     CONTROL_DT,
     DEFAULT_4_SCREW_CELLS,
+    FREQ_SPAN_HZ,
+    MAX_FREQ_HZ,
+    MIN_FREQ_HZ,
+    PRIV_OBS_DIM,
+    PROPRIO_OBS_DIM,
     TACTILE_FORCE_SCALE_N,
     TORQUE_PROBE_STALL_ERR_THRESH_RAD,
     VALID_OBS_MODALITIES,
@@ -335,6 +344,173 @@ def resolve_multi_screw_bundle_dir(
     return target
 
 
+def adapt_single_screw_bundle(
+    single_bundle_dir: Path | str,
+    out_dir: Path | str,
+    *,
+    hand_side: str | None = None,
+    obs_modality: str | None = None,
+    ring_little_curled_q8: Sequence[float] | np.ndarray | None = None,
+    source_run: str | None = None,
+) -> Path:
+    """Adapt an already-certified `a32_knob_sim2real` v1.2 bundle into a validated `a32_multi_knob` v1.2 bundle.
+
+    Copies `actor_policy_weights.npz` bit-for-bit untouched (zero retraining, zero weight mutation),
+    enforces all `A3.2_v1.2` + `SDK 2.0.0` + `zero_priv_leakage_diff == 0.0` + `<1e-6` parity gates,
+    preserves exact `a32_knob_sim2real` cadence bounds (`freq_span_hz=1.60`, `max_freq_hz=3.40`) and
+    optionally tucks passive ring/little joints `q[12:20]` for 4x5 neighbor clearance.
+    """
+    src = Path(single_bundle_dir)
+    dst = Path(out_dir)
+    cfg_path = src / "deploy_config.json"
+    npz_path = src / "actor_policy_weights.npz"
+    exp_path = src / "export_manifest.json"
+    if not cfg_path.is_file() or not npz_path.is_file() or not exp_path.is_file():
+        raise BundleMismatchError(
+            f"Incomplete single-screw bundle at {src}: requires deploy_config.json, actor_policy_weights.npz, export_manifest.json"
+        )
+
+    scfg = json.loads(cfg_path.read_text())
+    sexp = json.loads(exp_path.read_text())
+
+    if scfg.get("hand_model") != A3_HAND_MODEL_V12:
+        raise BundleMismatchError(f"Single-screw bundle hand_model={scfg.get('hand_model')!r} != {A3_HAND_MODEL_V12!r}")
+    if scfg.get("sdk_version") != A3_SDK_VERSION:
+        raise BundleMismatchError(f"Single-screw bundle sdk_version={scfg.get('sdk_version')!r} != {A3_SDK_VERSION!r}")
+    if scfg.get("screw_direction", "cw_tighten") != "cw_tighten":
+        raise BundleMismatchError(f"Single-screw bundle screw_direction={scfg.get('screw_direction')!r} != 'cw_tighten'")
+
+    resolved_side = str(scfg.get("hand_side", ""))
+    if resolved_side not in VALID_HAND_SIDES:
+        raise BundleMismatchError(f"Invalid hand_side={resolved_side!r} in single-screw deploy_config.json")
+    if hand_side is not None and hand_side != resolved_side:
+        raise BundleMismatchError(f"Hand side mismatch: requested {hand_side!r}, bundle has {resolved_side!r}")
+
+    resolved_mod = str(scfg.get("obs_modality") or sexp.get("obs_modality") or MODALITY_NO_TACTILE)
+    if resolved_mod not in VALID_OBS_MODALITIES:
+        raise BundleMismatchError(f"Invalid obs_modality={resolved_mod!r} in single-screw bundle")
+    if obs_modality is not None and obs_modality != resolved_mod:
+        raise BundleMismatchError(f"Obs modality mismatch: requested {obs_modality!r}, bundle has {resolved_mod!r}")
+
+    expected_pdim = policy_obs_dim_for_modality(resolved_mod)
+    exp_pdim = sexp.get("policy_obs_dim", -1)
+    if isinstance(exp_pdim, bool) or int(exp_pdim) != expected_pdim:
+        raise BundleMismatchError(f"Single-screw policy_obs_dim={exp_pdim!r} != expected {expected_pdim}")
+
+    leak = sexp.get("zero_priv_leakage_diff")
+    if not _is_finite_non_bool_number(leak) or float(leak) != 0.0:
+        raise BundleMismatchError(f"Single-screw zero_priv_leakage_diff={leak!r} failed strict == 0.0 check")
+    parity = sexp.get("numpy_vs_pytorch_max_err")
+    if not _is_finite_non_bool_number(parity) or float(parity) < 0.0 or float(parity) >= 1e-6:
+        raise BundleMismatchError(f"Single-screw numpy_vs_pytorch_max_err={parity!r} failed strict < 1e-6 check")
+
+    # Validate weight integrity before copying
+    actor = PureNumpyMultiScrewActor(npz_path)
+    if actor.policy_obs_dim != expected_pdim:
+        raise BundleMismatchError(f"Weights policy_obs_dim={actor.policy_obs_dim} != expected {expected_pdim}")
+
+    start_q20 = np.asarray(scfg["start_qpos_rad"], dtype=np.float64).reshape(20).copy()
+    nom_q20 = np.asarray(scfg["nominal_qpos_rad"], dtype=np.float64).reshape(20).copy()
+    urdf_lo20 = np.asarray(scfg["urdf_lower_20"], dtype=np.float64).reshape(20)
+    urdf_hi20 = np.asarray(scfg["urdf_upper_20"], dtype=np.float64).reshape(20)
+    if ring_little_curled_q8 is not None:
+        rl8 = np.asarray(ring_little_curled_q8, dtype=np.float64).reshape(8)
+        if not np.isfinite(rl8).all():
+            raise BundleMismatchError("Non-finite ring_little_curled_q8")
+        start_q20[12:] = rl8
+        nom_q20[12:] = rl8
+    start_q20 = clamp_rad_for_sdk2(start_q20, urdf_lo20=urdf_lo20, urdf_hi20=urdf_hi20)
+    nom_q20 = clamp_rad_for_sdk2(nom_q20, urdf_lo20=urdf_lo20, urdf_hi20=urdf_hi20)
+
+    mod_meta = build_modality_metadata(
+        resolved_mod,
+        proprio_obs_dim=PROPRIO_OBS_DIM,
+        hand_side=resolved_side,
+        calibrated_for_hardware=bool(scfg.get("calibrated_for_hardware", False)),
+    )
+    tactile_contract_check(
+        mod_meta,
+        expected_modality=resolved_mod,
+        actor_obs_dim=expected_pdim,
+        expected_hand_side=resolved_side,
+        require_hardware_calibrated=False,
+    )
+
+    dst.mkdir(parents=True, exist_ok=True)
+    dst_npz = dst / "actor_policy_weights.npz"
+    if src.resolve() != dst.resolve():
+        shutil.copy2(npz_path, dst_npz)
+    src_sha = hashlib.sha256(npz_path.read_bytes()).hexdigest()
+    dst_sha = hashlib.sha256(dst_npz.read_bytes()).hexdigest()
+    if src_sha != dst_sha:
+        raise RuntimeError("Copied actor_policy_weights.npz SHA-256 mismatch!")
+
+    adapted_cfg: dict[str, Any] = {
+        "schema_version": 2,
+        "task": "a32_v12_sequential_multi_screw",
+        "hand_model": A3_HAND_MODEL_V12,
+        "hand_side": resolved_side,
+        "obs_modality": resolved_mod,
+        "sdk_version": A3_SDK_VERSION,
+        "sdk_interface_release": str(scfg.get("sdk_interface_release", A3_SDK_INTERFACE_RELEASE)),
+        "screw_direction": "cw_tighten",
+        "control_hz": float(scfg.get("control_hz", 50.0)),
+        "fixed_wrist_during_tightening": True,
+        "policy_obs_dim": expected_pdim,
+        "critic_obs_dim": expected_pdim + PRIV_OBS_DIM,
+        "act_dim": ACT_DIM,
+        "modality_metadata": mod_meta,
+        "base_freq_hz": float(BASE_FREQ_HZ),
+        "freq_span_hz": 1.60,
+        "min_freq_hz": float(MIN_FREQ_HZ),
+        "max_freq_hz": 3.40,
+        "push_history_on_tick0": False,
+        "start_qpos_rad": start_q20.tolist(),
+        "nominal_qpos_rad": nom_q20.tolist(),
+        "gait_knots_12": list(scfg["gait_knots_12"]),
+        "gait_phase_offsets": list(scfg.get("gait_phase_offsets", [0.0, 1.0 / 3.0, 2.0 / 3.0])),
+        "urdf_lower_20": urdf_lo20.tolist(),
+        "urdf_upper_20": urdf_hi20.tolist(),
+        "policy_lower_12": list(scfg["policy_lower_12"]),
+        "policy_upper_12": list(scfg["policy_upper_12"]),
+        "adapted_from_single_screw_bundle": str(src),
+    }
+    if "hand_position_in_knob_frame_m" in scfg:
+        adapted_cfg["hand_position_in_knob_frame_m"] = list(scfg["hand_position_in_knob_frame_m"])
+    if "hand_quaternion_wxyz" in scfg:
+        adapted_cfg["hand_quaternion_wxyz"] = list(scfg["hand_quaternion_wxyz"])
+    if resolved_side == "right":
+        adapted_cfg["right_hand_linkage_note"] = str(
+            scfg.get("right_hand_linkage_note", RIGHT_HAND_SDK2_LINKAGE_NOTE)
+        )
+    (dst / "deploy_config.json").write_text(json.dumps(adapted_cfg, indent=2) + "\n")
+
+    adapted_exp: dict[str, Any] = {
+        "npz_path": str(dst_npz),
+        "npz_bytes": int(dst_npz.stat().st_size),
+        "npz_sha256": dst_sha,
+        "hand_model": A3_HAND_MODEL_V12,
+        "hand_side": resolved_side,
+        "obs_modality": resolved_mod,
+        "policy_obs_dim": expected_pdim,
+        "critic_obs_dim": expected_pdim + PRIV_OBS_DIM,
+        "act_dim": ACT_DIM,
+        "zero_priv_leakage_diff": float(leak),
+        "numpy_vs_pytorch_max_err": float(parity),
+        "adapted_from_single_screw_bundle": str(src),
+        "source_run": source_run or str(src),
+    }
+    (dst / "export_manifest.json").write_text(json.dumps(adapted_exp, indent=2) + "\n")
+
+    # Self-verify against strict multi-screw bundle validator
+    return resolve_multi_screw_bundle_dir(
+        dst,
+        hand_side=resolved_side,
+        obs_modality=resolved_mod,
+        require_hardware_calibrated=False,
+    )
+
+
 # ==============================================================================
 # Arm-Wrist Positioning / Indexing Handoff Interface (Dry-Run + Real-HW Hook)
 # ==============================================================================
@@ -524,6 +700,11 @@ class RealMultiScrewController:
 
         self.knots12 = np.asarray(self.cfg["gait_knots_12"], dtype=np.float64)
         self.phase_offsets = tuple(float(v) for v in self.cfg.get("gait_phase_offsets", (0.0, 1.0 / 3.0, 2.0 / 3.0)))
+        self.base_freq_hz = float(self.cfg.get("base_freq_hz", BASE_FREQ_HZ))
+        self.freq_span_hz = float(self.cfg.get("freq_span_hz", FREQ_SPAN_HZ))
+        self.min_freq_hz = float(self.cfg.get("min_freq_hz", MIN_FREQ_HZ))
+        self.max_freq_hz = float(self.cfg.get("max_freq_hz", MAX_FREQ_HZ))
+        self.push_history_on_tick0 = bool(self.cfg.get("push_history_on_tick0", True))
         self.q_start20 = np.asarray(self.cfg["start_qpos_rad"], dtype=np.float64)
         self.q_rl_curled8 = self.q_start20[12:].copy()
         self.urdf_lo20 = np.asarray(self.cfg["urdf_lower_20"], dtype=np.float64)
@@ -829,7 +1010,7 @@ class RealMultiScrewController:
                 self.phi,
                 self.freq_hz,
                 tactile_frame=t_frame,
-                push_history=True,
+                push_history=(True if self.push_history_on_tick0 else (self.screw_step > 0)),
             )
             act13 = self.actor(actor_obs).astype(np.float64)
             q_des, self.res12, self.phi, self.freq_hz = compute_residual_target_20(
@@ -844,6 +1025,10 @@ class RealMultiScrewController:
                 step_idx=self.screw_step,
                 dt=self.dt,
                 blend_steps=BLEND_STEPS,
+                base_freq_hz=self.base_freq_hz,
+                freq_span_hz=self.freq_span_hz,
+                min_freq_hz=self.min_freq_hz,
+                max_freq_hz=self.max_freq_hz,
             )
             q_des = self._clamp_target20(q_des)
             dq_max = self.slew_rate * self.dt

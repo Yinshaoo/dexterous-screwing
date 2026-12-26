@@ -219,12 +219,16 @@ def compute_residual_target_20(
     step_idx: int,
     dt: float = CONTROL_DT,
     blend_steps: int = BLEND_STEPS,
+    base_freq_hz: float = BASE_FREQ_HZ,
+    freq_span_hz: float = FREQ_SPAN_HZ,
+    min_freq_hz: float = MIN_FREQ_HZ,
+    max_freq_hz: float = MAX_FREQ_HZ,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Deterministic 13D residual action -> 20D joint target mapping shared by training & real deployment."""
     act = np.clip(np.asarray(action13, dtype=np.float64).reshape(ACT_DIM), -1.0, 1.0)
     if not np.isfinite(act).all():
         raise ValueError("Non-finite action passed to compute_residual_target_20")
-    freq_hz = float(np.clip(BASE_FREQ_HZ + FREQ_SPAN_HZ * act[12], MIN_FREQ_HZ, MAX_FREQ_HZ))
+    freq_hz = float(np.clip(float(base_freq_hz) + float(freq_span_hz) * act[12], float(min_freq_hz), float(max_freq_hz)))
     phi_next = (float(phi) + freq_hz * float(dt)) % 1.0
 
     res_next = (1.0 - RES_ALPHA) * res12_state + RES_ALPHA * (RES_SCALE_RAD * act[:12])

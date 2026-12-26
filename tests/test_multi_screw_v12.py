@@ -60,6 +60,7 @@ from a32_multi_knob.deploy_real_multi_screw import (
     RealMultiScrewController,
     SafetyAbortError,
     SequentialState,
+    adapt_single_screw_bundle,
     resolve_multi_screw_bundle_dir,
     run_dry_run_benchmark,
 )
@@ -501,6 +502,53 @@ print("PARITY_AND_AABB_OK")
                     self.assertTrue(drep["sdk2_strict_clamping_verified"])
                     if side == "right":
                         self.assertEqual(drep["right_hand_linkage_note"], RIGHT_HAND_SDK2_LINKAGE_NOTE)
+
+    def test_adapt_certified_single_screw_bundle_for_20_screw_reuse(self) -> None:
+        """Certified single-screw v1.2 bundles adapt bit-for-bit into multi-screw SDK 2.0.0 controllers."""
+        single_root = DEFAULT_DATA_ROOT / "platform-migration" / "a32-knob-sim2real-v12"
+        cases = [
+            ("left", single_root / "ppo-polish-left-v12" / "deploy_bundle"),
+            ("right", single_root / "ppo-polish-right-v12" / "final_deploy_bundle"),
+        ]
+        available = [(s, p) for s, p in cases if (p / "actor_policy_weights.npz").is_file()]
+        if not available:
+            self.skipTest("Certified single-screw v1.2 bundles not present on this host")
+
+        with tempfile.TemporaryDirectory(prefix="test_adapt_single_") as td:
+            tmp_root = Path(td)
+            tucked_rl8 = np.array([1.15, 0.0, 1.45, 1.10, 1.20, 0.0, 1.45, 1.10], dtype=np.float64)
+            for side, src_dir in available:
+                out_dir = tmp_root / f"adapted_{side}"
+                resolved = adapt_single_screw_bundle(
+                    src_dir,
+                    out_dir,
+                    hand_side=side,
+                    obs_modality=MODALITY_NO_TACTILE,
+                    ring_little_curled_q8=tucked_rl8,
+                )
+                self.assertEqual(resolved, out_dir)
+                # Weights copied bit-for-bit untouched
+                self.assertEqual(
+                    (src_dir / "actor_policy_weights.npz").read_bytes(),
+                    (out_dir / "actor_policy_weights.npz").read_bytes(),
+                )
+                cfg = json.loads((out_dir / "deploy_config.json").read_text())
+                self.assertAlmostEqual(float(cfg["freq_span_hz"]), 1.60, places=6)
+                self.assertAlmostEqual(float(cfg["max_freq_hz"]), 3.40, places=6)
+                self.assertFalse(bool(cfg["push_history_on_tick0"]))
+                np.testing.assert_allclose(cfg["start_qpos_rad"][12:], tucked_rl8, atol=1e-6)
+
+                # Chirality mismatch MUST be rejected
+                wrong_side = "right" if side == "left" else "left"
+                with self.assertRaises(BundleMismatchError):
+                    adapt_single_screw_bundle(src_dir, tmp_root / f"wrong_{side}", hand_side=wrong_side)
+
+                # Dry-run across all 20 sequential screws with SDK 2.0.0 strict clamping
+                drep = run_dry_run_benchmark(
+                    out_dir, hand_side=side, obs_modality=MODALITY_NO_TACTILE, n_screws=20, stall_after_steps=65,
+                )
+                self.assertEqual(drep["screws_completed"], 20)
+                self.assertTrue(drep["sdk2_strict_clamping_verified"])
 
 
 if __name__ == "__main__":

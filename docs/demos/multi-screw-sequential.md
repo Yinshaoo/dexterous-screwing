@@ -68,28 +68,59 @@ All verification was executed strictly on CPU (`CUDA_VISIBLE_DEVICES=""`, `0` GP
 
 ---
 
-## 4. Post-Review CPU Training & Deployment Commands
+## 4. Mandatory Proven Recipe: Reuse Certified Single-Screw `v1.2` Policy (Do NOT Retrain From Scratch!)
 
-> **Cluster Compute Rule**: Because Newton/MuJoCo CPU rollouts dominate runtime and the Asymmetric PPO policy is a compact `256×256` MLP, training scripts default strictly to **`--gres=none`** and **`--device cpu`** so no A100 GPU sits idle.
-> **Right-Hand SDK 2.0.0 Hardware Note**: Per A3.2 developer documentation, SDK `2.0.0`'s built-in linear linkage table uses left-hand mechanism parameters; verify right-hand slot/linkage calibration against device delivery configuration and pass `acknowledge_right_hand_linkage=True` before energizing physical right-hand hardware.
+> **CRITICAL GUARDRAIL FOR FUTURE MIGRATIONS**:
+> **NEVER retrain sequential multi-screw screwing policies from scratch.**
+> The single-screw (`a32_knob_sim2real`) and multi-screw (`a32_multi_knob`) `A3.2_v1.2` stacks share the exact `197D` pure-proprioception observation (`no_tactile`), `13D` residual action, `A3.2_v1.2` kinematics, `SDK 2.0.0` limits, knob geometry (`25 mm` 6-lobe, `1.0 mm` pitch), and compliant PD physics (`kp=3.5, kd=0.14, effort=0.34 Nm, slew=5.0 rad/s`).
+> Retraining `a32_multi_knob` from scratch wastes hours and is vulnerable to contact-avoidance collapse; instead, **always reuse the already-certified fixed-wrist single-screw `v1.2` policy** paired with:
+> 1. **Bit-exact bundle adaptation** (`adapt_single_screw_bundle` in [`deploy_real_multi_screw.py`](../../a32_multi_knob/deploy_real_multi_screw.py)): copies `actor_policy_weights.npz` untouched (`0.0` privilege leakage, `< 1e-6` NumPy/PyTorch parity), preserves `a32_knob_sim2real` cadence bounds (`freq_span_hz=1.60`, `max_freq_hz=3.40`, `push_history_on_tick0=False`), and tucks passive ring/little joints (`q[12:20]`) for 4×5 neighbor clearance.
+> 2. **Locked wrist during screwing** (`arm_target_xyz=None`, `0.0°` wrist yaw).
+> 3. **Bounded quintic Cartesian arm-flange hops** (`plan_bounded_quintic_transit`: cosine `SAFE_RELEASE` -> lift `+45 mm` -> XY glide `<= 0.25 m/s` -> lower `<= 0.10 m/s`) across all 20 screws (`ALL_20_SCREW_CELLS`).
 
-Launch full 2×2 CPU training (`--gres=none`, isolated candidate bundle by default) after re-review approval:
+### 4.1 Verified Zero-Shot 20/20 Sequential Results (`run_all20_v12.py`, 0 GPUs, Pure CPU)
+
+| Metric | `A3.2_v1.2` Left (`ppo-polish-left-v12`) | `A3.2_v1.2` Right (`ppo-polish-right-v12`) |
+| :--- | :---: | :---: |
+| Knobs completed (`>= 9.0` turns/knob) | **20 / 20** (`180.274` total turns) | **20 / 20** (`180.224` total turns) |
+| Mean / Min screwing RPM | **53.02 RPM** (`50.56–57.90`) | **45.74 RPM** (`45.32–46.34`) |
+| `<= 4.0 N` force compliance (mean / min / P90) | **97.11%** / 95.89% / `2.032 N` | **96.42%** / 95.24% / `2.755 N` |
+| Max board collision force (all 20 knobs + 19 hops) | **0.000 N** | **0.000 N** |
+| Max neighbor collision force (screwing + hops) | **0.000 N** | **0.000 N** |
+| `SDK 2.0.0` rotary limit violations | **0** (`6,399` audited frames) | **0** (`7,204` audited frames) |
+| Zero privilege leakage / NumPy parity error | `0.0` / `1.19e-7` | `0.0` / `3.58e-7` |
+| Bit-exact open-loop replay (`max_qpos_err` / `max_turns_err`) | **PASS** (`0.0` / `0.0`, `12,795` steps) | **PASS** (`0.0` / `0.0`, `14,404` steps) |
+
+### 4.2 Exact 0-GPU Reproduction Commands
 
 ```bash
-for SIDE in left right; do
-  for MOD in no_tactile with_tactile; do
-    sbatch --export=ALL,HAND_SIDE=${SIDE},OBS_MODALITY=${MOD} a32_multi_knob/run_train_cpu.sbatch
-  done
-done
+# 1. Build 20-knob (4x5) A3.2_v1.2 scene (left or right, 0 GPUs, ~5 s)
+python3 -m a32_multi_knob.scene_multi_v12 --hand-side left --all20
+
+# 2. Run unbroken 20/20 sequential rollout + bit-exact open-loop replay reusing certified single-screw v1.2 bundle
+python3 -m a32_multi_knob.run_all20_v12 \
+  --hand-side left \
+  --bundle "${DATA_ROOT}/platform-migration/a32-knob-sim2real-v12/ppo-polish-left-v12/deploy_bundle" \
+  --out-dir "${DATA_ROOT}/platform-migration/a32-multi-knob-v12/demo-all20-left-v12" \
+  --goal-turns 9.0
+
+# 3. Render 1.0x dual-view 1280x720@25fps H.264 (yuv420p) demo MP4 on CPU OSMesa
+MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa LIBGL_ALWAYS_SOFTWARE=1 \
+python3 -m a32_multi_knob.render_all20_v12_video \
+  --trace-dir "${DATA_ROOT}/platform-migration/a32-multi-knob-v12/demo-all20-left-v12" \
+  --out-mp4 "${DATA_ROOT}/platform-migration/latest-videos/00_a32_multi_knob_v12_left_all20_1x.mp4" \
+  --workers 8
 ```
 
-Standalone SDK `2.0.0` dry-run verification on any exported 2×2 bundle:
+Standalone SDK `2.0.0` dry-run verification on any adapted 20-screw bundle:
 
 ```bash
 python3 -m a32_multi_knob.deploy_real_multi_screw \
-  --bundle "${DATA_ROOT}/platform-migration/a32-multi-knob-v12/smoke_2x2_cpu_verified" \
+  --bundle "${DATA_ROOT}/platform-migration/a32-multi-knob-v12/demo-all20-left-v12/adapted_bundle" \
   --hand-side left \
   --obs-modality no_tactile \
   --dry-run \
-  --n-screws 4
+  --n-screws 20
 ```
+
+> **Right-Hand SDK 2.0.0 Hardware Note**: Per A3.2 developer documentation, SDK `2.0.0`'s built-in linear linkage table uses left-hand mechanism parameters; verify right-hand slot/linkage calibration against device delivery configuration and pass `acknowledge_right_hand_linkage=True` before energizing physical right-hand hardware.
