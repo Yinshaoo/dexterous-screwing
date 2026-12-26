@@ -4,7 +4,7 @@ This specification documents:
 1. The exact gap audit of the legacy `a32_ph2_screwdriver/` stack (`1204` / `robot_sim`),
 2. The upgraded real-robot-ready **`A3.2_v1.2` + `SDK 2.0.0` + 2×2 matrix** (`left`/`right` × `no_tactile`/`with_tactile`) scene, multi-size screwdriver domain randomization, and Asymmetric PPO stack,
 3. The full real-robot **End-to-End Chain** (`Pick up flat screwdriver -> In-hand reorient -> Screw-in-slot engage -> Twist/drive screw -> Safe release`) and its versioned handoff contract JSON,
-4. CPU verification results and post-review GPU training launch commands.
+4. CPU verification results and post-review CPU-only (`--gres=none`) training launch commands.
 
 ---
 
@@ -19,7 +19,7 @@ Auditing the pre-migration `a32_ph2_screwdriver/` implementation against real-ro
 | 3 | **Missing `SDK 2.0.0` bounds & chirality guard** | `env_ph2.py`, `residual_worker.py` | Allowed URDF `ThumbRoll` up to `130°` (SDK 2.0.0 rejects whole frame > `119.748°`) and `ThumbFlex` up to `100°` (SDK 2.0.0 cap `99.695°`); no chirality guard or right-hand linkage check. | Enforces `clamp_rad_for_sdk2` + `rad_to_sdk2_deg(strict=True)` on every tick + `update_dual_hand_bundle` chirality guard + right-hand linkage check. |
 | 4 | **Wrist coupling & privileged `screw_z` leakage** | `scene_ph2.py`, `residual_worker.py` | 5-DoF virtual wrist drove `wz = row["screw_depth_m"] - 0.0005` (reading privileged `screw_depth_m`!) and fed `wz`/`dwz` directly into Actor obs. | 100% **fixed wrist (`nu == 20`)** during driving; zero virtual wrist joints, zero `wrist_yaw`, zero `screw_z` leakage! |
 | 5 | **Ground-truth tactile oracle & no `no_tactile` mode** | `residual_worker.py` | Fed ground-truth MuJoCo 3-axis palm-frame fingertip forces (`15D`) + normal loads (`6D`) straight into Actor; no pure-proprioception policy and no `kFunTouchData 0x04` calibration DR. | Dual modality via shared [`a32_knob_sim2real/tactile_proxy.py`](../../a32_knob_sim2real/tactile_proxy.py): `no_tactile` (`152D` 100% pure proprioception) AND `with_tactile` (`188D` = `152D` + `36D` 6-slot `kFunTouchData 0x04` proxy with heavy DR). |
-| 6 | **Non-`<= 4.0 N` hardware-unsafe actuation** | `scene_ph2.py`, `residual_worker.py` | `kp=6.0`, `kd=0.25`, `effort=0.60 Nm`, over-force abort at `80 N / 120 N` (20–30× over `4.0 N` ceiling). | Compliant hardware-safe default (`kp=3.0`, `kd=0.14`, `effort=0.32 Nm`), `<= 4.0 N` barrier + sustained over-force abort (`> 4.0 N` for `>= 0.20 s`, hard abort `> 12.0 N`). |
+| 6 | **Non-`<= 4.0 N` hardware-unsafe actuation** | `scene_ph2.py`, `residual_worker.py` | `kp=6.0`, `kd=0.25`, `effort=0.60 Nm`, over-force abort at `80 N / 120 N` (20–30× over `4.0 N` ceiling). | Compliant hardware-safe default (`kp=3.0`, `kd=0.14`, `effort=0.32 Nm`), `<= 4.0 N` barrier + sustained over-force abort (`> 4.0 N` for `>= 0.36 s`, physics-blowup abort `> 28.0 N`). |
 | 7 | **Zero screwdriver geometry DR** | `scene_ph2.py`, `residual_worker.py` | Single fixed CAD handle/shaft geometry; cannot generalize to real workshop screwdrivers of different sizes. | Runtime continuous multi-size DR (handle diam/len, shaft diam/len, mass, CoM, separate handle/shaft friction, PD `±25%`, latency) + blind OOD `small`/`nominal`/`large` eval buckets. |
 | 8 | **Symmetric PPO & subprocess hygiene gaps** | `train_residual_ppo.py` | No Asymmetric Critic, no `0.0` leakage proof, no pure-NumPy export (`< 1e-6`), no code snapshot, `DEVNULL` / `PIPE` worker stderr handling. | Asymmetric PPO (`PH2AsymmetricActorCriticPolicy`), `0.0` leakage check, `< 1e-6` pure-NumPy export, persistent worker stderr log files, immutable `code_snapshot/`. |
 | 9 | **No real-robot deployers or E2E chain** | `a32_ph2_screwdriver/` | No standalone SDK 2.0.0 deployer and no Stage 1–4 end-to-end orchestrator connecting pickup/reorient to slot engage and driving. | Added zero-PyTorch [`deploy_real_screwdriver.py`](../../a32_ph2_screwdriver/deploy_real_screwdriver.py) and [`deploy_real_e2e_chain.py`](../../a32_ph2_screwdriver/deploy_real_e2e_chain.py) with versioned handoff contract JSON. |
@@ -66,6 +66,14 @@ Every single-hand PH2 driving policy is trained and retained across the full **2
 
 ---
 
+## 3.5 Proven Two-Stage Closed-Loop Reference -> Residual RL Recipe (`run_v3_robust` Paradigm)
+
+To prevent from-scratch zero-contact RL collapse, `a32_ph2_screwdriver` strictly follows the proven two-stage paradigm from legacy `run_v3_robust` adapted natively to fixed-wrist `A3.2_v1.2` + `SDK 2.0.0`:
+1. **Closed-loop periodic reference (`cyclic_gait.py`)**: Fit symmetric left/right `A3.2_v1.2` overhead grasps (`palm_link` rigid offset `[-13.525, -4.010, +3.999] mm` from legacy `1204`; XZ-mirror for `right`), run `CylindricalGaitController` with chiral-safe CW reset ordering (`left`: `ring -> middle -> index -> thumb`; `right`: `index -> middle -> ring -> thumb`), average clean steady-state 79-step cycles into `reference_cycle.npz`, and require open-loop (`a_res = 0`) verification (`net_turns >= 0.40`, `cam_out = False`, `0` SDK 2.0.0 violations) before RL starts.
+2. **Zero-init Residual Asymmetric PPO (`rl_env_ph2.py`, `train_ph2_ppo.py`)**: Command `q_des = clamp_rad_for_sdk2(q_ref(step) + blend_alpha * res20)` with zero-initialized `action_net` (`log_std_init = -1.75`, `res_max = 0.35 rad`, `alpha = 0.65`), 20-step cosine seating blend from zero-penetration `q_init` (seating excluded from progress & contact-loss abort), `STEP_COST = 0.025` (hover still net-negative while 600-step timeout `-14.0` strictly beats early abort `-25.0`), turn-gated OOD `score_ood_eval` (0-turn policies cannot score `+10.0`), and progressive DR (`0.0 -> 0.35 -> 0.70 -> 1.00`) on CPU-only `--gres=none`.
+
+---
+
 ## 4. Full Real-Robot End-to-End Chain (`deploy_real_e2e_chain.py`)
 
 ```mermaid
@@ -93,7 +101,7 @@ flowchart LR
 All physics contract checks, negative controls, multi-size zero-penetration checks, reward-hacking immunity tests, 2×2 CPU smokes, and standalone + E2E dry-runs pass under [`tests/test_ph2_screwdriver_v12.py`](../../tests/test_ph2_screwdriver_v12.py):
 
 - **Scene & Negative Controls (`left` & `right`)**: `24` hulls/hand, `palm_link`, `nu = 20`, `active_welds = 0`, `hand_gravcomp = 1.0`, `tool_gravcomp = 0.0`, `0/50` knuckle false hits on both hands; multi-size extremes (`small`, `nominal`, `large`, `0.75×` min, `1.30×/1.35×` max) all `> +0.43 mm` hand-tool clearance & `> +2.38 mm` inter-finger clearance; bit-contact-disabled negative control gives `< 1e-4` screw turns while tool spins freely; open-hand lateral nudge triggers `cam_out_detected = True` with `bit_slot_contacts = 0`.
-- **Measured CPU Training Throughput (`--device cpu`, `n_envs=4`, `dr_level=1.0`, 0 GPUs)**: `no_tactile` (`152D/208D`) = **`64.9 sps`** (`1.49e-8` parity), `with_tactile` (`188D/244D`) = **`60.9 sps`** (`1.77e-8` parity) — scaling to `~300+ sps` at `n_envs=20` in `run_v12_train_cpu.sbatch` without occupying any GPU.
+- **Measured CPU Training Throughput (`--device cpu`, 0 GPUs)**: `12` envs (`14` CPUs/cell, 4 cells parallel = `56` CPUs) achieves **`123–150 sps/cell`** (`800k` steps in `~85–105 min` wall-clock in parallel) with `0.0` leakage and `< 1e-6` pure-NumPy parity without occupying any GPU.
 - **2×2 CPU Smoke & Dry-Run Latency Benchmarks**:
 
 | Cell (`hand_side × obs_modality`) | Actor / Critic Dim | Leakage Diff | NumPy vs PyTorch Max Err | Standalone Dry-Run Mean / p99 | E2E Chain Dry-Run Mean / p99 | E2E Final State |

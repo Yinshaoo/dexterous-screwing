@@ -97,6 +97,26 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _atomic_copy_file(src: Path, dst: Path) -> str:
+    """Atomically copy `src` to `dst` via temp file + fsync + os.replace and return SHA-256 hex digest."""
+    import hashlib
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.resolve() != dst.resolve():
+        fd, tmp = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+        try:
+            with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+                shutil.copyfileobj(in_fh, out_fh)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+            os.replace(tmp, dst)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+    return hashlib.sha256(dst.read_bytes()).hexdigest()
+
+
 def _require_finite_float(val: Any, name: str) -> float:
     if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
         raise ValueError(f"{name} must be a non-bool finite float, got {val!r}")
@@ -397,6 +417,23 @@ def write_ph2_deploy_config(
     }
     if ood_eval is not None:
         cfg["ood_eval_summary"] = ood_eval
+    ref_npz_raw = scene_meta.get("reference_cycle_npz")
+    if ref_npz_raw is not None:
+        ref_src = Path(ref_npz_raw)
+        if not ref_src.is_file():
+            raise FileNotFoundError(f"scene_meta declares reference_cycle_npz={ref_src}, but file does not exist")
+        dst_ref = out_dir / "reference_cycle.npz"
+        ref_sha = _atomic_copy_file(ref_src, dst_ref)
+        cfg["reference_cycle_file"] = "reference_cycle.npz"
+        cfg["reference_cycle_sha256"] = ref_sha
+        with np.load(dst_ref, allow_pickle=False) as rz:
+            cfg["reference_cycle_steps"] = int(len(rz["cycle_cmds"]))
+            cfg["base_freq_hz"] = round(1.0 / (max(1, len(rz["cycle_cmds"])) * CONTROL_DT), 4)
+        ref_meta_src = ref_src.parent / "reference_meta.json"
+        if ref_meta_src.is_file():
+            dst_meta = out_dir / "reference_meta.json"
+            cfg["reference_meta_file"] = "reference_meta.json"
+            cfg["reference_meta_sha256"] = _atomic_copy_file(ref_meta_src, dst_meta)
     if hand_side == "right":
         cfg["right_hand_linkage_note"] = RIGHT_HAND_SDK2_LINKAGE_NOTE
     p = out_dir / "deploy_config.json"
@@ -405,7 +442,7 @@ def write_ph2_deploy_config(
 
 
 def score_ood_eval(ood_eval: dict[str, Any]) -> dict[str, float]:
-    """Compute scalar qualification summary across blind OOD `small`/`nominal`/`large` buckets."""
+    """Compute turn-gated scalar qualification summary across blind OOD `small`/`nominal`/`large` buckets."""
     required = ("small", "nominal", "large")
     missing = [b for b in required if b not in ood_eval]
     if missing:
@@ -415,15 +452,24 @@ def score_ood_eval(ood_eval: dict[str, Any]) -> dict[str, float]:
     forces = [_require_finite_float(ood_eval[b]["max_finger_force_n"], f"{b}.max_finger_force_n") for b in required]
     pct4 = [_require_finite_float(ood_eval[b]["mean_pct_le_4n"], f"{b}.mean_pct_le_4n") for b in required]
     rets = [_require_finite_float(ood_eval[b]["mean_return"], f"{b}.mean_return") for b in required]
+    mean_turns = float(np.mean(turns))
+    min_turns = float(np.min(turns))
+    # Turn-gate gentle-force bonus, cap excess-force penalty, and penalize near-zero-turn collapse so a
+    # 0-turn policy (-40.0) can NEVER outscore a genuinely turning policy with transient force spikes!
+    turn_gate = min(1.0, max(0.0, mean_turns) / 0.25)
+    zero_turn_pen = 40.0 * max(0.0, 1.0 - max(0.0, mean_turns) / 0.10)
+    force_pen = 1.5 * min(8.0, max(0.0, float(np.max(forces)) - 4.0))
     composite = float(
-        10.0 * float(np.mean(turns))
+        20.0 * mean_turns
+        + 10.0 * min_turns
         + 25.0 * float(np.mean(succs))
-        + 0.1 * float(np.mean(pct4))
-        - 2.0 * max(0.0, float(np.max(forces)) - 4.0)
+        + 0.1 * float(np.mean(pct4)) * turn_gate
+        - force_pen
+        - zero_turn_pen
     )
     return {
-        "mean_ood_turns": round(float(np.mean(turns)), 4),
-        "min_ood_turns": round(float(np.min(turns)), 4),
+        "mean_ood_turns": round(mean_turns, 4),
+        "min_ood_turns": round(min_turns, 4),
         "mean_ood_success": round(float(np.mean(succs)), 4),
         "max_ood_force_n": round(float(np.max(forces)), 3),
         "min_ood_pct_le_4n": round(float(np.min(pct4)), 2),
@@ -500,6 +546,7 @@ def update_2x2_matrix_bundle(
         bundle_dir=bundle_dir,
         hand_model=A3_HAND_MODEL_V12,
         screw_direction="cw_tighten",
+        obs_modality=mod,
         source_run=source_run,
     )
     lock_path = root / ".matrix_2x2.lock"
@@ -1185,12 +1232,16 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
                 "policy_dim": policy_obs_dim,
                 "pi_arch": (256, 256),
                 "vf_arch": (256, 256),
-                "log_std_init": -1.5,
+                "log_std_init": -1.75,
             },
             device=args.device,
             seed=args.seed,
             verbose=1,
         )
+        # Zero-initialize action_net so Step-0 starts strictly on the verified closed-loop reference trajectory (run_v3_robust recipe!).
+        with torch.no_grad():
+            model.policy.action_net.weight.zero_()
+            model.policy.action_net.bias.zero_()
         sb3_logger = configure(str(out / "sb3_logs"), ["stdout", "csv"])
         model.set_logger(sb3_logger)
         dr_cb = DRCurriculumCallback(raw_vec, stages, args.total_timesteps)
@@ -1339,7 +1390,7 @@ def main() -> None:
     p.add_argument("--n-epochs", type=int, default=8)
     p.add_argument("--lr-start", type=float, default=3e-4)
     p.add_argument("--lr-end", type=float, default=3e-5)
-    p.add_argument("--dr-stages", type=str, default="0.0:0.25,0.20:0.65,0.50:1.00")
+    p.add_argument("--dr-stages", type=str, default="0.0:0.0,0.15:0.35,0.40:0.70,0.70:1.00")
     # Default CPU per hard cluster rule: small-MLP PPO with CPU MuJoCo rollouts must not occupy GPUs!
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--seed", type=int, default=2026)

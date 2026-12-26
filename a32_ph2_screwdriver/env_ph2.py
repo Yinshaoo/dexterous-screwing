@@ -529,10 +529,11 @@ class A32PH2ScrewdriverEnv:
             m.actuator_biasprm[ai, 2] = -kd_eff
             m.actuator_forcerange[ai] = self.nom_act_forcerange[ai] * float(effort_scale)
 
-        # 6. Align fixed palm mount Z to scaled handle waist center + random mounting perturbation (Actor is blind!).
-        #    Updates Newton `joint_X_p` AND MuJoCo `body_pos` + `mocap_pos` so `palm_link` ACTUALLY moves in SolverMuJoCo!
+        # 6. Align fixed palm mount Z to scaled handle waist center + modest radial X tracking across sizes
+        #    + random mounting perturbation (Actor is blind!).
+        #    Updates Newton `joint_X_p` AND MuJoCo `body_pos` + `mocap_pos` so `palm_link` ACTUALLY moves!
         dz_handle = float(geom_spec.handle_center_z_m - self.nom_handle_center_z)
-        extra_diam_r = max(0.0, (float(geom_spec.handle_diam_scale) - 1.0) * 0.0185)
+        extra_diam_r = float(np.clip((float(geom_spec.handle_diam_scale) - 1.0) * 0.014, -0.0045, 0.0060))
         palm_pos = self.nom_palm_world_pos.copy()
         palm_pos[0] += extra_diam_r + float(mount_offset_xyz_m[0])
         palm_pos[1] += float(mount_offset_xyz_m[1])
