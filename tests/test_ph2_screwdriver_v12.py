@@ -82,6 +82,7 @@ from a32_ph2_screwdriver.rl_env_ph2 import (
     SUSTAINED_OVER_FORCE_STEPS,
     compute_sdk2_ph2_target_20,
     obs_dims_for_modality,
+    sample_tool_dr,
 )
 from a32_ph2_screwdriver.train_ph2_ppo import (
     BinaryPH2Client,
@@ -894,6 +895,125 @@ print(json.dumps(out))
                     clone_ref_bundle("ref_oob", cfg_patch={"reference_cycle_sha256": None}, npz_patch={"cycle_cmds": bad_oob}),
                     hand_side="left", obs_modality=MODALITY_NO_TACTILE,
                 )
+
+    def test_stage3_right_large_symmetry_gentle_force_and_large_tail_flags(self) -> None:
+        """Stage-3 regressions: right-large clearance symmetry + seating spike reduction, gentle-force shaping & large-tail DR."""
+        # 1. Right-hand large symmetric clearances & reduced seating spike (with left backward compatible)
+        code = r"""
+import json, tempfile, numpy as np
+from pathlib import Path
+from a32_ph2_screwdriver.scene_ph2 import build_and_save_v12_scene
+from a32_ph2_screwdriver.cyclic_gait import build_and_verify_v12_reference
+from a32_ph2_screwdriver.rl_env_ph2 import A32PH2RLEnv
+
+out = {}
+with tempfile.TemporaryDirectory() as td:
+    sdir = Path(td) / "scene_right"
+    _, mp, _ = build_and_save_v12_scene(sdir, hand_side="right")
+    build_and_verify_v12_reference(mp, num_cycles=3, verify_seconds=6.0)
+    env = A32PH2RLEnv(mp, obs_modality="no_tactile", episode_seconds=2.0, dr_level=1.0, eval_bucket="large")
+    env.reset(seed=7000, dr_level=1.0, eval_bucket="large")
+    d4 = [round(env.sim.min_finger_tool_distance(fi) * 1000.0, 3) for fi in range(4)]
+    min_hh = round(env.sim.min_hand_tool_distance() * 1000.0, 3)
+    min_self = round(env.sim.min_interfinger_distance() * 1000.0, 3)
+    seat_pk = np.zeros(5)
+    for k in range(20):
+        env.step(np.zeros(20, dtype=np.float32))
+        seat_pk = np.maximum(seat_pk, np.asarray(env._last_raw["peak_finger_forces_n"], dtype=np.float64))
+    out = {
+        "d4_mm": d4,
+        "spread_mm": round(float(max(d4) - min(d4)), 3),
+        "min_hh_mm": min_hh,
+        "min_self_mm": min_self,
+        "seat_peak_n": [round(float(x), 3) for x in seat_pk],
+        "seat_max_n": round(float(np.max(seat_pk)), 3),
+    }
+print(json.dumps(out))
+"""
+        rep = _run_worker_python(code)
+        self.assertGreater(rep["min_hh_mm"], 0.0)
+        self.assertGreater(rep["min_self_mm"], 0.0)
+        self.assertLess(rep["spread_mm"], 2.0, f"Right-large 4-finger clearance still asymmetric: {rep}")
+        self.assertGreater(rep["seat_peak_n"][1], 0.5, f"Right-large index still failed to seat concurrently: {rep}")
+        self.assertLess(rep["seat_max_n"], 10.0, f"Right-large seating spike still >= 10N: {rep}")
+
+        # 2. Gentle-force shaping: gentle turning >> harsh turning >> hovering >> early abort (no suicide trap!)
+        z_act = np.zeros(ACT_DIM, dtype=np.float64)
+        gentle_f = np.array([2.2, 2.0, 1.9, 1.8, 0.0], dtype=np.float64)
+        harsh_f = np.array([14.0, 12.0, 2.0, 2.0, 0.0], dtype=np.float64)
+
+        def _run_synthetic_ep(gfs: float, forces: np.ndarray, turn_per_step: float, n_steps: int) -> float:
+            rt = PH2RewardTracker(gentle_force_shaping_scale=gfs)
+            rt.reset(init_screw_turns=0.0)
+            tot = 0.0
+            for k in range(n_steps):
+                r, term, _, _ = rt.compute(
+                    screw_turns=turn_per_step * (k + 1),
+                    supported_forward_turns=turn_per_step,
+                    hand_tool_contacts=4,
+                    bit_slot_contacts=4,
+                    peak_finger_forces_n=forces,
+                    tool_tilt_deg=1.5,
+                    tip_xy_err_mm=0.2,
+                    tip_z_lift_mm=0.1,
+                    cam_out_detected=False,
+                    thumb_opp_cos=-0.85,
+                    act20=z_act,
+                    prev_act20=z_act,
+                    prev_prev_act20=z_act,
+                    all_finite=True,
+                    is_last_step=(k == n_steps - 1),
+                    remaining_frac=max(0.0, 1.0 - (k + 1) / float(n_steps)),
+                )
+                tot += r
+                if term:
+                    break
+            return tot
+
+        ret_gentle = _run_synthetic_ep(1.0, gentle_f, 0.02, 100)
+        ret_harsh_brief = _run_synthetic_ep(1.0, harsh_f, 0.14, 15)  # completes 2.0t before 18-step sustained abort
+        ret_hover = _run_synthetic_ep(1.0, gentle_f, 0.0, 600)
+        self.assertGreater(ret_gentle, ret_harsh_brief + 30.0)
+        self.assertGreater(ret_harsh_brief, 0.0)
+        self.assertLess(ret_hover, -10.0)
+        self.assertGreater(ret_hover, -25.0)  # full timeout beats early suicide (-25.0)!
+
+        # score_ood_eval prefers 7N over 25N at identical turns while keeping 0-turn strongly negative
+        hi_f = {b: {"episodes": 4, "mean_return": 100.0, "mean_best_turns": 1.8, "max_finger_force_n": 25.0, "mean_pct_le_4n": 75.0, "success_rate": 0.75} for b in ("small", "nominal", "large")}
+        lo_f = {b: {"episodes": 4, "mean_return": 100.0, "mean_best_turns": 1.8, "max_finger_force_n": 7.0, "mean_pct_le_4n": 95.0, "success_rate": 0.75} for b in ("small", "nominal", "large")}
+        self.assertGreater(score_ood_eval(lo_f)["composite_score"], score_ood_eval(hi_f)["composite_score"] + 15.0)
+
+        # Fail-closed validation on invalid Stage-3 flags
+        for bad_gfs in (-0.1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                PH2RewardTracker(gentle_force_shaping_scale=bad_gfs)
+        for bad_ltp in (-0.1, 0.85, float("nan")):
+            with self.assertRaises(ValueError):
+                sample_tool_dr(np.random.default_rng(1), 1.0, large_tail_prob=bad_ltp)
+
+        # 3. Large-tail oversampling: 0.0 preserves RNG; 0.30 oversamples >=1.18x tail; fixed buckets unaffected
+        g_base, p_base = sample_tool_dr(np.random.default_rng(123), 1.0, large_tail_prob=0.0)
+        g_zero, p_zero = sample_tool_dr(np.random.default_rng(123), 1.0)
+        self.assertEqual(g_base, g_zero)
+        self.assertEqual(p_base["handle_mu"], p_zero["handle_mu"])
+
+        rng_t = np.random.default_rng(456)
+        n_draws = 400
+        tail_hits = 0
+        for _ in range(n_draws):
+            g_i, _ = sample_tool_dr(rng_t, 1.0, large_tail_prob=0.30)
+            if g_i.bucket_name == "dr_large_tail":
+                tail_hits += 1
+                self.assertGreaterEqual(g_i.handle_diam_scale, 1.18)
+                self.assertGreaterEqual(g_i.tool_mass_kg, 0.095)
+        tail_frac = tail_hits / float(n_draws)
+        self.assertGreater(tail_frac, 0.22)
+        self.assertLess(tail_frac, 0.38)
+
+        # Fixed OOD bucket ignores large_tail_prob
+        g_small, _ = sample_tool_dr(np.random.default_rng(789), 1.0, eval_bucket="small", large_tail_prob=0.50)
+        self.assertEqual(g_small.bucket_name, "small")
+        self.assertAlmostEqual(g_small.handle_diam_scale, 0.78)
 
 
 if __name__ == "__main__":

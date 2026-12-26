@@ -454,16 +454,17 @@ def score_ood_eval(ood_eval: dict[str, Any]) -> dict[str, float]:
     rets = [_require_finite_float(ood_eval[b]["mean_return"], f"{b}.mean_return") for b in required]
     mean_turns = float(np.mean(turns))
     min_turns = float(np.min(turns))
-    # Turn-gate gentle-force bonus, cap excess-force penalty, and penalize near-zero-turn collapse so a
-    # 0-turn policy (-40.0) can NEVER outscore a genuinely turning policy with transient force spikes!
+    # Turn-gate gentle-force bonus, penalize excess forces smoothly up to 24 N so low-force champions beat
+    # 20+ N policies, and strongly penalize near-zero-turn collapse so 0-turn (-40.0) NEVER outscores turning!
     turn_gate = min(1.0, max(0.0, mean_turns) / 0.25)
     zero_turn_pen = 40.0 * max(0.0, 1.0 - max(0.0, mean_turns) / 0.10)
-    force_pen = 1.5 * min(8.0, max(0.0, float(np.max(forces)) - 4.0))
+    max_f = float(np.max(forces))
+    force_pen = 1.2 * min(12.0, max(0.0, max_f - 4.0)) + 0.35 * min(16.0, max(0.0, max_f - 8.0))
     composite = float(
         20.0 * mean_turns
         + 10.0 * min_turns
         + 25.0 * float(np.mean(succs))
-        + 0.1 * float(np.mean(pct4)) * turn_gate
+        + 0.20 * float(np.mean(pct4)) * turn_gate
         - force_pen
         - zero_turn_pen
     )
@@ -651,6 +652,8 @@ class BinaryPH2Client:
         enable_slew_pd_backlash_dr: bool = False,
         enable_contact_compliance_dr: bool = False,
         enable_multi_impulse_3d_pushes: bool = False,
+        gentle_force_shaping_scale: float = 0.0,
+        large_tail_prob: float = 0.0,
     ):
         self.obs_modality = validate_obs_modality(obs_modality)
         self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
@@ -679,6 +682,10 @@ class BinaryPH2Client:
             cmd.append("--enable-contact-compliance-dr")
         if enable_multi_impulse_3d_pushes:
             cmd.append("--enable-multi-impulse-3d-pushes")
+        if float(gentle_force_shaping_scale) > 0.0:
+            cmd.extend(["--gentle-force-shaping-scale", str(float(gentle_force_shaping_scale))])
+        if float(large_tail_prob) > 0.0:
+            cmd.extend(["--large-tail-prob", str(float(large_tail_prob))])
         try:
             self.proc = subprocess.Popen(
                 cmd,
@@ -812,6 +819,8 @@ class PH2SubprocVecEnv(VecEnv):
         enable_slew_pd_backlash_dr: bool = False,
         enable_contact_compliance_dr: bool = False,
         enable_multi_impulse_3d_pushes: bool = False,
+        gentle_force_shaping_scale: float = 0.0,
+        large_tail_prob: float = 0.0,
     ):
         self.obs_modality = validate_obs_modality(obs_modality)
         self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
@@ -840,6 +849,8 @@ class PH2SubprocVecEnv(VecEnv):
                         enable_slew_pd_backlash_dr=enable_slew_pd_backlash_dr,
                         enable_contact_compliance_dr=enable_contact_compliance_dr,
                         enable_multi_impulse_3d_pushes=enable_multi_impulse_3d_pushes,
+                        gentle_force_shaping_scale=gentle_force_shaping_scale,
+                        large_tail_prob=large_tail_prob,
                     )
                 )
             for w in self.workers:
@@ -1312,6 +1323,8 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         enable_slew_pd_backlash_dr=bool(getattr(args, "enable_slew_pd_backlash_dr", False)),
         enable_contact_compliance_dr=bool(getattr(args, "enable_contact_compliance_dr", False)),
         enable_multi_impulse_3d_pushes=bool(getattr(args, "enable_multi_impulse_3d_pushes", False)),
+        gentle_force_shaping_scale=float(getattr(args, "gentle_force_shaping_scale", 0.0)),
+        large_tail_prob=float(getattr(args, "large_tail_prob", 0.0)),
     )
     vec: VecNormalize | None = None
     try:
@@ -1472,6 +1485,14 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
             "promotion_gate": gate,
             "promoted_to_live_bundle": promoted,
             "candidate_bundle_dir": str(candidate_dir),
+            "stage3_flags": {
+                "gentle_force_shaping_scale": float(getattr(args, "gentle_force_shaping_scale", 0.0)),
+                "large_tail_prob": float(getattr(args, "large_tail_prob", 0.0)),
+                "enable_mount_rpy_dr": bool(getattr(args, "enable_mount_rpy_dr", False)),
+                "enable_slew_pd_backlash_dr": bool(getattr(args, "enable_slew_pd_backlash_dr", False)),
+                "enable_contact_compliance_dr": bool(getattr(args, "enable_contact_compliance_dr", False)),
+                "enable_multi_impulse_3d_pushes": bool(getattr(args, "enable_multi_impulse_3d_pushes", False)),
+            },
             "wall_s": round(time.time() - t0, 2),
         }
         _atomic_write_json(out / "train_summary.json", summary)
@@ -1513,6 +1534,8 @@ def main() -> None:
     p.add_argument("--enable-slew-pd-backlash-dr", action="store_true")
     p.add_argument("--enable-contact-compliance-dr", action="store_true")
     p.add_argument("--enable-multi-impulse-3d-pushes", action="store_true")
+    p.add_argument("--gentle-force-shaping-scale", type=float, default=0.0)
+    p.add_argument("--large-tail-prob", type=float, default=0.0)
     # Default CPU per hard cluster rule: small-MLP PPO with CPU MuJoCo rollouts must not occupy GPUs!
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--seed", type=int, default=2026)

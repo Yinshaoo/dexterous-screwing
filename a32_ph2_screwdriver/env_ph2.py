@@ -583,11 +583,18 @@ class A32PH2ScrewdriverEnv:
                 m.geom_solref[g, 0] = max(0.004, float(self.nom_geom_solref[g, 0]) * tc_s)
                 m.geom_solref[g, 1] = max(0.40, float(self.nom_geom_solref[g, 1]) * dr_s)
 
-        # 6. Align fixed palm mount Z to scaled handle waist center + modest radial X tracking across sizes
-        #    + random mounting offset & optional opt-in RPY perturbation (Actor is blind!).
+        # 6. Align fixed palm mount Z to scaled handle waist center + random mounting offset & optional opt-in RPY
+        #    perturbation (Actor is blind!).
+        #    - Right hand: keep palm radially centered around (x=0, y=0) across handle diameters (removing the +X
+        #      `extra_diam_r` bias that jammed thumb at 0.7-1.7 mm while pulling index/middle/ring out to 13-16 mm).
+        #    - Left hand: preserve exact legacy `extra_diam_r` offset for backward compatibility with existing checkpoints.
         #    Updates Newton `joint_X_p` AND MuJoCo `body_pos`/`body_quat` + `mocap_pos`/`mocap_quat`!
         dz_handle = float(geom_spec.handle_center_z_m - self.nom_handle_center_z)
-        extra_diam_r = float(np.clip((float(geom_spec.handle_diam_scale) - 1.0) * 0.014, -0.0045, 0.0060))
+        use_symmetric_right_reset = self.hand.side == "right"
+        if use_symmetric_right_reset:
+            extra_diam_r = 0.0
+        else:
+            extra_diam_r = float(np.clip((float(geom_spec.handle_diam_scale) - 1.0) * 0.014, -0.0045, 0.0060))
         palm_pos = self.nom_palm_world_pos.copy()
         palm_pos[0] += extra_diam_r + float(mount_offset_xyz_m[0])
         palm_pos[1] += float(mount_offset_xyz_m[1])
@@ -615,15 +622,24 @@ class A32PH2ScrewdriverEnv:
         q[self.newton_tool_q0 + 3 : self.newton_tool_q0 + 7] = rot_yaw.as_quat()
 
         q_hand = self.initial_command.copy()
-        if geom_spec.handle_diam_scale > 1.08:
-            alpha = min(0.55, (float(geom_spec.handle_diam_scale) - 1.05) * 1.4)
-            q_hand = clamp_rad_for_sdk2(
-                (1.0 - alpha) * q_hand + alpha * self.q_open,
-                urdf_lo20=self.hand.limits[:, 0],
-                urdf_hi20=self.hand.limits[:, 1],
-            )
+        if use_symmetric_right_reset:
+            # Per-finger proportional outward clearance polish to a symmetric target gap (0.5 mm at nominal,
+            # smoothly ramping to 2.0 mm on oversized handles) so thumb/index/middle/ring seat concurrently!
+            diam_exc = max(0.0, float(geom_spec.handle_diam_scale) - 1.02)
+            target_clear_m = (0.5 + min(1.0, diam_exc / 0.22) * 1.5) / 1000.0
+            max_polish_iters = 48
+        else:
+            if geom_spec.handle_diam_scale > 1.08:
+                alpha = min(0.55, (float(geom_spec.handle_diam_scale) - 1.05) * 1.4)
+                q_hand = clamp_rad_for_sdk2(
+                    (1.0 - alpha) * q_hand + alpha * self.q_open,
+                    urdf_lo20=self.hand.limits[:, 0],
+                    urdf_hi20=self.hand.limits[:, 1],
+                )
+            target_clear_m = 0.0005
+            max_polish_iters = 32
 
-        for _ in range(32):
+        for _ in range(max_polish_iters):
             q[self.q_indices] = q_hand
             self.state_in.joint_q.assign(q)
             self.state_in.joint_qd.zero_()
@@ -634,12 +650,17 @@ class A32PH2ScrewdriverEnv:
             mujoco.mj_forward(m, d)
             changed = False
             for fi in range(5):
-                if self.min_finger_tool_distance(fi) < 0.0005:
+                d_fi = self.min_finger_tool_distance(fi)
+                if d_fi < target_clear_m:
                     step_vec = self.finger_open_dirs[fi]
                     if np.linalg.norm(step_vec) < 1e-9:
                         continue
+                    if use_symmetric_right_reset:
+                        step_rad = min(0.045, max(0.008, (target_clear_m - d_fi) * 12.0))
+                    else:
+                        step_rad = 0.045
                     q_try = clamp_rad_for_sdk2(
-                        q_hand + 0.045 * step_vec,
+                        q_hand + step_rad * step_vec,
                         urdf_lo20=self.hand.limits[:, 0],
                         urdf_hi20=self.hand.limits[:, 1],
                     )
@@ -649,17 +670,24 @@ class A32PH2ScrewdriverEnv:
             if not changed:
                 break
 
-        # Final safety fallback if palm or extreme finger still within 0.3 mm: shift palm +X via Newton+mocap sync!
+        # Final safety fallback if palm or extreme finger still within 0.3 mm:
+        # lift +Z on right hand (never shift +X into the -X thumb!) or legacy +X on left hand.
         for _ in range(10):
             if self.min_hand_tool_distance() >= 0.0003:
                 break
-            palm_pos[0] += 0.0025
+            if use_symmetric_right_reset:
+                palm_pos[2] += 0.0025
+            else:
+                palm_pos[0] += 0.0025
             self._set_palm_world_pos(palm_pos, palm_quat_xyzw)
             newton.eval_fk(self.model, self.state_in.joint_q, self.state_in.joint_qd, self.state_in)
             self.state_out.assign(self.state_in)
             mujoco.mj_setConst(m, d)
             self.solver._update_mjc_data(self.data, self.model, self.state_in)
             mujoco.mj_forward(m, d)
+
+        q_hand = clamp_rad_for_sdk2(q_hand, urdf_lo20=self.hand.limits[:, 0], urdf_hi20=self.hand.limits[:, 1])
+        _ = rad_to_sdk2_deg(q_hand, strict=True)
 
         self.command = q_hand.copy()
         self._backlash_q = q_hand.copy()

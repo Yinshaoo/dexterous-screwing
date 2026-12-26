@@ -53,6 +53,8 @@ def main() -> None:
     p.add_argument("--enable-slew-pd-backlash-dr", action="store_true")
     p.add_argument("--enable-contact-compliance-dr", action="store_true")
     p.add_argument("--enable-multi-impulse-3d-pushes", action="store_true")
+    p.add_argument("--gentle-force-shaping-scale", type=float, default=0.0)
+    p.add_argument("--large-tail-prob", type=float, default=0.0)
     args = p.parse_args()
 
     core = A32PH2RLEnv(
@@ -66,6 +68,8 @@ def main() -> None:
         enable_slew_pd_backlash_dr=args.enable_slew_pd_backlash_dr,
         enable_contact_compliance_dr=args.enable_contact_compliance_dr,
         enable_multi_impulse_3d_pushes=args.enable_multi_impulse_3d_pushes,
+        gentle_force_shaping_scale=args.gentle_force_shaping_scale,
+        large_tail_prob=args.large_tail_prob,
     )
     stdin = sys.stdin.buffer
     stdout.write(struct.pack("<BIII", IPC_MAGIC, core.policy_obs_dim, core.critic_obs_dim, ACT_DIM))

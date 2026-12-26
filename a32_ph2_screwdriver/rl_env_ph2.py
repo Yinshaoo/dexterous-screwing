@@ -128,16 +128,24 @@ class PH2ReferenceTrajectory:
                 cycle_cmds=z["cycle_cmds"].astype(np.float64),
             )
 
-    def make_seat_blend(self, q_init_hand: np.ndarray) -> np.ndarray:
-        """Blend smoothly from zero-penetration `q_init_hand` into `seat_cmds` (eliminates large-handle step-1 snap!)."""
+    def make_seat_blend(
+        self,
+        q_init_hand: np.ndarray,
+        *,
+        ramp_steps: int = 12,
+        power: float = 1.0,
+    ) -> np.ndarray:
+        """Blend smoothly from zero-penetration `q_init_hand` into `seat_cmds` (eliminates large-handle seating snap!)."""
         if self.n_seat == 0:
             return np.zeros((0, ACT_DIM), dtype=np.float64)
         q0 = np.asarray(q_init_hand, dtype=np.float64).reshape(ACT_DIM)
+        denom = float(max(1, min(int(ramp_steps), self.n_seat)))
+        pwr = max(0.25, float(power))
         out = np.empty_like(self.seat_cmds)
         for k in range(self.n_seat):
-            # Cosine blend over first 12 steps of seating so large/small handles close gently without force spikes.
-            u = min(1.0, float(k + 1) / 12.0)
-            a = 0.5 - 0.5 * math.cos(math.pi * u)
+            # Cosine blend over first `ramp_steps` steps of seating so oversized handles close gently without slams.
+            u = min(1.0, float(k + 1) / denom)
+            a = (0.5 - 0.5 * math.cos(math.pi * u)) ** pwr
             out[k] = (1.0 - a) * q0 + a * self.seat_cmds[k]
         return out
 
@@ -244,8 +252,17 @@ class PH2RewardTracker:
     COMPLETION_BONUS: float = 55.0
     TIME_EFFICIENCY_BONUS: float = 15.0
 
-    def __init__(self, target_turns: float = TARGET_NET_TURNS) -> None:
+    def __init__(
+        self,
+        target_turns: float = TARGET_NET_TURNS,
+        *,
+        gentle_force_shaping_scale: float = 0.0,
+    ) -> None:
         self.target_turns = float(target_turns)
+        gfs = float(gentle_force_shaping_scale)
+        if not math.isfinite(gfs) or gfs < 0.0:
+            raise ValueError(f"gentle_force_shaping_scale must be finite and >= 0.0, got {gentle_force_shaping_scale!r}")
+        self.gentle_force_shaping_scale = gfs
         self.reset()
 
     def reset(self, *, init_screw_turns: float = 0.0) -> None:
@@ -259,6 +276,7 @@ class PH2RewardTracker:
         self.contact_loss_steps: int = 0
         self.total_backward_turns: float = 0.0
         self.total_supported_turns: float = 0.0
+        self.episode_max_force_n: float = 0.0
 
     def compute(
         self,
@@ -312,6 +330,7 @@ class PH2RewardTracker:
             return float(revoked), True, False, "non_finite"
 
         max_f = float(np.max(forces))
+        self.episode_max_force_n = max(self.episode_max_force_n, max_f)
         self.total_steps += 1
         if max_f <= GENTLE_FORCE_LIMIT_N:
             self.steps_le_4n += 1
@@ -347,7 +366,18 @@ class PH2RewardTracker:
                 self.best_screw_turns = float(screw_turns)
 
         force_ok = 1.0 if (coupled and max_f <= GENTLE_FORCE_LIMIT_N) else 0.0
-        prog_rew = 80.0 * hwm_turn_gain * (0.60 + 0.40 * force_ok)
+        gfs = self.gentle_force_shaping_scale
+        if gfs > 0.0:
+            # Opt-in smooth gentle-force progress weighting: full 1.0x at <=4N, smooth exponential decay above 4N
+            # down to a positive 0.35 floor so turning ALWAYS dominates hovering/abort while strongly preferring <=4N!
+            w_blend = min(1.0, gfs)
+            f_over = max(0.0, max_f - GENTLE_FORCE_LIMIT_N)
+            smooth_mult = (0.35 + 0.65 * math.exp(-0.22 * f_over)) if coupled else 0.35
+            base_mult = 0.60 + 0.40 * force_ok
+            prog_mult = (1.0 - w_blend) * base_mult + w_blend * smooth_mult
+            prog_rew = 80.0 * hwm_turn_gain * prog_mult
+        else:
+            prog_rew = 80.0 * hwm_turn_gain * (0.60 + 0.40 * force_ok)
 
         # 2. Bounded per-step shaping strictly < STEP_COST (max 0.015 < 0.025 -> hover loses >= 0.01/step,
         #    while full 600-step timeout (-14.0) stays strictly better than early abort (-25.0)!).
@@ -359,10 +389,21 @@ class PH2RewardTracker:
         bwd_pen = 20.0 * bwd_turn
         exc_soft = np.maximum(0.0, forces - 3.5)
         exc_hard = np.maximum(0.0, forces - GENTLE_FORCE_LIMIT_N)
-        force_pen = min(
+        base_force_pen = min(
             0.50,
             0.05 * float(np.sum(exc_soft)) + 0.04 * float(np.sum(np.minimum(exc_hard, 5.0) ** 2)),
         )
+        if gfs > 0.0:
+            # Smooth uncapped-spike force shaping targeting maxF <= 6-8 N and >= 90% <= 4 N without inducing early abort.
+            exc_pre = np.maximum(0.0, forces - 3.0)
+            extra_pen = gfs * (
+                0.04 * float(np.sum(exc_pre))
+                + 0.08 * float(np.sum(np.minimum(exc_hard, 8.0) ** 2))
+                + 0.25 * max(0.0, max_f - 6.0)
+            )
+            force_pen = min(4.0, base_force_pen + extra_pen)
+        else:
+            force_pen = base_force_pen
         tilt_pen = 0.03 * max(0.0, float(tool_tilt_deg) - 2.0) + 0.08 * max(0.0, float(tool_tilt_deg) - 8.0)
         tip_pen = 0.25 * max(0.0, float(tip_xy_err_mm) - 0.5) + 0.25 * max(0.0, float(tip_z_lift_mm) - 0.5)
         da = a_cur - a_prev
@@ -393,7 +434,12 @@ class PH2RewardTracker:
         net_best = self.best_screw_turns - self.origin_screw_turns
         if (not is_seating) and net_best >= self.target_turns:
             pct_le4 = float(self.steps_le_4n) / max(float(self.total_steps), 1.0)
-            qual = 0.4 + 0.6 * pct_le4
+            if self.gentle_force_shaping_scale > 0.0:
+                peak_q = math.exp(-0.12 * max(0.0, self.episode_max_force_n - 5.0))
+                w_blend = min(1.0, self.gentle_force_shaping_scale)
+                qual = (1.0 - w_blend) * (0.4 + 0.6 * pct_le4) + w_blend * (0.25 + 0.45 * pct_le4 + 0.30 * peak_q)
+            else:
+                qual = 0.4 + 0.6 * pct_le4
             reward += self.COMPLETION_BONUS * qual + self.TIME_EFFICIENCY_BONUS * float(np.clip(remaining_frac, 0.0, 1.0)) * qual
             return float(reward), True, True, "target_turns_complete"
 
@@ -414,9 +460,13 @@ def sample_tool_dr(
     enable_slew_pd_backlash_dr: bool = False,
     enable_contact_compliance_dr: bool = False,
     enable_multi_impulse_3d_pushes: bool = False,
+    large_tail_prob: float = 0.0,
 ) -> tuple[ToolGeometrySpec, dict[str, Any]]:
     """Sample multi-size screwdriver geometry & physical DR parameters (or fixed OOD eval bucket)."""
     dr = float(np.clip(dr_level, 0.0, 1.5))
+    ltp = float(large_tail_prob)
+    if not math.isfinite(ltp) or ltp < 0.0 or ltp > 0.8:
+        raise ValueError(f"large_tail_prob must be finite in [0.0, 0.8], got {large_tail_prob!r}")
     r = TOOL_DR_RANGES
 
     if eval_bucket in OOD_EVAL_BUCKETS:
@@ -431,19 +481,45 @@ def sample_tool_dr(
             hi = min(bounds[1], max(lo, hi))
             return float(rng.uniform(lo, hi))
 
-        geom = ToolGeometrySpec(
-            handle_diam_scale=interp_sample(r["handle_diam_scale"], 1.0),
-            handle_len_scale=interp_sample(r["handle_len_scale"], 1.0),
-            shaft_diam_scale=interp_sample(r["shaft_diam_scale"], 1.0),
-            shaft_len_scale=interp_sample(r["shaft_len_scale"], 1.0),
-            tool_mass_kg=interp_sample(r["tool_mass_kg"], 0.065),
-            com_z_offset_m=interp_sample(r["com_z_offset_m"], 0.0),
-            com_xy_offset_m=(
-                interp_sample(r["com_xy_offset_m"], 0.0),
-                interp_sample(r["com_xy_offset_m"], 0.0),
-            ),
-            bucket_name="dr",
-        )
+        sample_large_tail = (ltp > 0.0) and (float(rng.random()) < ltp)
+        if sample_large_tail:
+            # Oversample the upper large-handle geometry/mass tail [1.18..1.30x] during Stage-3 polish.
+            s_tail = min(dr, 1.0)
+
+            def tail_sample(tail_bounds: tuple[float, float], full_bounds: list[float], nominal: float) -> float:
+                lo = nominal + (tail_bounds[0] - nominal) * s_tail
+                hi = nominal + (tail_bounds[1] - nominal) * s_tail
+                lo = max(full_bounds[0], min(lo, hi))
+                hi = min(full_bounds[1], max(lo, hi))
+                return float(rng.uniform(lo, hi))
+
+            geom = ToolGeometrySpec(
+                handle_diam_scale=tail_sample((1.18, 1.30), r["handle_diam_scale"], 1.0),
+                handle_len_scale=tail_sample((1.10, 1.25), r["handle_len_scale"], 1.0),
+                shaft_diam_scale=tail_sample((1.15, 1.35), r["shaft_diam_scale"], 1.0),
+                shaft_len_scale=tail_sample((1.15, 1.35), r["shaft_len_scale"], 1.0),
+                tool_mass_kg=tail_sample((0.095, 0.125), r["tool_mass_kg"], 0.065),
+                com_z_offset_m=tail_sample((0.005, 0.025), r["com_z_offset_m"], 0.0),
+                com_xy_offset_m=(
+                    interp_sample(r["com_xy_offset_m"], 0.0),
+                    interp_sample(r["com_xy_offset_m"], 0.0),
+                ),
+                bucket_name="dr_large_tail",
+            )
+        else:
+            geom = ToolGeometrySpec(
+                handle_diam_scale=interp_sample(r["handle_diam_scale"], 1.0),
+                handle_len_scale=interp_sample(r["handle_len_scale"], 1.0),
+                shaft_diam_scale=interp_sample(r["shaft_diam_scale"], 1.0),
+                shaft_len_scale=interp_sample(r["shaft_len_scale"], 1.0),
+                tool_mass_kg=interp_sample(r["tool_mass_kg"], 0.065),
+                com_z_offset_m=interp_sample(r["com_z_offset_m"], 0.0),
+                com_xy_offset_m=(
+                    interp_sample(r["com_xy_offset_m"], 0.0),
+                    interp_sample(r["com_xy_offset_m"], 0.0),
+                ),
+                bucket_name="dr",
+            )
 
     if dr <= 0.0:
         phys = {
@@ -565,6 +641,8 @@ class A32PH2RLEnv:
         enable_slew_pd_backlash_dr: bool = False,
         enable_contact_compliance_dr: bool = False,
         enable_multi_impulse_3d_pushes: bool = False,
+        gentle_force_shaping_scale: float = 0.0,
+        large_tail_prob: float = 0.0,
     ):
         self.meta_path = Path(scene_meta_path)
         self.meta = json.loads(self.meta_path.read_text())
@@ -579,6 +657,10 @@ class A32PH2RLEnv:
         self.enable_slew_pd_backlash_dr = bool(enable_slew_pd_backlash_dr)
         self.enable_contact_compliance_dr = bool(enable_contact_compliance_dr)
         self.enable_multi_impulse_3d_pushes = bool(enable_multi_impulse_3d_pushes)
+        self.gentle_force_shaping_scale = float(gentle_force_shaping_scale)
+        self.large_tail_prob = float(large_tail_prob)
+        if not math.isfinite(self.large_tail_prob) or self.large_tail_prob < 0.0 or self.large_tail_prob > 0.8:
+            raise ValueError(f"large_tail_prob must be finite in [0.0, 0.8], got {large_tail_prob!r}")
 
         self.q_home = np.asarray(self.meta["q_home_rad"], dtype=np.float64)
         ref_npz = self.meta.get("reference_cycle_npz")
@@ -588,7 +670,13 @@ class A32PH2RLEnv:
             self.ref_traj = PH2ReferenceTrajectory.load(self.meta_path.parent / "reference_cycle.npz", self.q_home)
         else:
             self.ref_traj = PH2ReferenceTrajectory(self.q_home)
-        self.seat_blend_cmds = self.ref_traj.make_seat_blend(self.q_home)
+        self.seat_blend_ramp_steps = self.ref_traj.n_seat if self.hand_side == "right" else 12
+        self.seat_blend_power = 1.0
+        self.seat_blend_cmds = self.ref_traj.make_seat_blend(
+            self.q_home,
+            ramp_steps=self.seat_blend_ramp_steps,
+            power=self.seat_blend_power,
+        )
 
         self.sim = A32PH2ScrewdriverEnv(
             self.meta["scene_xml"],
@@ -605,7 +693,7 @@ class A32PH2RLEnv:
         self.tactile_cfg = TactileProxyConfig()
         self.tactile_dr_params = TactileDRParams.nominal()
         self.tactile_buf = TactileLatencyBuffer(max_delay_steps=8)
-        self.reward_tracker = PH2RewardTracker()
+        self.reward_tracker = PH2RewardTracker(gentle_force_shaping_scale=self.gentle_force_shaping_scale)
 
         self.steps = 0
         self.phi = 0.0
@@ -795,6 +883,7 @@ class A32PH2RLEnv:
             enable_slew_pd_backlash_dr=self.enable_slew_pd_backlash_dr,
             enable_contact_compliance_dr=self.enable_contact_compliance_dr,
             enable_multi_impulse_3d_pushes=self.enable_multi_impulse_3d_pushes,
+            large_tail_prob=self.large_tail_prob,
         )
         self.sim.reset(apply_geometry=False)
         clear_info = self.sim.apply_tool_geometry_and_physics(
@@ -832,7 +921,11 @@ class A32PH2RLEnv:
         self.prev_act20 = np.zeros(ACT_DIM, dtype=np.float64)
         self.prev_prev_act20 = np.zeros(ACT_DIM, dtype=np.float64)
         self.q_cmd20 = self.sim.command.copy()
-        self.seat_blend_cmds = self.ref_traj.make_seat_blend(self.q_cmd20)
+        self.seat_blend_cmds = self.ref_traj.make_seat_blend(
+            self.q_cmd20,
+            ramp_steps=self.seat_blend_ramp_steps,
+            power=self.seat_blend_power,
+        )
         self.q_bias20 = (
             self.rng.normal(0.0, TOOL_DR_RANGES["encoder_bias_std_rad"] * self.dr_level, size=ACT_DIM)
             if self.dr_level > 0.0
@@ -865,6 +958,8 @@ class A32PH2RLEnv:
                 "slew_pd_backlash_dr": self.enable_slew_pd_backlash_dr,
                 "contact_compliance_dr": self.enable_contact_compliance_dr,
                 "multi_impulse_3d_pushes": self.enable_multi_impulse_3d_pushes,
+                "gentle_force_shaping_scale": self.gentle_force_shaping_scale,
+                "large_tail_prob": self.large_tail_prob,
             },
         }
         return self._build_obs(raw, (0.0, 0.0), blend_alpha=0.0)
