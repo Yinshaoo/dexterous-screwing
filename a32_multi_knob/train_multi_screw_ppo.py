@@ -432,6 +432,7 @@ def update_2x2_matrix_bundle(
                 bundle_dir=cell_bundle_dir,
                 hand_model=A3_HAND_MODEL_V12,
                 screw_direction="cw_tighten",
+                obs_modality=obs_modality,
                 source_run=source_run or str(cell_bundle_dir),
             )
             # Re-read/merge sibling side's eval_score verbatim while updating only the modified side!
