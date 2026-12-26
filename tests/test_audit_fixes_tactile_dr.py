@@ -712,6 +712,35 @@ class TestTactile6xAndCrossTaskContracts(unittest.TestCase):
             finally:
                 raw_nt2.close()
 
+            # 4. Simulated `python -m` __main__ vs package-module class-identity loading MUST succeed
+            import types as _types
+            import a32_ph2_screwdriver.train_ph2_ppo as _ph2_mod
+
+            fake_main_cls = _types.new_class("PH2AsymmetricActorCriticPolicy", (object,))
+            fn_globals = dict(load_and_validate_stage2_checkpoint.__globals__)
+            fn_globals["PH2AsymmetricActorCriticPolicy"] = fake_main_cls
+            fn_as_main = _types.FunctionType(load_and_validate_stage2_checkpoint.__code__, fn_globals)
+            raw_nt3 = DummyVecEnv([lambda: _TrackCloseEnv(c_nt, [])])
+            loaded_vec3 = None
+            try:
+                loaded_vec3, loaded_model3 = fn_as_main(
+                    raw_nt3,
+                    init_model=nt_model_p,
+                    init_vecnorm=nt_vn_p,
+                    policy_obs_dim=p_nt,
+                    priv_obs_dim=priv_d,
+                    critic_obs_dim=c_nt,
+                    lr_fn=lambda _r: 1e-4,
+                    device="cpu",
+                )
+                self.assertFalse(isinstance(loaded_model3.policy, fake_main_cls))
+                self.assertEqual(type(loaded_model3.policy).__name__, "PH2AsymmetricActorCriticPolicy")
+            finally:
+                if loaded_vec3 is not None:
+                    loaded_vec3.close()
+                else:
+                    raw_nt3.close()
+
     def test_reorient_with_tactile_dual_and_2x2_publishing(self) -> None:
         """Blocking #3: reorient with_tactile publishing passes obs_modality & validates expected_obs_modality."""
         try:

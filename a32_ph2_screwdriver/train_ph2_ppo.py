@@ -1251,9 +1251,16 @@ def load_and_validate_stage2_checkpoint(
     vec.norm_reward = True
 
     model = PPO.load(str(md_path), env=vec, device=device)
-    if not isinstance(model.policy, PH2AsymmetricActorCriticPolicy):
+    pol_cls = type(model.policy)
+    is_ph2_policy = isinstance(model.policy, PH2AsymmetricActorCriticPolicy) or (
+        pol_cls.__name__ == PH2AsymmetricActorCriticPolicy.__name__
+        and pol_cls.__module__ in ("__main__", "a32_ph2_screwdriver.train_ph2_ppo")
+        and hasattr(model.policy, "mlp_extractor")
+        and hasattr(model.policy.mlp_extractor, "policy_dim")
+    )
+    if not is_ph2_policy:
         raise TypeError(
-            f"Loaded --init-model has policy type {type(model.policy).__name__}, "
+            f"Loaded --init-model has policy type {pol_cls.__module__}.{pol_cls.__name__}, "
             f"expected PH2AsymmetricActorCriticPolicy"
         )
     obs_shape = tuple(getattr(model.observation_space, "shape", ()) or ())
