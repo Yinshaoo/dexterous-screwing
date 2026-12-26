@@ -356,6 +356,36 @@ class PH2RealHardwareController:
         self.sdk_hi20 = np.asarray(self.cfg["sdk2_upper_20"], dtype=np.float64)
         self.base_freq_hz = float(self.cfg.get("base_freq_hz", 0.633))
         self.blend_steps = int(self.cfg.get("blend_steps", 15))
+        if "seat_blend_ramp_steps" in self.cfg:
+            self.seat_blend_ramp_steps = require_strict_int(
+                self.cfg["seat_blend_ramp_steps"], "deploy_config.seat_blend_ramp_steps"
+            )
+            if self.seat_blend_ramp_steps < 1:
+                raise DeploymentContractError(
+                    f"deploy_config.seat_blend_ramp_steps must be >= 1, got {self.seat_blend_ramp_steps!r}"
+                )
+        else:
+            # Legacy bundles without explicit seating ramp field default to 12-step ramp.
+            self.seat_blend_ramp_steps = 12
+        if "seat_blend_mode" in self.cfg:
+            sb_mode = self.cfg["seat_blend_mode"]
+            if sb_mode not in ("cosine", "linear"):
+                raise DeploymentContractError(
+                    f"deploy_config.seat_blend_mode must be 'cosine' or 'linear', got {sb_mode!r}"
+                )
+            self.seat_blend_mode = str(sb_mode)
+        else:
+            self.seat_blend_mode = "cosine"
+        if "seat_blend_power" in self.cfg:
+            self.seat_blend_power = require_strict_float(
+                self.cfg["seat_blend_power"], "deploy_config.seat_blend_power"
+            )
+            if self.seat_blend_power <= 0.0:
+                raise DeploymentContractError(
+                    f"deploy_config.seat_blend_power must be > 0.0, got {self.seat_blend_power!r}"
+                )
+        else:
+            self.seat_blend_power = 1.0
         self.res_max = float(self.cfg.get("residual_max_rad", 0.35))
         self.res_alpha = float(self.cfg.get("residual_alpha", 0.65))
         self.res_gain = float(self.cfg.get("residual_gain", 0.1225))
@@ -523,8 +553,12 @@ class PH2RealHardwareController:
             return self.q_home20, (policy_step_idx * self.base_freq_hz * self.dt) % 1.0
         n_seat = len(self._ref_seat_cmds)
         if policy_step_idx < n_seat:
-            u = min(1.0, float(policy_step_idx + 1) / 12.0)
-            a = 0.5 - 0.5 * math.cos(math.pi * u)
+            denom = float(max(1, min(self.seat_blend_ramp_steps, n_seat)))
+            u = min(1.0, float(policy_step_idx + 1) / denom)
+            if self.seat_blend_mode == "linear":
+                a = u
+            else:
+                a = (0.5 - 0.5 * math.cos(math.pi * u)) ** self.seat_blend_power
             return (1.0 - a) * self.q_home20 + a * self._ref_seat_cmds[policy_step_idx], 0.0
         k = policy_step_idx - n_seat
         n_c0 = len(self._ref_c0_cmds)

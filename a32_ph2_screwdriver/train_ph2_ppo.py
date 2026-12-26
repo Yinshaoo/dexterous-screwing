@@ -126,6 +126,21 @@ def _require_finite_float(val: Any, name: str) -> float:
     return f
 
 
+def validate_stage3_flags(
+    *,
+    gentle_force_shaping_scale: Any = 0.0,
+    large_tail_prob: Any = 0.0,
+) -> tuple[float, float]:
+    """Fail closed upfront on negative, NaN, inf, bool, or out-of-range Stage-3 shaping/oversampling flags."""
+    gfs = _require_finite_float(gentle_force_shaping_scale, "gentle_force_shaping_scale")
+    if gfs < 0.0:
+        raise ValueError(f"gentle_force_shaping_scale must be >= 0.0, got {gentle_force_shaping_scale!r}")
+    ltp = _require_finite_float(large_tail_prob, "large_tail_prob")
+    if ltp < 0.0 or ltp > 0.8:
+        raise ValueError(f"large_tail_prob must be in [0.0, 0.8], got {large_tail_prob!r}")
+    return gfs, ltp
+
+
 class PH2AsymmetricMlpExtractor(nn.Module):
     """Dual-branch MLP where Actor strictly slices `features[:, :policy_dim]` and Critic sees full `critic_dim`."""
 
@@ -399,6 +414,9 @@ def write_ph2_deploy_config(
         "control_hz": round(1.0 / CONTROL_DT, 3),
         "base_freq_hz": BASE_FREQ_HZ,
         "blend_steps": BLEND_STEPS,
+        "seat_blend_ramp_steps": 20 if hand_side == "right" else 12,
+        "seat_blend_mode": "cosine",
+        "seat_blend_power": 1.0,
         "residual_max_rad": RESIDUAL_MAX_RAD,
         "residual_alpha": RESIDUAL_ALPHA,
         "residual_gain": RESIDUAL_GAIN,
@@ -429,6 +447,9 @@ def write_ph2_deploy_config(
         with np.load(dst_ref, allow_pickle=False) as rz:
             cfg["reference_cycle_steps"] = int(len(rz["cycle_cmds"]))
             cfg["base_freq_hz"] = round(1.0 / (max(1, len(rz["cycle_cmds"])) * CONTROL_DT), 4)
+            n_seat_ref = int(len(rz["seat_cmds"])) if "seat_cmds" in rz else 0
+            if n_seat_ref > 0:
+                cfg["seat_blend_ramp_steps"] = int(n_seat_ref if hand_side == "right" else min(12, n_seat_ref))
         ref_meta_src = ref_src.parent / "reference_meta.json"
         if ref_meta_src.is_file():
             dst_meta = out_dir / "reference_meta.json"
@@ -656,6 +677,10 @@ class BinaryPH2Client:
         large_tail_prob: float = 0.0,
     ):
         self.obs_modality = validate_obs_modality(obs_modality)
+        gfs, ltp = validate_stage3_flags(
+            gentle_force_shaping_scale=gentle_force_shaping_scale,
+            large_tail_prob=large_tail_prob,
+        )
         self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
         self.stderr_log_path = Path(stderr_log_path)
         self.stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -682,10 +707,10 @@ class BinaryPH2Client:
             cmd.append("--enable-contact-compliance-dr")
         if enable_multi_impulse_3d_pushes:
             cmd.append("--enable-multi-impulse-3d-pushes")
-        if float(gentle_force_shaping_scale) > 0.0:
-            cmd.extend(["--gentle-force-shaping-scale", str(float(gentle_force_shaping_scale))])
-        if float(large_tail_prob) > 0.0:
-            cmd.extend(["--large-tail-prob", str(float(large_tail_prob))])
+        if gfs > 0.0:
+            cmd.extend(["--gentle-force-shaping-scale", str(gfs)])
+        if ltp > 0.0:
+            cmd.extend(["--large-tail-prob", str(ltp)])
         try:
             self.proc = subprocess.Popen(
                 cmd,
@@ -823,6 +848,10 @@ class PH2SubprocVecEnv(VecEnv):
         large_tail_prob: float = 0.0,
     ):
         self.obs_modality = validate_obs_modality(obs_modality)
+        gfs, ltp = validate_stage3_flags(
+            gentle_force_shaping_scale=gentle_force_shaping_scale,
+            large_tail_prob=large_tail_prob,
+        )
         self.policy_obs_dim, self.priv_obs_dim, self.critic_obs_dim = obs_dims_for_modality(self.obs_modality)
         obs_space = gym.spaces.Box(low=-20.0, high=20.0, shape=(self.critic_obs_dim,), dtype=np.float32)
         act_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(ACT_DIM,), dtype=np.float32)
@@ -849,8 +878,8 @@ class PH2SubprocVecEnv(VecEnv):
                         enable_slew_pd_backlash_dr=enable_slew_pd_backlash_dr,
                         enable_contact_compliance_dr=enable_contact_compliance_dr,
                         enable_multi_impulse_3d_pushes=enable_multi_impulse_3d_pushes,
-                        gentle_force_shaping_scale=gentle_force_shaping_scale,
-                        large_tail_prob=large_tail_prob,
+                        gentle_force_shaping_scale=gfs,
+                        large_tail_prob=ltp,
                     )
                 )
             for w in self.workers:
@@ -1295,6 +1324,10 @@ def load_and_validate_stage2_checkpoint(
 def run_train(args: argparse.Namespace) -> dict[str, Any]:
     """Train Asymmetric PPO (default `--device cpu`), evaluate OOD FIRST, and only promote qualified bundles."""
     t0 = time.time()
+    gfs, ltp = validate_stage3_flags(
+        gentle_force_shaping_scale=getattr(args, "gentle_force_shaping_scale", 0.0),
+        large_tail_prob=getattr(args, "large_tail_prob", 0.0),
+    )
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     meta = json.loads(Path(args.scene_meta).read_text())
@@ -1323,8 +1356,8 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         enable_slew_pd_backlash_dr=bool(getattr(args, "enable_slew_pd_backlash_dr", False)),
         enable_contact_compliance_dr=bool(getattr(args, "enable_contact_compliance_dr", False)),
         enable_multi_impulse_3d_pushes=bool(getattr(args, "enable_multi_impulse_3d_pushes", False)),
-        gentle_force_shaping_scale=float(getattr(args, "gentle_force_shaping_scale", 0.0)),
-        large_tail_prob=float(getattr(args, "large_tail_prob", 0.0)),
+        gentle_force_shaping_scale=gfs,
+        large_tail_prob=ltp,
     )
     vec: VecNormalize | None = None
     try:
@@ -1486,8 +1519,8 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
             "promoted_to_live_bundle": promoted,
             "candidate_bundle_dir": str(candidate_dir),
             "stage3_flags": {
-                "gentle_force_shaping_scale": float(getattr(args, "gentle_force_shaping_scale", 0.0)),
-                "large_tail_prob": float(getattr(args, "large_tail_prob", 0.0)),
+                "gentle_force_shaping_scale": gfs,
+                "large_tail_prob": ltp,
                 "enable_mount_rpy_dr": bool(getattr(args, "enable_mount_rpy_dr", False)),
                 "enable_slew_pd_backlash_dr": bool(getattr(args, "enable_slew_pd_backlash_dr", False)),
                 "enable_contact_compliance_dr": bool(getattr(args, "enable_contact_compliance_dr", False)),
@@ -1540,6 +1573,10 @@ def main() -> None:
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--seed", type=int, default=2026)
     args = p.parse_args()
+    validate_stage3_flags(
+        gentle_force_shaping_scale=args.gentle_force_shaping_scale,
+        large_tail_prob=args.large_tail_prob,
+    )
 
     if args.mode == "smoke":
         res = run_smoke(

@@ -639,6 +639,7 @@ class A32PH2ScrewdriverEnv:
             target_clear_m = 0.0005
             max_polish_iters = 32
 
+        changed = False
         for _ in range(max_polish_iters):
             q[self.q_indices] = q_hand
             self.state_in.joint_q.assign(q)
@@ -669,6 +670,16 @@ class A32PH2ScrewdriverEnv:
                         changed = True
             if not changed:
                 break
+
+        if changed:
+            q[self.q_indices] = q_hand
+            self.state_in.joint_q.assign(q)
+            self.state_in.joint_qd.zero_()
+            newton.eval_fk(self.model, self.state_in.joint_q, self.state_in.joint_qd, self.state_in)
+            self.state_out.assign(self.state_in)
+            self.solver._update_mjc_data(self.data, self.model, self.state_in)
+            self.data.qacc_warmstart[:] = 0.0
+            mujoco.mj_forward(m, d)
 
         # Final safety fallback if palm or extreme finger still within 0.3 mm:
         # lift +Z on right hand (never shift +X into the -X thumb!) or legacy +X on left hand.

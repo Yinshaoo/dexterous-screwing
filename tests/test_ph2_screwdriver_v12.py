@@ -90,9 +90,11 @@ from a32_ph2_screwdriver.train_ph2_ppo import (
     PH2SubprocVecEnv,
     WORKER_PY,
     evaluate_promotion_gate,
+    main as train_ph2_cli_main,
     run_smoke,
     score_ood_eval,
     update_2x2_matrix_bundle,
+    validate_stage3_flags,
     verify_zero_privilege_leakage,
     write_ph2_deploy_config,
 )
@@ -1014,6 +1016,208 @@ print(json.dumps(out))
         g_small, _ = sample_tool_dr(np.random.default_rng(789), 1.0, eval_bucket="small", large_tail_prob=0.50)
         self.assertEqual(g_small.bucket_name, "small")
         self.assertAlmostEqual(g_small.handle_diam_scale, 0.78)
+
+    def test_stage3_blind_review_deployer_seating_validation_and_continuity(self) -> None:
+        """Blind-review fixes: P1-1 deployer seat_blend_ramp_steps parity, P1-2 fail-closed CLI/client flags, P2-2 sync & boundary continuity."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. P1-1: Deployer seating ramp parity (right=20, left=12, legacy missing field=12, linear mode & fail-closed bad config)
+            #    AND P2-2 / left-hand backward compat / right-hand size-boundary continuity in worker env.
+            worker_code = f"""
+import json, numpy as np
+from pathlib import Path
+from a32_ph2_screwdriver.scene_ph2 import ToolGeometrySpec, build_and_save_v12_scene
+from a32_ph2_screwdriver.cyclic_gait import build_and_verify_v12_reference
+from a32_ph2_screwdriver.env_ph2 import A32PH2ScrewdriverEnv
+
+root = Path({str(root)!r})
+out = {{"scenes": {{}}, "right_sweep": [], "left_compat": {{}}}}
+for side in ("left", "right"):
+    sdir = root / f"scene_{{side}}"
+    xml, mp, meta = build_and_save_v12_scene(sdir, hand_side=side)
+    build_and_verify_v12_reference(mp, num_cycles=3, verify_seconds=6.0)
+    out["scenes"][side] = str(mp)
+    env = A32PH2ScrewdriverEnv(xml, np.asarray(meta["q_home_rad"]), meta["physics"], scene_meta=meta)
+    if side == "right":
+        for d_scale in (0.78, 1.00, 1.02, 1.04, 1.12, 1.22, 1.24, 1.28, 1.30):
+            spec = ToolGeometrySpec(handle_diam_scale=d_scale, bucket_name=f"d_{{d_scale:.2f}}")
+            ci = env.apply_tool_geometry_and_physics(spec, mount_offset_xyz_m=(0.0, 0.0, 0.0))
+            q_live = env.data.qpos[env.native_hand_q].copy()
+            q_ret = np.asarray(ci["init_q_hand_rad"], dtype=np.float64)
+            out["right_sweep"].append({{
+                "d_scale": d_scale,
+                "palm_dx_mm": round(float(env.data.xpos[env.palm_body, 0] - env.nom_palm_world_pos[0]) * 1000.0, 4),
+                "min_hh_mm": ci["min_hand_tool_dist_mm"],
+                "min_self_mm": ci["min_interfinger_dist_mm"],
+                "qpos_sync_err": float(np.max(np.abs(q_live - q_ret))),
+            }})
+    else:
+        spec_l = ToolGeometrySpec(handle_diam_scale=1.28, bucket_name="large")
+        ci_l = env.apply_tool_geometry_and_physics(spec_l, mount_offset_xyz_m=(0.0, 0.0, 0.0))
+        q_live_l = env.data.qpos[env.native_hand_q].copy()
+        q_ret_l = np.asarray(ci_l["init_q_hand_rad"], dtype=np.float64)
+        out["left_compat"] = {{
+            "palm_dx_mm": round(float(env.data.xpos[env.palm_body, 0] - env.nom_palm_world_pos[0]) * 1000.0, 4),
+            "expected_dx_mm": round(float(np.clip((1.28 - 1.0) * 0.014, -0.0045, 0.0060)) * 1000.0, 4),
+            "min_hh_mm": ci_l["min_hand_tool_dist_mm"],
+            "min_self_mm": ci_l["min_interfinger_dist_mm"],
+            "qpos_sync_err": float(np.max(np.abs(q_live_l - q_ret_l))),
+        }}
+print(json.dumps(out))
+"""
+            wrep = _run_worker_python(worker_code)
+            # Verify left-hand backward compatibility (preserves legacy extra_diam_r palm X offset + qpos sync)
+            lc = wrep["left_compat"]
+            self.assertAlmostEqual(lc["palm_dx_mm"], lc["expected_dx_mm"], places=2)
+            self.assertGreater(lc["min_hh_mm"], 0.0)
+            self.assertGreater(lc["min_self_mm"], 0.0)
+            self.assertLess(lc["qpos_sync_err"], 1e-6)
+
+            # Verify right-hand size-boundary continuity (0.78..1.30x: centered palm_x=0, zero pen, exact qpos sync)
+            sweep = wrep["right_sweep"]
+            for row in sweep:
+                self.assertAlmostEqual(row["palm_dx_mm"], 0.0, places=3, msg=f"Right palm_x shifted: {row}")
+                self.assertGreater(row["min_hh_mm"], 0.0, msg=f"Right penetrated: {row}")
+                self.assertGreater(row["min_self_mm"], 0.0, msg=f"Right self-collided: {row}")
+                self.assertLess(row["qpos_sync_err"], 1e-6, msg=f"P2-2 qpos out of sync: {row}")
+            # Adjacent size steps across 1.02 / 1.24 boundaries have smooth clearance deltas (< 1.5 mm jump)
+            for prev_r, cur_r in zip(sweep[1:-1], sweep[2:]):
+                self.assertLess(abs(cur_r["min_hh_mm"] - prev_r["min_hh_mm"]), 1.5, msg=f"Discontinuity: {prev_r} -> {cur_r}")
+
+            # Verify P1-1: write_ph2_deploy_config exports seat_blend_ramp_steps (right=20, left=12) and deployer matches!
+            for side, exp_ramp in (("left", 12), ("right", 20)):
+                s_meta = json.loads(Path(wrep["scenes"][side]).read_text())
+                bdir = root / f"bundle_{side}"
+                bdir.mkdir()
+                pdim = 152
+                np.savez(
+                    bdir / "actor_policy_weights.npz",
+                    policy_obs_dim=np.array(pdim, dtype=np.int32),
+                    act_dim=np.array(ACT_DIM, dtype=np.int32),
+                    obs_mean=np.zeros(pdim, dtype=np.float64),
+                    obs_var=np.ones(pdim, dtype=np.float64),
+                    obs_eps=np.array(1e-8, dtype=np.float64),
+                    clip_obs=np.array(10.0, dtype=np.float64),
+                    w0=np.zeros((32, pdim), dtype=np.float32),
+                    b0=np.zeros(32, dtype=np.float32),
+                    ln0_w=np.ones(32, dtype=np.float32),
+                    ln0_b=np.zeros(32, dtype=np.float32),
+                    ln0_eps=np.array(1e-5, dtype=np.float32),
+                    w1=np.zeros((32, 32), dtype=np.float32),
+                    b1=np.zeros(32, dtype=np.float32),
+                    ln1_w=np.ones(32, dtype=np.float32),
+                    ln1_b=np.zeros(32, dtype=np.float32),
+                    ln1_eps=np.array(1e-5, dtype=np.float32),
+                    w_out=np.zeros((ACT_DIM, 32), dtype=np.float32),
+                    b_out=np.zeros(ACT_DIM, dtype=np.float32),
+                )
+                (bdir / "export_manifest.json").write_text(
+                    json.dumps({"zero_priv_leakage_diff": 0.0, "numpy_vs_pytorch_max_err": 1e-8}) + "\n"
+                )
+                cfg_p = write_ph2_deploy_config(
+                    s_meta, bdir, obs_modality=MODALITY_NO_TACTILE, zero_priv_leakage_diff=0.0, numpy_vs_pytorch_max_err=1e-8
+                )
+                cfg = json.loads(cfg_p.read_text())
+                self.assertEqual(cfg["seat_blend_ramp_steps"], exp_ramp)
+                self.assertEqual(cfg["seat_blend_mode"], "cosine")
+                self.assertEqual(cfg["seat_blend_power"], 1.0)
+
+                ctrl = PH2RealHardwareController(bdir, hand_side=side, obs_modality=MODALITY_NO_TACTILE, dry_run=True)
+                self.assertEqual(ctrl.seat_blend_ramp_steps, exp_ramp)
+                q_home = np.asarray(s_meta["q_home_rad"], dtype=np.float64)
+                traj = PH2ReferenceTrajectory.load(s_meta["reference_cycle_npz"], q_home)
+                expected_seat = traj.make_seat_blend(q_home, ramp_steps=exp_ramp, power=1.0)
+                for k in range(20):
+                    q_dep, phi_dep = ctrl._query_ref_q(k)
+                    self.assertEqual(phi_dep, 0.0)
+                    self.assertTrue(np.allclose(q_dep, expected_seat[k], atol=1e-12), f"{side} seat step {k} diverged!")
+
+                if side == "right":
+                    # Legacy right bundle omitting seat_blend_* fields MUST default cleanly to 12-step cosine!
+                    leg_dir = root / "bundle_right_legacy"
+                    leg_dir.mkdir()
+                    for fn in ("actor_policy_weights.npz", "export_manifest.json", "reference_cycle.npz"):
+                        (leg_dir / fn).write_bytes((bdir / fn).read_bytes())
+                    leg_cfg = dict(cfg)
+                    leg_cfg.pop("seat_blend_ramp_steps")
+                    leg_cfg.pop("seat_blend_mode")
+                    leg_cfg.pop("seat_blend_power")
+                    (leg_dir / "deploy_config.json").write_text(json.dumps(leg_cfg))
+                    ctrl_leg = PH2RealHardwareController(leg_dir, hand_side="right", obs_modality=MODALITY_NO_TACTILE, dry_run=True)
+                    self.assertEqual(ctrl_leg.seat_blend_ramp_steps, 12)
+                    self.assertEqual(ctrl_leg.seat_blend_mode, "cosine")
+                    exp_leg = traj.make_seat_blend(q_home, ramp_steps=12, power=1.0)
+                    for k in range(20):
+                        q_l, _ = ctrl_leg._query_ref_q(k)
+                        self.assertTrue(np.allclose(q_l, exp_leg[k], atol=1e-12))
+
+                    # Explicit linear mode works and invalid seat_blend_* values fail closed
+                    lin_cfg = dict(cfg, seat_blend_ramp_steps=20, seat_blend_mode="linear")
+                    (leg_dir / "deploy_config.json").write_text(json.dumps(lin_cfg))
+                    ctrl_lin = PH2RealHardwareController(leg_dir, hand_side="right", obs_modality=MODALITY_NO_TACTILE, dry_run=True)
+                    q_lin4, _ = ctrl_lin._query_ref_q(4)
+                    self.assertTrue(np.allclose(q_lin4, 0.75 * q_home + 0.25 * traj.seat_cmds[4], atol=1e-12))
+
+                    for bad_patch in (
+                        {"seat_blend_ramp_steps": 0},
+                        {"seat_blend_ramp_steps": True},
+                        {"seat_blend_mode": "cubic"},
+                        {"seat_blend_power": 0.0},
+                    ):
+                        bad_cfg = dict(cfg, **bad_patch)
+                        (leg_dir / "deploy_config.json").write_text(json.dumps(bad_cfg))
+                        with self.assertRaises(DeploymentContractError):
+                            PH2RealHardwareController(leg_dir, hand_side="right", obs_modality=MODALITY_NO_TACTILE, dry_run=True)
+
+            # 2. P1-2: Fail-closed upfront rejection of negative, NaN, inf, bool, and >1 Stage-3 flags in
+            #    validate_stage3_flags, BinaryPH2Client (before opening logs!), and train_ph2_ppo CLI!
+            for bad_gfs in (-0.1, -1.0, float("nan"), float("inf"), float("-inf"), True):
+                with self.assertRaises(ValueError):
+                    validate_stage3_flags(gentle_force_shaping_scale=bad_gfs, large_tail_prob=0.0)
+                bad_log = root / f"should_not_exist_gfs_{repr(bad_gfs)}.log"
+                with self.assertRaises(ValueError):
+                    BinaryPH2Client(
+                        Path(wrep["scenes"]["right"]),
+                        stderr_log_path=bad_log,
+                        gentle_force_shaping_scale=bad_gfs,
+                    )
+                self.assertFalse(bad_log.exists(), "BinaryPH2Client must reject invalid gfs BEFORE creating log file")
+
+            for bad_ltp in (-0.01, -1.0, 0.85, 1.01, 2.0, float("nan"), float("inf"), float("-inf"), True):
+                with self.assertRaises(ValueError):
+                    validate_stage3_flags(gentle_force_shaping_scale=0.0, large_tail_prob=bad_ltp)
+                bad_log = root / f"should_not_exist_ltp_{repr(bad_ltp)}.log"
+                with self.assertRaises(ValueError):
+                    BinaryPH2Client(
+                        Path(wrep["scenes"]["right"]),
+                        stderr_log_path=bad_log,
+                        large_tail_prob=bad_ltp,
+                    )
+                self.assertFalse(bad_log.exists(), "BinaryPH2Client must reject invalid ltp BEFORE creating log file")
+
+            # CLI main() rejects negative / NaN / inf / >1 upfront before touching out_dir!
+            for extra_argv in (
+                ["--gentle-force-shaping-scale", "-0.5"],
+                ["--gentle-force-shaping-scale", "nan"],
+                ["--gentle-force-shaping-scale", "inf"],
+                ["--large-tail-prob", "-0.1"],
+                ["--large-tail-prob", "nan"],
+                ["--large-tail-prob", "1.2"],
+            ):
+                bad_out = root / ("cli_bad_" + "_".join(extra_argv).replace("-", "m"))
+                argv = [
+                    "train_ph2_ppo.py",
+                    "--mode", "train",
+                    "--scene-meta", wrep["scenes"]["right"],
+                    "--out-dir", str(bad_out),
+                    *extra_argv,
+                ]
+                with patch.object(sys, "argv", argv):
+                    with self.assertRaises(ValueError):
+                        train_ph2_cli_main()
+                self.assertFalse(bad_out.exists(), f"CLI created out_dir on invalid flags {extra_argv}")
 
 
 if __name__ == "__main__":

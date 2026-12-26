@@ -259,6 +259,8 @@ class PH2RewardTracker:
         gentle_force_shaping_scale: float = 0.0,
     ) -> None:
         self.target_turns = float(target_turns)
+        if isinstance(gentle_force_shaping_scale, (bool, np.bool_)):
+            raise ValueError(f"gentle_force_shaping_scale must be a non-bool finite float, got {gentle_force_shaping_scale!r}")
         gfs = float(gentle_force_shaping_scale)
         if not math.isfinite(gfs) or gfs < 0.0:
             raise ValueError(f"gentle_force_shaping_scale must be finite and >= 0.0, got {gentle_force_shaping_scale!r}")
@@ -394,7 +396,9 @@ class PH2RewardTracker:
             0.05 * float(np.sum(exc_soft)) + 0.04 * float(np.sum(np.minimum(exc_hard, 5.0) ** 2)),
         )
         if gfs > 0.0:
-            # Smooth uncapped-spike force shaping targeting maxF <= 6-8 N and >= 90% <= 4 N without inducing early abort.
+            # Smooth Stage-3 force shaping targeting maxF <= 6-8 N and >= 90% <= 4 N without inducing early abort:
+            # adds gentle >3.0 N pre-barrier (exc_pre), quadratic >4.0 N excess (clamped per-finger at +8 N), and
+            # linear >6.0 N peak-spike term, with total per-step force_pen bounded at min(4.0, ...) for stable critics.
             exc_pre = np.maximum(0.0, forces - 3.0)
             extra_pen = gfs * (
                 0.04 * float(np.sum(exc_pre))
@@ -464,6 +468,8 @@ def sample_tool_dr(
 ) -> tuple[ToolGeometrySpec, dict[str, Any]]:
     """Sample multi-size screwdriver geometry & physical DR parameters (or fixed OOD eval bucket)."""
     dr = float(np.clip(dr_level, 0.0, 1.5))
+    if isinstance(large_tail_prob, (bool, np.bool_)):
+        raise ValueError(f"large_tail_prob must be a non-bool finite float, got {large_tail_prob!r}")
     ltp = float(large_tail_prob)
     if not math.isfinite(ltp) or ltp < 0.0 or ltp > 0.8:
         raise ValueError(f"large_tail_prob must be finite in [0.0, 0.8], got {large_tail_prob!r}")
@@ -657,8 +663,14 @@ class A32PH2RLEnv:
         self.enable_slew_pd_backlash_dr = bool(enable_slew_pd_backlash_dr)
         self.enable_contact_compliance_dr = bool(enable_contact_compliance_dr)
         self.enable_multi_impulse_3d_pushes = bool(enable_multi_impulse_3d_pushes)
+        if isinstance(gentle_force_shaping_scale, (bool, np.bool_)):
+            raise ValueError(f"gentle_force_shaping_scale must be a non-bool finite float, got {gentle_force_shaping_scale!r}")
+        if isinstance(large_tail_prob, (bool, np.bool_)):
+            raise ValueError(f"large_tail_prob must be a non-bool finite float, got {large_tail_prob!r}")
         self.gentle_force_shaping_scale = float(gentle_force_shaping_scale)
         self.large_tail_prob = float(large_tail_prob)
+        if not math.isfinite(self.gentle_force_shaping_scale) or self.gentle_force_shaping_scale < 0.0:
+            raise ValueError(f"gentle_force_shaping_scale must be finite and >= 0.0, got {gentle_force_shaping_scale!r}")
         if not math.isfinite(self.large_tail_prob) or self.large_tail_prob < 0.0 or self.large_tail_prob > 0.8:
             raise ValueError(f"large_tail_prob must be finite in [0.0, 0.8], got {large_tail_prob!r}")
 
