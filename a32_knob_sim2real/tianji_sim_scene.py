@@ -1,21 +1,29 @@
-"""Exact Tianji MARVIN M6-S 7-DoF Arm + Mount Adapter + Official `A3.2_v1.2` Hand MuJoCo Scene Builder & 7-DoF IK.
+"""Exact Tianji MARVIN M6-S 7-DoF Column Side-Mounted Arm + Adapter + Official `A3.2_v1.2` MuJoCo Scene Builder & 7-DoF IK.
 
 Builds physically connected 27-DoF (`7` Tianji MARVIN M6-S arm joints + `20` official `A3.2_v1.2` hand joints,
-NO floating hand, NO magic Cartesian slide cheat!) scenes for BOTH:
+NO floating hand, NO magic Cartesian slide cheat!) scenes in native `AGIMani/robot-sim-platform` WORLD FRAME
+for BOTH:
   - Single-screw (`mode="single"`): 1 active 25 mm 6-lobe star M6 knob on birch board.
   - Multi-screw (`mode="all20"`): full 4x5 (20-knob) sequential birch board.
 
-Exact physical assembly provenance (`AGIMani/robot-sim-platform` staged in `${DATA_ROOT}/assets/tianji_a32`):
-  - Arm URDFs & meshes: `robots/tianji_m6_s/{left,right}.urdf` + `Base/Link1..7` STLs.
-  - SDK flange frame: `T_LINK7_FROM_SDK_FLANGE` (`xyz=[0, -0.095, 0] m` in Link7).
-  - 6-piece A3.2 mount adapter: `embodiments/tianji_a32/mount/{left,right}_hand_adapter_0..5.stl` in flange frame.
-  - Exact `A3.2_v1.2` `palm_link` mounting transform:
-      `T_SDK_FLANGE_FROM_V12_PALM = T_SDK_FLANGE_FROM_1204_BASE @ T_1204_BASE_FROM_V12_PALM`
-      (`xyz ≈ [-0.818, +/-0.019, +22.138] mm`, `rpy ≈ [-/+0.013, +0.557, -/+0.114] deg`).
+Exact physical assembly provenance (`AGIMani/robot-sim-platform` `rig.json` / `dual_tianji.urdf` / `scenes/spec.py`
++ assets staged in `${DATA_ROOT}/assets/tianji_a32`):
+  - `robot_world`: `xyz = [0.0, -0.58, 0.0] m`, `rpy = [0.0, 0.0, -pi/2]`.
+  - `combined_root_to_base_stl`: `xyz = [0.25, -0.25, 0.0] m`, `rpy = [0, 0, 0]`.
+  - `support_structure` (parent `base_stl`, fully collidable):
+      * `column`: `center_m = [-0.253, 0.253, 0.75]`, `size_m = [0.1, 0.1, 1.5]` (100 mm x 100 mm x 1.5 m vertical column).
+      * `foot`: `center_m = [-0.253, 0.253, 0.015]`, `size_m = [0.4, 0.45, 0.03]` (ground footplate).
+  - Side-mounted shoulders at `z = 1.23 m` on `base_stl`:
+      * `arm_mounts.left`: `xyz = [-0.253, 0.203, 1.23]`, `rpy = [+pi/2, -pi/2, 0.0]`
+      * `arm_mounts.right`: `xyz = [-0.253, 0.303, 1.23]`, `rpy = [-pi/2, -pi/2, 0.0]`
+  - Workbench tabletop (`scenes/spec.py` `tabletop_scene`): `center = [0, 0, 0.725] m`, `size = [1.2, 0.8, 0.05] m`
+    (`top_z = 0.750 m`, collidable, grounded with 4 legs to floor `z = 0.0 m`).
+  - SDK flange frame & 6-piece A3.2 mount adapter (`{left,right}_hand_adapter_0..5.stl`) + exact `A3.2_v1.2`
+    `palm_link` mounting transform `T_SDK_FLANGE_FROM_V12_PALM = T_SDK_FLANGE_FROM_1204_BASE @ T_1204_BASE_FROM_V12_PALM`.
 
 Also provides a fast, verified MuJoCo Jacobian damped-LS 7-DoF IK solver enforcing MARVIN `ccs_m6_40.MvKDCfg`
-joint limits + Pilot-CCS J6-J7 wrist coupling envelope, and verifies 20/20 hole reachability + zero arm/board/
-neighbor collision for the exact documented **Tianji Base <-> Birch Board relative pose**.
+joint limits + Pilot-CCS J6-J7 wrist coupling envelope, and verifies 20/20 hole reachability + zero collision
+with column, footplate, tabletop, birch board, neighbor knobs, and arm links.
 """
 
 from __future__ import annotations
@@ -42,16 +50,29 @@ from a32_knob_sim2real.hand_v12 import (
 )
 from a32_knob_sim2real.sdk_v2 import A3_HAND_MODEL_V12, A3_SDK_VERSION, VALID_HAND_SIDES
 from a32_knob_sim2real.tianji_arm import (
+    DEFAULT_BOARD_IN_WORLD_RPY_DEG,
+    DEFAULT_BOARD_IN_WORLD_XYZ_M,
     MOUNT_CALIBRATION_PROVENANCE,
     T_LINK7_FROM_SDK_FLANGE,
+    T_SDK_FLANGE_FROM_1204_BASE,
     T_SDK_FLANGE_FROM_V12_PALM,
     TIANJI_M6S_EFFORT_NM_7,
     TIANJI_M6S_LOWER_DEG_7,
     TIANJI_M6S_LOWER_RAD_7,
     TIANJI_M6S_UPPER_DEG_7,
     TIANJI_M6S_UPPER_RAD_7,
+    TIANJI_RIG_ARM_MOUNTS,
+    TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_RPY_RAD,
+    TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_XYZ_M,
+    TIANJI_RIG_INITIAL_ARM_Q_RAD,
+    TIANJI_RIG_ROBOT_WORLD_RPY_RAD,
+    TIANJI_RIG_ROBOT_WORLD_XYZ_M,
+    TIANJI_RIG_SUPPORT_COLUMN,
+    TIANJI_RIG_SUPPORT_FOOT,
+    TIANJI_RIG_TABLETOP,
     check_j6_j7_coupling,
     check_tianji_joint_limits_deg,
+    get_world_from_arm_base_transform,
     pose_xyz_rpy_to_se3,
     quat_wxyz_to_rotmat,
     rotation_error_deg,
@@ -69,24 +90,9 @@ from a32_multi_knob.scene_multi_v12 import (
 
 DEFAULT_TIANJI_ASSET_ROOT = DEFAULT_DATA_ROOT / "assets" / "tianji_a32"
 
-# Verified tabletop Tianji Base placement in Board Frame (meters, flat on table z=0.0):
-# Both Left and Right arms sit symmetrically at (-0.58, 0.0, 0.0) m (equivalently: Birch Board
-# center sits directly in front of the arm base at (+0.58, 0.0, 0.0) m, rpy=(0, 0, 0) deg).
-# Verified across all 20 holes x 2 heights (40 poses): <0.04 mm pos err, <0.005 deg rot err,
-# >= 17.6 deg joint-limit margin on all 7 joints, CCS J6-J7 coupling satisfied, 0 collision!
-DEFAULT_TIANJI_BASE_IN_BOARD_M: dict[str, tuple[float, float, float]] = {
-    "left": (-0.58, 0.0, 0.0),
-    "right": (-0.58, 0.0, 0.0),
-}
-DEFAULT_TIANJI_BASE_RPY_RAD: dict[str, tuple[float, float, float]] = {
-    "left": (0.0, 0.0, 0.0),
-    "right": (0.0, 0.0, 0.0),
-}
-
-# Ergonomic elbow-up seed joint configurations (rad) for tabletop mounting
+# Natural column side-mount seed joint configurations (rad) directly from `rig.json`
 DEFAULT_ARM_SEED_RAD: dict[str, np.ndarray] = {
-    "left": np.deg2rad([0.0, 28.0, 0.0, -90.0, 0.0, 10.0, 0.0]),
-    "right": np.deg2rad([0.0, 28.0, 0.0, -90.0, 0.0, 10.0, 0.0]),
+    side: TIANJI_RIG_INITIAL_ARM_Q_RAD[side].copy() for side in VALID_HAND_SIDES
 }
 
 # Stiff critically damped arm servo gains (MARVIN internal position loop + gravity compensation)
@@ -230,12 +236,10 @@ def _append_tianji_arm_and_adapter(
     *,
     tianji_asset_root: Path,
     hand: HandAsset,
-    base_pos_m: Sequence[float],
-    base_rpy_rad: Sequence[float],
     hand_friction: str = "0.95 0.005 0.0001",
     self_collision: bool = True,
 ) -> tuple[list[str], str]:
-    """Append the 7-DoF Tianji M6-S arm + 6-piece A3.2 mount adapter + `A3.2_v1.2` hand to MJCF."""
+    """Append the `robot-sim-platform` vertical column + foot + side-mounted 7-DoF Tianji arm + adapter + `A3.2_v1.2` hand."""
     side = hand.side
     arm_urdf_path = tianji_asset_root / "robots" / "tianji_m6_s" / f"{side}.urdf"
     urdf = ET.parse(arm_urdf_path).getroot()
@@ -250,15 +254,91 @@ def _append_tianji_arm_and_adapter(
     for j in urdf.findall("joint"):
         joint_by_parent.setdefault(j.find("parent").get("link"), []).append(j)
 
-    base_link_name = f"{side}_base_link"
-    base_rot = Rotation.from_euler("xyz", np.asarray(base_rpy_rad, dtype=np.float64))
-    arm_root = ET.SubElement(
+    # Exact `robot-sim-platform` rig hierarchy: world -> combined_root -> base_stl -> {column, foot, {side}_base_link}
+    T_w_root = pose_xyz_rpy_to_se3(TIANJI_RIG_ROBOT_WORLD_XYZ_M, TIANJI_RIG_ROBOT_WORLD_RPY_RAD)
+    combined_root = ET.SubElement(
         world,
         "body",
-        name=base_link_name,
-        pos=fmt(base_pos_m),
-        quat=fmt(quat(base_rot)),
+        name="combined_root",
+        **_mat_to_pos_quat_attrs(T_w_root),
     )
+    T_root_bstl = pose_xyz_rpy_to_se3(
+        TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_XYZ_M,
+        TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_RPY_RAD,
+    )
+    base_stl = ET.SubElement(
+        combined_root,
+        "body",
+        name="base_stl",
+        **_mat_to_pos_quat_attrs(T_root_bstl),
+    )
+
+    # Collidable support structure (contype=32, conaffinity=31 -> collides with hand=1, knobs=2, table/board=4, nbr=8, arm/adapter=16)
+    col_spec = TIANJI_RIG_SUPPORT_COLUMN
+    col_body = ET.SubElement(base_stl, "body", name="tsensei_support_column", pos=fmt(col_spec["center_m"]))
+    col_half = [0.5 * v for v in col_spec["size_m"]]
+    ET.SubElement(
+        col_body,
+        "geom",
+        name="tsensei_support_column_vis",
+        type="box",
+        size=fmt(col_half),
+        contype="0",
+        conaffinity="0",
+        group="1",
+        rgba="0.24 0.27 0.32 1",
+    )
+    ET.SubElement(
+        col_body,
+        "geom",
+        name="tsensei_support_column_col",
+        type="box",
+        size=fmt(col_half),
+        contype="32",
+        conaffinity="31",
+        group="3",
+        friction="0.6 0.005 0.0001",
+    )
+
+    foot_spec = TIANJI_RIG_SUPPORT_FOOT
+    foot_body = ET.SubElement(base_stl, "body", name="tsensei_support_foot", pos=fmt(foot_spec["center_m"]))
+    foot_half = [0.5 * v for v in foot_spec["size_m"]]
+    ET.SubElement(
+        foot_body,
+        "geom",
+        name="tsensei_support_foot_vis",
+        type="box",
+        size=fmt(foot_half),
+        contype="0",
+        conaffinity="0",
+        group="1",
+        rgba="0.18 0.21 0.25 1",
+    )
+    ET.SubElement(
+        foot_body,
+        "geom",
+        name="tsensei_support_foot_col",
+        type="box",
+        size=fmt(foot_half),
+        contype="32",
+        conaffinity="31",
+        group="3",
+        friction="0.6 0.005 0.0001",
+    )
+
+    # Side-mounted shoulder base on the 100 mm column at z = 1.23 m (`rig.json["arm_mounts"][side]`)
+    base_link_name = f"{side}_base_link"
+    arm_mount = TIANJI_RIG_ARM_MOUNTS[side]
+    T_bstl_arm = pose_xyz_rpy_to_se3(arm_mount["xyz_m"], arm_mount["rpy_rad"])
+    arm_root = ET.SubElement(
+        base_stl,
+        "body",
+        name=base_link_name,
+        **_mat_to_pos_quat_attrs(T_bstl_arm),
+    )
+    # Only exclude the bolted contact face between `{side}_base_link` and `tsensei_support_column`!
+    # All moving links (`Link1..7`), `{side}_sdk_flange`, 6-piece adapter, and A3.2 hand actively collide against the column & footplate!
+    ET.SubElement(contact, "exclude", body1="tsensei_support_column", body2=base_link_name)
 
     arm_joint_names: list[str] = []
     link7_body: ET.Element | None = None
@@ -294,11 +374,10 @@ def _append_tianji_arm_and_adapter(
                 ET.SubElement(asset, "mesh", name=m_name, file=str(m_file))
                 attrs = placement(shape.find("origin"))
                 if kind == "visual":
-                    attrs.update(contype="0", conaffinity="0", group="1", rgba="0.93 0.90 0.84 1")
+                    attrs.update(contype="0", conaffinity="0", group="1", rgba="0.92 0.89 0.82 1")
                 else:
-                    # Arm links collide with hand(1), active knob(2), board(4), neighbors(8), and non-adjacent arm links(16)
-                    # (adjacent parent-child links are excluded explicitly via <exclude>)
-                    attrs.update(contype="16", conaffinity="31", group="3", friction="0.6 0.005 0.0001")
+                    # Arm links collide with hand(1), active knob(2), table/board(4), neighbors(8), non-adjacent arm(16), column/foot(32)
+                    attrs.update(contype="16", conaffinity="63", group="3", friction="0.6 0.005 0.0001")
                 ET.SubElement(body, "geom", name=m_name, mesh=m_name, type="mesh", **attrs)
 
         if lname == f"{side}_link7":
@@ -312,7 +391,6 @@ def _append_tianji_arm_and_adapter(
                 arm_joint_names.append(jname)
                 j_idx = len(arm_joint_names) - 1
                 axis = edge.find("axis")
-                # Enforce MARVIN ccs_m6_40.MvKDCfg joint bounds directly in simulation
                 lo_r = float(TIANJI_M6S_LOWER_RAD_7[j_idx])
                 hi_r = float(TIANJI_M6S_UPPER_RAD_7[j_idx])
                 ET.SubElement(
@@ -344,8 +422,6 @@ def _append_tianji_arm_and_adapter(
     ET.SubElement(flange_body, "inertial", pos="0 0 0.011", mass="0.18", diaginertia="0.00015 0.00015 0.00015")
     ET.SubElement(contact, "exclude", body1=f"{side}_link7", body2=flange_name)
     ET.SubElement(contact, "exclude", body1=f"{side}_link6", body2=flange_name)
-    # Pilot-CCS universal wrist: link6 and link7 share the exact same zero-offset joint center
-    # (pos=[0,0,0] on link5); wrist self-interference is enforced via the CCS J6-J7 BD coupling curve.
     ET.SubElement(contact, "exclude", body1=f"{side}_link5", body2=f"{side}_link7")
 
     # 6-piece real A3.2 Tianji adapter STLs from `robot-sim-platform/assets/embodiments/tianji_a32/mount/`
@@ -354,7 +430,6 @@ def _append_tianji_arm_and_adapter(
         stl_path = (mount_dir / f"{side}_hand_adapter_{i}.stl").resolve(strict=True)
         m_name = f"tianji_{side}_adapter_{i}"
         ET.SubElement(asset, "mesh", name=m_name, file=str(stl_path))
-        # Visual (anodized dark slate aluminum)
         ET.SubElement(
             flange_body,
             "geom",
@@ -366,7 +441,7 @@ def _append_tianji_arm_and_adapter(
             group="1",
             rgba="0.22 0.25 0.30 1",
         )
-        # Collision (collides against board=4, neighbor knobs=8, active knob=2; excludes bolted link7 & palm)
+        # Collides against board/table(4), neighbor knobs(8), active knob(2), column/foot(32)
         ET.SubElement(
             flange_body,
             "geom",
@@ -374,7 +449,7 @@ def _append_tianji_arm_and_adapter(
             type="mesh",
             mesh=m_name,
             contype="16",
-            conaffinity="14",
+            conaffinity="46",
             group="3",
             friction="0.6 0.005 0.0001",
         )
@@ -393,33 +468,76 @@ def _append_tianji_arm_and_adapter(
     return arm_joint_names, flange_name
 
 
-def _add_table_pedestal(world: ET.Element, base_pos_m: Sequence[float]) -> None:
-    """Add clean dark-graphite workbench surface & mounting plate under the Tianji base and birch board."""
-    bx, by, _ = (float(v) for v in base_pos_m)
+def _add_studio_floor_and_table(world: ET.Element) -> None:
+    """Add studio floor (`z = 0`) and collidable `robot-sim-platform` `tabletop_scene` workbench (`z_top = 0.750 m`)."""
+    # Studio floor at z = 0.0 m
     ET.SubElement(
         world,
         "geom",
-        name="workbench_surface",
+        name="studio_floor",
+        type="plane",
+        size="4.0 4.0 0.1",
+        pos="0 0 0",
+        contype="0",
+        conaffinity="0",
+        group="1",
+        rgba="0.80 0.83 0.87 1",
+    )
+
+    # Exact `robot-sim-platform` `tabletop_scene` table: center=(0, 0, 0.725), size=(1.2, 0.8, 0.05) -> top_z=0.750 m
+    t_center = TIANJI_RIG_TABLETOP["center_m"]
+    t_half = [0.5 * v for v in TIANJI_RIG_TABLETOP["size_m"]]
+    table_body = ET.SubElement(world, "body", name="workbench_table", pos="0 0 0")
+    ET.SubElement(
+        table_body,
+        "geom",
+        name="workbench_top_vis",
         type="box",
-        size="0.90 0.70 0.02",
-        pos="-0.22 0.0 -0.0205",
+        size=fmt(t_half),
+        pos=fmt(t_center),
         contype="0",
         conaffinity="0",
         group="1",
-        rgba="0.16 0.18 0.21 1",
+        rgba="0.22 0.24 0.28 1",
     )
     ET.SubElement(
-        world,
+        table_body,
         "geom",
-        name="tianji_base_plate",
-        type="cylinder",
-        size="0.095 0.008",
-        pos=fmt([bx, by, -0.004]),
-        contype="0",
-        conaffinity="0",
-        group="1",
-        rgba="0.26 0.29 0.34 1",
+        name="workbench_top_col",
+        type="box",
+        size=fmt(t_half),
+        pos=fmt(t_center),
+        contype="4",
+        conaffinity="31",
+        group="3",
+        friction="0.6 0.005 0.0001",
     )
+    # 4 grounded legs supporting the tabletop down to floor z = 0.0 m (table underside z = 0.700 m)
+    leg_h_half = 0.5 * (float(t_center[2]) - t_half[2])
+    for li, (lx, ly) in enumerate(((-0.54, -0.34), (+0.54, -0.34), (-0.54, +0.34), (+0.54, +0.34))):
+        ET.SubElement(
+            table_body,
+            "geom",
+            name=f"workbench_leg_{li}_vis",
+            type="box",
+            size=fmt([0.025, 0.025, leg_h_half]),
+            pos=fmt([lx, ly, leg_h_half]),
+            contype="0",
+            conaffinity="0",
+            group="1",
+            rgba="0.16 0.18 0.22 1",
+        )
+        ET.SubElement(
+            table_body,
+            "geom",
+            name=f"workbench_leg_{li}_col",
+            type="box",
+            size=fmt([0.025, 0.025, leg_h_half]),
+            pos=fmt([lx, ly, leg_h_half]),
+            contype="4",
+            conaffinity="31",
+            group="3",
+        )
 
 
 def solve_tianji_palm_ik_mujoco(
@@ -511,13 +629,13 @@ def build_tianji_a32_scene(
     nominal_palm_in_knob_xyz_m: Sequence[float],
     nominal_palm_quat_wxyz: Sequence[float],
     start_qpos_rad_20: Sequence[float],
-    base_pos_in_board_m: Sequence[float] | None = None,
-    base_rpy_rad: Sequence[float] | None = None,
+    board_in_world_xyz_m: Sequence[float] | None = None,
+    board_in_world_rpy_deg: Sequence[float] | None = None,
     tianji_asset_root: Path | None = None,
     data_root: Path | None = None,
     physics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build exact Tianji M6-S 7-DoF + Adapter + `A3.2_v1.2` MJCF (`single` or `all20`) and verify 7-DoF IK!"""
+    """Build exact `robot-sim-platform` column side-mounted 27-DoF MJCF (`single` or `all20`) and verify 7-DoF IK!"""
     if hand_side not in VALID_HAND_SIDES:
         raise ValueError(f"Invalid hand_side={hand_side!r}; expected {VALID_HAND_SIDES}")
     if mode not in ("single", "all20"):
@@ -537,24 +655,26 @@ def build_tianji_a32_scene(
     ins_r = float(d["insert_radius"])
     ins_h = float(d["insert_height"])
     embed = float(d["initial_embedment"])
-    bottom = bz + length - embed          # 0.044 m
+    bottom = bz + length - embed          # 0.044 m in board frame
     travel = length - embed - ins_h       # 0.013 m
 
-    b_pos = np.asarray(
-        DEFAULT_TIANJI_BASE_IN_BOARD_M[hand_side] if base_pos_in_board_m is None else base_pos_in_board_m,
+    bw_xyz = np.asarray(
+        DEFAULT_BOARD_IN_WORLD_XYZ_M[hand_side] if board_in_world_xyz_m is None else board_in_world_xyz_m,
         dtype=np.float64,
     ).reshape(3)
-    b_rpy = np.asarray(
-        DEFAULT_TIANJI_BASE_RPY_RAD[hand_side] if base_rpy_rad is None else base_rpy_rad,
+    bw_rpy_deg = np.asarray(
+        DEFAULT_BOARD_IN_WORLD_RPY_DEG[hand_side] if board_in_world_rpy_deg is None else board_in_world_rpy_deg,
         dtype=np.float64,
     ).reshape(3)
+    T_world_from_board = pose_xyz_rpy_to_se3(bw_xyz, np.deg2rad(bw_rpy_deg))
+    T_world_from_arm_base = get_world_from_arm_base_transform(hand_side)
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     birch_png = _write_birch_texture(out_dir, seed=int(cfg["seed"]))
     xml_path = out_dir / f"tianji_a32_v12_{hand_side}_{mode}.xml"
 
-    root = ET.Element("mujoco", model=f"tianji_m6s_a32_v12_{hand_side}_{mode}")
+    root = ET.Element("mujoco", model=f"tianji_m6s_column_a32_v12_{hand_side}_{mode}")
     ET.SubElement(root, "compiler", angle="radian", autolimits="true", fusestatic="false")
     ET.SubElement(
         root,
@@ -581,12 +701,13 @@ def build_tianji_a32_scene(
     sector_names = _add_knob_shared_meshes(asset, cfg)
 
     world = ET.SubElement(root, "worldbody")
-    ET.SubElement(world, "light", pos="-0.45 0.45 1.30", dir="0.30 -0.25 -0.92", diffuse="0.78 0.77 0.75", specular="0.22 0.22 0.22", castshadow="false")
-    ET.SubElement(world, "light", pos="0.55 -0.55 1.10", dir="-0.35 0.35 -0.88", diffuse="0.36 0.38 0.42", specular="0.10 0.10 0.10", castshadow="false")
-    _add_table_pedestal(world, b_pos)
+    ET.SubElement(world, "light", pos="-0.80 0.70 2.30", dir="0.30 -0.30 -0.90", diffuse="0.78 0.77 0.75", specular="0.22 0.22 0.22", castshadow="false")
+    ET.SubElement(world, "light", pos="0.90 -0.80 2.00", dir="-0.35 0.35 -0.88", diffuse="0.36 0.38 0.42", specular="0.10 0.10 0.10", castshadow="false")
+    _add_studio_floor_and_table(world)
 
-    # Birch board
-    board_body = ET.SubElement(world, "body", name="birch_board", pos="0 0 0")
+    # Birch board + dynamic helical star knobs placed flush on the `tabletop_scene` table (`z_top = 0.750 m`)
+    board_frame = ET.SubElement(world, "body", name="board_frame", **_mat_to_pos_quat_attrs(T_world_from_board))
+    board_body = ET.SubElement(board_frame, "body", name="birch_board", pos="0 0 0")
     ET.SubElement(
         board_body,
         "geom",
@@ -626,7 +747,7 @@ def build_tianji_a32_scene(
             conaffinity="17",
             friction=fmt(cfg["board_friction"]),
         )
-        kb = ET.SubElement(world, "body", name=prefix, pos=fmt([kx, ky, bottom]))
+        kb = ET.SubElement(board_frame, "body", name=prefix, pos=fmt([kx, ky, bottom]))
         ET.SubElement(kb, "inertial", pos="0 0 0.003", mass=str(cfg["mass_kg"]), diaginertia=fmt(cfg["inertia_kg_m2"]))
         z_jname = f"{prefix}_z"
         r_jname = f"{prefix}_rot"
@@ -690,22 +811,22 @@ def build_tianji_a32_scene(
             solref=fmt(cfg["equality_solref"]),
             solimp="0.9999 0.9999 0.0001",
         )
+        kw_xyz = (T_world_from_board @ np.array([kx, ky, 0.0, 1.0]))[:3]
         knobs_meta.append({
             "index": k_idx,
             "name": prefix,
             "cell": [col, row],
             "xy_m": [kx, ky],
+            "world_xyz_m": [round(float(v), 5) for v in kw_xyz],
             "z_joint": z_jname,
             "rot_joint": r_jname,
         })
 
-    # Append physical Tianji M6-S 7-DoF arm + 6-piece adapter + official A3.2_v1.2 hand!
+    # Append physical `robot-sim-platform` column + foot + side-mounted Tianji M6-S arm + adapter + `A3.2_v1.2` hand!
     arm_joint_names, flange_name = _append_tianji_arm_and_adapter(
         root,
         tianji_asset_root=t_assets,
         hand=hand,
-        base_pos_m=b_pos,
-        base_rpy_rad=b_rpy,
         hand_friction=fmt(cfg["hand_friction"]),
         self_collision=bool(cfg["self_collision"]),
     )
@@ -756,70 +877,88 @@ def build_tianji_a32_scene(
 
     q_start20 = np.asarray(start_qpos_rad_20, dtype=np.float64).reshape(20)
     d_mj.qpos[hand_qpos_adr] = q_start20
-    R_palm_des = quat_wxyz_to_rotmat(nominal_palm_quat_wxyz)
+    R_palm_in_board = quat_wxyz_to_rotmat(nominal_palm_quat_wxyz)
     p_palm_rel = np.asarray(nominal_palm_in_knob_xyz_m, dtype=np.float64).reshape(3)
 
     q_seed = DEFAULT_ARM_SEED_RAD[hand_side].copy()
     hole_ik_records: list[dict[str, Any]] = []
     max_pos_err_mm = 0.0
     max_rot_err_deg = 0.0
+    min_joint_margin_deg = 999.0
+    min_j67_margin_deg = 999.0
     max_contacts_at_start = 0
 
     for kspec in knobs_meta:
         kx, ky = float(kspec["xy_m"][0]), float(kspec["xy_m"][1])
-        # Solve both screwing pose (z_lift=0.0) and retracted clearance pose (z_lift=+0.045 m)
-        p_engage = np.array([kx + p_palm_rel[0], ky + p_palm_rel[1], p_palm_rel[2]], dtype=np.float64)
-        p_clear = p_engage + np.array([0.0, 0.0, 0.045], dtype=np.float64)
+        T_board_engage = np.eye(4, dtype=np.float64)
+        T_board_engage[:3, :3] = R_palm_in_board
+        T_board_engage[:3, 3] = [kx + p_palm_rel[0], ky + p_palm_rel[1], p_palm_rel[2]]
+        T_board_clear = T_board_engage.copy()
+        T_board_clear[2, 3] += 0.045
+
+        T_world_engage = T_world_from_board @ T_board_engage
+        T_world_clear = T_world_from_board @ T_board_clear
 
         q_engage, pe_e, re_e = solve_tianji_palm_ik_mujoco(
             m, d_mj,
             arm_qpos_adr=arm_qpos_adr,
             arm_dof_adr=arm_dof_adr,
             palm_body_id=palm_bid,
-            target_palm_pos_m=p_engage,
-            target_palm_rot=R_palm_des,
+            target_palm_pos_m=T_world_engage[:3, 3],
+            target_palm_rot=T_world_engage[:3, :3],
             q_init_rad=q_seed,
             q_rest_rad=DEFAULT_ARM_SEED_RAD[hand_side],
+            max_iters=220,
         )
-        # Re-solve if needed from default seed to avoid branch drift
-        if pe_e > 0.3 or re_e > 0.2:
+        if pe_e > 0.25 or re_e > 0.15:
             q_engage, pe_e, re_e = solve_tianji_palm_ik_mujoco(
                 m, d_mj,
                 arm_qpos_adr=arm_qpos_adr,
                 arm_dof_adr=arm_dof_adr,
                 palm_body_id=palm_bid,
-                target_palm_pos_m=p_engage,
-                target_palm_rot=R_palm_des,
+                target_palm_pos_m=T_world_engage[:3, 3],
+                target_palm_rot=T_world_engage[:3, :3],
                 q_init_rad=DEFAULT_ARM_SEED_RAD[hand_side],
                 q_rest_rad=DEFAULT_ARM_SEED_RAD[hand_side],
-                max_iters=300,
+                max_iters=320,
             )
         q_clear, pe_c, re_c = solve_tianji_palm_ik_mujoco(
             m, d_mj,
             arm_qpos_adr=arm_qpos_adr,
             arm_dof_adr=arm_dof_adr,
             palm_body_id=palm_bid,
-            target_palm_pos_m=p_clear,
-            target_palm_rot=R_palm_des,
+            target_palm_pos_m=T_world_clear[:3, 3],
+            target_palm_rot=T_world_clear[:3, :3],
             q_init_rad=q_engage,
             q_rest_rad=DEFAULT_ARM_SEED_RAD[hand_side],
+            max_iters=220,
         )
 
-        # Verify strict MARVIN limits & J6-J7 coupling on BOTH poses
+        # Verify strict MARVIN limits & J6-J7 coupling on BOTH poses and record exact margins
         for tag, qv in (("engage", q_engage), ("clear", q_clear)):
-            v_errs = check_tianji_joint_limits_deg(np.rad2deg(qv), check_coupling=True)
+            qd = np.rad2deg(qv)
+            v_errs = check_tianji_joint_limits_deg(qd, check_coupling=True)
             if v_errs:
                 raise RuntimeError(f"Tianji IK limit violation at {kspec['name']} ({tag}): {v_errs}")
+            min_joint_margin_deg = min(
+                min_joint_margin_deg,
+                float(np.min(qd - TIANJI_M6S_LOWER_DEG_7)),
+                float(np.min(TIANJI_M6S_UPPER_DEG_7 - qd)),
+            )
+            _, max_q7 = check_j6_j7_coupling(float(qd[5]), float(qd[6]), margin_deg=0.0)
+            min_j67_margin_deg = min(min_j67_margin_deg, float(max_q7 - abs(qd[6])))
 
-        # Check static collision at pre-approach q_start20
-        d_mj.qpos[arm_qpos_adr] = q_engage
-        d_mj.qpos[hand_qpos_adr] = q_start20
-        mujoco.mj_forward(m, d_mj)
-        ncon_bad = 0
-        for ci in range(int(d_mj.ncon)):
-            if float(d_mj.contact[ci].dist) < -0.001:
-                ncon_bad += 1
-        max_contacts_at_start = max(max_contacts_at_start, ncon_bad)
+        # Check static collision at BOTH engage and clear poses (including column, foot, table, board, neighbors!)
+        for qv in (q_engage, q_clear):
+            d_mj.qpos[arm_qpos_adr] = qv
+            d_mj.qpos[hand_qpos_adr] = q_start20
+            mujoco.mj_forward(m, d_mj)
+            ncon_bad = 0
+            for ci in range(int(d_mj.ncon)):
+                if float(d_mj.contact[ci].dist) < -0.001:
+                    ncon_bad += 1
+            max_contacts_at_start = max(max_contacts_at_start, ncon_bad)
+
         max_pos_err_mm = max(max_pos_err_mm, pe_e, pe_c)
         max_rot_err_deg = max(max_rot_err_deg, re_e, re_c)
         q_seed = q_engage.copy()
@@ -828,6 +967,7 @@ def build_tianji_a32_scene(
             "name": kspec["name"],
             "cell": kspec["cell"],
             "xy_m": kspec["xy_m"],
+            "world_xyz_m": kspec["world_xyz_m"],
             "q_engage_rad": q_engage.tolist(),
             "q_clear_rad": q_clear.tolist(),
             "engage_pos_err_mm": round(pe_e, 5),
@@ -836,13 +976,14 @@ def build_tianji_a32_scene(
             "clear_rot_err_deg": round(re_c, 5),
         })
 
-    # Compute exact Board Pose in Tianji Arm Base Frame (for real-robot setup table!)
-    T_board_from_base = pose_xyz_rpy_to_se3(b_pos, b_rpy)
-    T_base_from_board = se3_inverse(T_board_from_base)
-    board_in_base_xyz, board_in_base_rpy = se3_to_xyz_rpy(T_base_from_board)
+    # Compute exact Board Pose in MARVIN Arm Local Base Frame (`Base_L`/`Base_R`) for live SDK deployment!
+    T_arm_base_from_board = se3_inverse(T_world_from_arm_base) @ T_world_from_board
+    board_in_base_xyz, board_in_base_rpy = se3_to_xyz_rpy(T_arm_base_from_board)
+    arm_base_in_world_xyz, arm_base_in_world_rpy = se3_to_xyz_rpy(T_world_from_arm_base)
 
     scene_meta: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "mount_configuration": "robot_sim_platform_column_side_mount",
         "mode": mode,
         "hand_model": A3_HAND_MODEL_V12,
         "hand_side": hand_side,
@@ -856,18 +997,34 @@ def build_tianji_a32_scene(
         "hand_joints": list(hand.joints),
         "nu": int(m.nu),
         "nq": int(m.nq),
-        "tianji_base_in_board_xyz_m": b_pos.tolist(),
-        "tianji_base_in_board_rpy_deg": np.rad2deg(b_rpy).tolist(),
+        "rig_alignment": {
+            "robot_world_xyz_m": list(TIANJI_RIG_ROBOT_WORLD_XYZ_M),
+            "robot_world_rpy_rad": list(TIANJI_RIG_ROBOT_WORLD_RPY_RAD),
+            "combined_root_to_base_stl_xyz_m": list(TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_XYZ_M),
+            "support_column_on_base_stl": TIANJI_RIG_SUPPORT_COLUMN,
+            "support_foot_on_base_stl": TIANJI_RIG_SUPPORT_FOOT,
+            "arm_mount_on_base_stl": TIANJI_RIG_ARM_MOUNTS[hand_side],
+            "tabletop_in_world": TIANJI_RIG_TABLETOP,
+            "arm_base_in_world_xyz_m": np.round(arm_base_in_world_xyz, 5).tolist(),
+            "arm_base_in_world_rpy_deg": np.round(np.rad2deg(arm_base_in_world_rpy), 4).tolist(),
+        },
+        "board_in_world_xyz_m": np.round(bw_xyz, 5).tolist(),
+        "board_in_world_rpy_deg": np.round(bw_rpy_deg, 4).tolist(),
+        "T_world_from_board": T_world_from_board.tolist(),
+        "T_world_from_arm_base": T_world_from_arm_base.tolist(),
         "board_in_tianji_base_xyz_m": np.round(board_in_base_xyz, 5).tolist(),
         "board_in_tianji_base_rpy_deg": np.round(np.rad2deg(board_in_base_rpy), 4).tolist(),
         "nominal_palm_in_knob_xyz_m": [float(v) for v in p_palm_rel],
         "nominal_palm_quat_wxyz": [float(v) for v in nominal_palm_quat_wxyz],
+        "T_sdk_flange_from_1204_base": T_SDK_FLANGE_FROM_1204_BASE[hand_side].tolist(),
         "T_sdk_flange_from_v12_palm": T_SDK_FLANGE_FROM_V12_PALM[hand_side].tolist(),
         "mount_provenance": MOUNT_CALIBRATION_PROVENANCE[hand_side],
         "ik_verification": {
             "n_holes_verified": len(hole_ik_records),
             "max_pos_err_mm": round(max_pos_err_mm, 5),
             "max_rot_err_deg": round(max_rot_err_deg, 5),
+            "min_joint_margin_deg": round(min_joint_margin_deg, 2),
+            "min_j67_coupling_margin_deg": round(min_j67_margin_deg, 2),
             "max_deep_penetrations_at_start": max_contacts_at_start,
             "all_within_ccs_limits_and_j6j7_coupling": True,
         },

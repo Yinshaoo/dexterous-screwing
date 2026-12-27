@@ -90,6 +90,63 @@ DEFAULT_MAX_FOLLOWING_ERR_DEG = 5.0
 
 
 # ==============================================================================
+# Authoritative `AGIMani/robot-sim-platform` Column Side-Mount Rig Constants
+# ==============================================================================
+# Exact transforms from `AGIMani/robot-sim-platform`:
+#   - `assets/embodiments/tianji_a32/rig.json`
+#   - `assets/robots/tianji_m6_s/dual_tianji.urdf`
+#   - `src/robot_sim/scenes/spec.py` (`tabletop_scene`)
+
+TIANJI_RIG_ROBOT_WORLD_XYZ_M = (0.0, -0.58, 0.0)
+TIANJI_RIG_ROBOT_WORLD_RPY_RAD = (0.0, 0.0, -1.5707963267948966)
+TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_XYZ_M = (0.25, -0.25, 0.0)
+TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_RPY_RAD = (0.0, 0.0, 0.0)
+
+TIANJI_RIG_SUPPORT_COLUMN: dict[str, tuple[float, float, float]] = {
+    "center_m": (-0.253, 0.253, 0.75),
+    "size_m": (0.1, 0.1, 1.5),
+}
+TIANJI_RIG_SUPPORT_FOOT: dict[str, tuple[float, float, float]] = {
+    "center_m": (-0.253, 0.253, 0.015),
+    "size_m": (0.4, 0.45, 0.03),
+}
+
+TIANJI_RIG_ARM_MOUNTS: dict[str, dict[str, tuple[float, float, float]]] = {
+    "left": {
+        "xyz_m": (-0.253, 0.203, 1.23),
+        "rpy_rad": (+1.57079633, -1.57079633, 0.0),
+    },
+    "right": {
+        "xyz_m": (-0.253, 0.303, 1.23),
+        "rpy_rad": (-1.57079633, -1.57079633, 0.0),
+    },
+}
+
+TIANJI_RIG_TABLETOP: dict[str, Any] = {
+    "center_m": (0.0, 0.0, 0.725),
+    "size_m": (1.2, 0.8, 0.05),
+    "top_z_m": 0.750,
+}
+
+# Natural elbow-out side-mount initial postures from `rig.json`
+TIANJI_RIG_INITIAL_ARM_Q_RAD: dict[str, np.ndarray] = {
+    "left": np.array([-0.122112, 0.747619, 1.663147, -1.886192, 0.971841, 0.34556, -0.362129], dtype=np.float64),
+    "right": np.array([0.249461, 1.088797, -1.915574, -1.895042, -1.185585, 0.452673, 0.385747], dtype=np.float64),
+}
+
+# Verified ergonomic birch-board placement on the `tabletop_scene` table (z_top = 0.750 m).
+# Board yaw = +90 deg aligns board +X with world +Y (forward away from the column at y = -0.577 m).
+DEFAULT_BOARD_IN_WORLD_XYZ_M: dict[str, tuple[float, float, float]] = {
+    "left": (-0.28, -0.06, 0.750),
+    "right": (+0.28, -0.06, 0.750),
+}
+DEFAULT_BOARD_IN_WORLD_RPY_DEG: dict[str, tuple[float, float, float]] = {
+    "left": (0.0, 0.0, 90.0),
+    "right": (0.0, 0.0, 90.0),
+}
+
+
+# ==============================================================================
 # Exact Physical Mounting Transforms (`robot-sim-platform` + `A3.2_v1.2`)
 # ==============================================================================
 
@@ -409,6 +466,106 @@ def apply_palm_orientation_adjustment(
     return out
 
 
+def get_world_from_arm_base_transform(hand_side: str) -> np.ndarray:
+    """Return exact `T_world_from_arm_base` (4x4, m) for the `robot-sim-platform` column side-mount."""
+    if hand_side not in VALID_HAND_SIDES:
+        raise ValueError(f"Invalid hand_side={hand_side!r}; expected {VALID_HAND_SIDES}")
+    T_w_root = pose_xyz_rpy_to_se3(TIANJI_RIG_ROBOT_WORLD_XYZ_M, TIANJI_RIG_ROBOT_WORLD_RPY_RAD)
+    T_root_bstl = pose_xyz_rpy_to_se3(
+        TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_XYZ_M,
+        TIANJI_RIG_COMBINED_ROOT_TO_BASE_STL_RPY_RAD,
+    )
+    mount = TIANJI_RIG_ARM_MOUNTS[hand_side]
+    T_bstl_arm = pose_xyz_rpy_to_se3(mount["xyz_m"], mount["rpy_rad"])
+    return T_w_root @ T_root_bstl @ T_bstl_arm
+
+
+def compute_board_in_arm_base_from_world(
+    hand_side: str,
+    *,
+    board_world_xyz_m: Sequence[float] | np.ndarray | None = None,
+    board_world_rpy_deg: Sequence[float] | np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map a world-frame tabletop birch board pose into MARVIN arm local base frame (`Base_L`/`Base_R`).
+
+    Because MARVIN `fx_kine` FK/IK operates strictly in the arm's own local base frame (`Base_L`/`Base_R`),
+    a column side-mounted arm (`rpy = [+/-pi/2, -pi/2, 0]` on `base_stl`) sees the horizontal tabletop rotated
+    by ~90 deg in arm base coordinates. Returns `(xyz_m[3], rpy_deg[3], T_arm_base_from_board[4,4])`.
+    """
+    if hand_side not in VALID_HAND_SIDES:
+        raise ValueError(f"Invalid hand_side={hand_side!r}; expected {VALID_HAND_SIDES}")
+    b_xyz = DEFAULT_BOARD_IN_WORLD_XYZ_M[hand_side] if board_world_xyz_m is None else board_world_xyz_m
+    b_rpy = DEFAULT_BOARD_IN_WORLD_RPY_DEG[hand_side] if board_world_rpy_deg is None else board_world_rpy_deg
+    T_world_board = pose_xyz_rpy_to_se3(b_xyz, np.deg2rad(np.asarray(b_rpy, dtype=np.float64)))
+    T_world_arm = get_world_from_arm_base_transform(hand_side)
+    T_arm_board = se3_inverse(T_world_arm) @ T_world_board
+    xyz_m, rpy_rad = se3_to_xyz_rpy(T_arm_board)
+    return xyz_m, np.rad2deg(rpy_rad), T_arm_board
+
+
+def default_board_pose_in_arm_base(hand_side: str) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return `(board_origin_xyz_m, board_rpy_deg)` in MARVIN local arm base frame for the column side-mount."""
+    xyz_m, rpy_deg, _ = compute_board_in_arm_base_from_world(hand_side)
+    return (
+        (round(float(xyz_m[0]), 6), round(float(xyz_m[1]), 6), round(float(xyz_m[2]), 6)),
+        (round(float(rpy_deg[0]), 4), round(float(rpy_deg[1]), 4), round(float(rpy_deg[2]), 4)),
+    )
+
+
+def calibrate_board_from_3_points(
+    p_c00_arm_m: Sequence[float] | np.ndarray,
+    p_c30_arm_m: Sequence[float] | np.ndarray,
+    p_c04_arm_m: Sequence[float] | np.ndarray,
+    *,
+    c00_board_xy_m: Sequence[float] = (-0.084, -0.124),
+    c30_board_xy_m: Sequence[float] = (+0.084, -0.124),
+    c04_board_xy_m: Sequence[float] = (-0.084, +0.124),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Recover exact `T_arm_base_from_board` directly from 3 measured MARVIN arm-base FK corner points.
+
+    Measured in the MARVIN arm's own local base frame (`Base_L`/`Base_R`), this 3-point calibration is
+    100% invariant to column mounting orientation (side-mount, upright, or tilted) and directly yields
+    `(board_origin_xyz_m[3], board_rpy_deg[3], T_arm_base_from_board[4,4])` for live deployment.
+    """
+    p00 = np.asarray(p_c00_arm_m, dtype=np.float64).reshape(3)
+    p30 = np.asarray(p_c30_arm_m, dtype=np.float64).reshape(3)
+    p04 = np.asarray(p_c04_arm_m, dtype=np.float64).reshape(3)
+    if not (np.isfinite(p00).all() and np.isfinite(p30).all() and np.isfinite(p04).all()):
+        raise ValueError("Non-finite 3-point calibration coordinates")
+
+    vx = p30 - p00
+    nx = float(np.linalg.norm(vx))
+    if nx < 1e-4:
+        raise ValueError("Degenerate 3-point calibration: corner (0,0) and (3,0) coincide")
+    ex = vx / nx
+
+    vy_raw = p04 - p00
+    vy_orth = vy_raw - float(np.dot(vy_raw, ex)) * ex
+    ny = float(np.linalg.norm(vy_orth))
+    if ny < 1e-4:
+        raise ValueError("Degenerate 3-point calibration: 3 corner points are collinear")
+    ey = vy_orth / ny
+    ez = np.cross(ex, ey)
+    ez = ez / float(np.linalg.norm(ez))
+
+    R_arm_board = np.column_stack([ex, ey, ez])
+    # Solve board origin from corner (0,0) local coordinates (x00, y00, 0)
+    x00, y00 = float(c00_board_xy_m[0]), float(c00_board_xy_m[1])
+    x30, y30 = float(c30_board_xy_m[0]), float(c30_board_xy_m[1])
+    x04, y04 = float(c04_board_xy_m[0]), float(c04_board_xy_m[1])
+    # Average origin estimate across all 3 points for minimal measurement noise
+    o00 = p00 - R_arm_board @ np.array([x00, y00, 0.0])
+    o30 = p30 - R_arm_board @ np.array([x30, y30, 0.0])
+    o04 = p04 - R_arm_board @ np.array([x04, y04, 0.0])
+    origin_m = (o00 + o30 + o04) / 3.0
+
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = R_arm_board
+    T[:3, 3] = origin_m
+    xyz_m, rpy_rad = se3_to_xyz_rpy(T)
+    return xyz_m, np.rad2deg(rpy_rad), T
+
+
 def compute_board_hole_palm_se3(
     *,
     board_origin_xyz_m: Sequence[float] | np.ndarray,
@@ -591,11 +748,20 @@ def load_tianji_sdk_modules(sdk_root: Path | str | None = None) -> tuple[Any, An
 
 @dataclass(frozen=True)
 class TianjiWorkspaceBounds:
-    """Safe Cartesian workspace limits in Tianji base frame (meters)."""
+    """Safe Cartesian workspace limits in Tianji arm local base frame (meters) + optional board-Z floor guard.
+
+    Note: On a column side-mounted arm (`rpy = [+/-90, -90, 0] deg`), MARVIN's arm local base `+Z` is
+    HORIZONTAL (along J1 out of the column), NOT world vertical! Therefore:
+      - `max_reach_m` enforces the rotation-invariant spherical reach cap (`<= 0.696 m`).
+      - `min_flange_z_m` / `max_flange_z_m` bound arm local base Z (default `[-0.696, +0.696] m`).
+      - `min_board_flange_z_m` (when set) enforces strict height clearance above the birch board / tabletop
+        surface in the **board frame**, independent of arm mounting orientation!
+    """
 
     max_reach_m: float = DEFAULT_MAX_REACH_M
-    min_flange_z_m: float = -0.35
-    max_flange_z_m: float = 0.85
+    min_flange_z_m: float = -DEFAULT_MAX_REACH_M
+    max_flange_z_m: float = DEFAULT_MAX_REACH_M
+    min_board_flange_z_m: float | None = 0.0
 
     def check_flange_xyz(self, xyz_m: Sequence[float] | np.ndarray) -> None:
         p = np.asarray(xyz_m, dtype=np.float64).reshape(3)
@@ -608,7 +774,22 @@ class TianjiWorkspaceBounds:
             )
         if p[2] < self.min_flange_z_m or p[2] > self.max_flange_z_m:
             raise TianjiSafetyAbortError(
-                f"Flange target Z={p[2]:.4f} m outside safe Z bounds [{self.min_flange_z_m:.3f}, {self.max_flange_z_m:.3f}] m"
+                f"Flange target arm-base Z={p[2]:.4f} m outside safe Z bounds [{self.min_flange_z_m:.3f}, {self.max_flange_z_m:.3f}] m"
+            )
+
+    def check_flange_in_board_frame(
+        self,
+        T_base_flange_m: np.ndarray,
+        T_base_board_m: np.ndarray,
+    ) -> None:
+        if self.min_board_flange_z_m is None:
+            return
+        T_board_flange = se3_inverse(T_base_board_m) @ np.asarray(T_base_flange_m, dtype=np.float64).reshape(4, 4)
+        z_board = float(T_board_flange[2, 3])
+        if not math.isfinite(z_board) or z_board < float(self.min_board_flange_z_m) - 1e-6:
+            raise TianjiSafetyAbortError(
+                f"Flange target board-frame Z={z_board:.4f} m breaches tabletop floor guard "
+                f"min_board_flange_z_m={self.min_board_flange_z_m:.4f} m"
             )
 
 
@@ -627,8 +808,8 @@ class TianjiMarvinArmAdapter:
         hand_side: str = "left",
         hand_model: str = A3_HAND_MODEL_V12,
         sdk_root: Path | str | None = None,
-        board_origin_xyz_m: Sequence[float] = (0.58, 0.0, 0.0),
-        board_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
+        board_origin_xyz_m: Sequence[float] | None = None,
+        board_rpy_deg: Sequence[float] | None = None,
         nominal_palm_in_knob_xyz_m: Sequence[float] = (0.0, 0.0, 0.12),
         nominal_palm_quat_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
         orient_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
@@ -690,8 +871,15 @@ class TianjiMarvinArmAdapter:
         self.max_ik_jump_deg = float(max_ik_jump_deg)
         self.max_glide_step_m = float(max_glide_step_m)
 
-        self.board_origin_xyz_m = np.asarray(board_origin_xyz_m, dtype=np.float64).reshape(3).copy()
-        self.board_rpy_deg = np.asarray(board_rpy_deg, dtype=np.float64).reshape(3).copy()
+        def_b_xyz, def_b_rpy = default_board_pose_in_arm_base(hand_side)
+        if board_origin_xyz_m is None and board_rpy_deg is None:
+            eff_b_xyz: Sequence[float] = def_b_xyz
+            eff_b_rpy: Sequence[float] = def_b_rpy
+        else:
+            eff_b_xyz = def_b_xyz if board_origin_xyz_m is None else board_origin_xyz_m
+            eff_b_rpy = (0.0, 0.0, 0.0) if board_rpy_deg is None else board_rpy_deg
+        self.board_origin_xyz_m = np.asarray(eff_b_xyz, dtype=np.float64).reshape(3).copy()
+        self.board_rpy_deg = np.asarray(eff_b_rpy, dtype=np.float64).reshape(3).copy()
         self.nominal_palm_in_knob_xyz_m = np.asarray(nominal_palm_in_knob_xyz_m, dtype=np.float64).reshape(3).copy()
         self.nominal_palm_quat_wxyz = np.asarray(nominal_palm_quat_wxyz, dtype=np.float64).reshape(4).copy()
         self.orient_rpy_deg = self._validate_orient_rpy_deg(orient_rpy_deg)
@@ -948,6 +1136,8 @@ class TianjiMarvinArmAdapter:
         self._assert_not_estopped()
         T_m = np.asarray(T_base_flange_m, dtype=np.float64).reshape(4, 4)
         self.workspace_bounds.check_flange_xyz(T_m[:3, 3])
+        T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
+        self.workspace_bounds.check_flange_in_board_frame(T_m, T_base_board)
         if self._kine is None:
             raise TianjiSDKUnavailableError("Tianji kinematics solver is not initialized")
 
@@ -1161,7 +1351,12 @@ class TianjiMarvinArmAdapter:
         lift_z_m: float = 0.045,
         hand_verified_open: bool = True,
     ) -> dict[str, Any]:
-        """Lift palm straight up in arm base Z by strictly positive `lift_z_m` after verifying hand is open."""
+        """Lift palm straight UP along the board surface normal (+Z_board = world UP) after verifying hand is open.
+
+        Critical coordinate safety: on a column side-mounted Tianji arm (`rpy = [+/-90, -90, 0] deg`), MARVIN
+        arm local base `+Z` is HORIZONTAL (pointing out of the column), NOT vertically up. Lifting along
+        `T_base_board[:3, 2]` guarantees true vertical retraction away from the birch board for ANY arm mount!
+        """
         self._assert_not_estopped()
         if not hand_verified_open:
             raise TianjiSafetyAbortError("ARM INTERLOCK: refused retract while hand is not verified open!")
@@ -1169,8 +1364,10 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError(f"ARM INTERLOCK: retract_safe requires strictly positive lift_z_m > 0, got {lift_z_m!r}")
         st = self.read_state()
         T_palm_now = self.fk_palm_se3_m(st["q_deg"])
+        T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
+        board_up_in_arm_base = T_base_board[:3, 2]
         T_retract = T_palm_now.copy()
-        T_retract[2, 3] += float(lift_z_m)
+        T_retract[:3, 3] = T_palm_now[:3, 3] + board_up_in_arm_base * float(lift_z_m)
         rec = self.align_palm_pose(T_retract, hand_verified_open=True, lock_after=False)
         self._current_board_xyz_m[2] += float(lift_z_m)
         return rec

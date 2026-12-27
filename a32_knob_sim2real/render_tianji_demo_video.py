@@ -46,12 +46,12 @@ def _draw_force_panel(
     sub_f3: list[float],
     font_xs,
 ) -> None:
-    pw, ph = 290, 86
+    pw, ph = 314, 86
     draw.rectangle([x0, y0, x0 + pw, y0 + ph], fill=(14, 18, 26, 224), outline=(72, 84, 102))
     draw.text((x0 + 8, y0 + 5), "Fingertip 3D Force (4.0 N Limit)", fill=(230, 238, 248), font=font_xs)
 
-    bar_x0 = x0 + 58
-    bar_w = 168
+    bar_x0 = x0 + 62
+    bar_w = 184
     max_n = 6.0
     red_x = bar_x0 + int(round(bar_w * (4.0 / max_n)))
     for idx, (nm, val, sval) in enumerate(zip(("Thumb", "Index", "Middle"), f3, sub_f3, strict=True)):
@@ -65,7 +65,7 @@ def _draw_force_panel(
         sx = bar_x0 + int(round(bar_w * min(1.0, max(0.0, float(sval) / max_n))))
         if sval > 0.15:
             draw.line([(sx, by + 1), (sx, by + 14)], fill=(235, 242, 250, 210), width=2)
-        draw.text((bar_x0 + bar_w + 6, by), f"{val:4.2f}N", fill=col, font=font_xs)
+        draw.text((bar_x0 + bar_w + 8, by), f"{val:4.2f}N", fill=col, font=font_xs)
     draw.line([(red_x, y0 + 22), (red_x, y0 + 78)], fill=(255, 76, 76), width=2)
 
 
@@ -76,14 +76,14 @@ def _draw_tianji_arm_panel(
     tel: dict[str, Any],
     font_xs,
 ) -> None:
-    pw, ph = 290, 52
+    pw, ph = 314, 52
     draw.rectangle([x0, y0, x0 + pw, y0 + ph], fill=(14, 18, 26, 224), outline=(72, 84, 102))
     locked = bool(tel.get("wrist_locked", False))
     lock_txt = f"LOCKED (drift {tel.get('wrist_drift_mm', 0.0):.2f}mm)" if locked else f"7-DoF {tel.get('phase', 'MOVE')}"
     lock_col = (84, 228, 148) if locked else (96, 196, 255)
     draw.text((x0 + 8, y0 + 5), f"Tianji M6-S Wrist: {lock_txt}", fill=lock_col, font=font_xs)
     qd = tel.get("arm_q_deg", [0.0] * 7)
-    j_str = f"J1..4: {qd[0]:+.0f} {qd[1]:+.0f} {qd[2]:+.0f} {qd[3]:+.0f}  J5..7: {qd[4]:+.0f} {qd[5]:+.0f} {qd[6]:+.0f}"
+    j_str = f"J1-4:{qd[0]:+.0f} {qd[1]:+.0f} {qd[2]:+.0f} {qd[3]:+.0f}  J5-7:{qd[4]:+.0f} {qd[5]:+.0f} {qd[6]:+.0f}"
     draw.text((x0 + 8, y0 + 28), j_str, fill=(210, 220, 232), font=font_xs)
 
 
@@ -126,6 +126,7 @@ def _init_render_worker(
     obs_modality: str,
     knobs: list[dict[str, Any]],
     summary: dict[str, Any],
+    T_world_from_board: list[list[float]] | None = None,
 ) -> None:
     m = mujoco.MjModel.from_xml_path(scene_xml)
     m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), 1280)
@@ -137,24 +138,28 @@ def _init_render_worker(
     d = mujoco.MjData(m)
     renderer = mujoco.Renderer(m, height=view_h, width=view_w)
 
-    y_sign = 1.0 if hand_side != "right" else -1.0
-    az_sign = 1.0 if hand_side != "right" else -1.0
+    T_wb = np.eye(4, dtype=np.float64) if T_world_from_board is None else np.asarray(T_world_from_board, dtype=np.float64).reshape(4, 4)
+    is_right = hand_side == "right"
+    x_side = +1.0 if is_right else -1.0
 
-    # Left panel: wide 3/4 view clearly showcasing the full 7-DoF Tianji M6-S arm + adapter + A3.2_v1.2 hand + board!
+    # Left panel: unobstructed front-outside 3/4 view showing the FULL `robot-sim-platform` column side-mounted rig:
+    #   ground footplate (z=0..0.03m) + 100mm x 1.5m vertical column + z=1.23m side-mounted shoulder +
+    #   7-DoF Tianji MARVIN M6-S arm + 6-piece adapter + A3.2_v1.2 hand + tabletop (z=0.75m) & birch board!
     cam_left = mujoco.MjvCamera()
     cam_left.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam_left.lookat[:] = [-0.20, 0.03 * y_sign, 0.20]
-    cam_left.distance = 1.02 if mode == "all20" else 0.92
-    cam_left.azimuth = 128.0 * az_sign
-    cam_left.elevation = -26.0
+    cam_left.lookat[:] = [0.16 * x_side, -0.26, 0.78]
+    cam_left.distance = 2.15
+    # Front-outside 3/4 view from +Y side looking back toward the column so the column NEVER occludes the arm or board
+    cam_left.azimuth = -138.0 if is_right else -42.0
+    cam_left.elevation = -18.0
 
-    # Right panel: crisp front-top close-up centered on active knob & A3.2_v1.2 fingers (+ adapter visible behind)
+    # Right panel: crisp front-side close-up centered on active knob & A3.2_v1.2 fingers in world coordinates
     cam_right = mujoco.MjvCamera()
     cam_right.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam_right.lookat[:] = [0.0, 0.0, 0.058]
-    cam_right.distance = 0.22 if mode == "all20" else 0.21
-    cam_right.azimuth = 92.0 * az_sign
-    cam_right.elevation = -28.0
+    cam_right.lookat[:] = (T_wb @ np.array([0.0, 0.0, 0.058, 1.0]))[:3]
+    cam_right.distance = 0.24 if mode == "all20" else 0.22
+    cam_right.azimuth = -150.0 if is_right else -30.0
+    cam_right.elevation = -26.0
 
     _WORKER_STATE.clear()
     _WORKER_STATE.update({
@@ -163,6 +168,7 @@ def _init_render_worker(
         "renderer": renderer,
         "cam_left": cam_left,
         "cam_right": cam_right,
+        "T_wb": T_wb,
         "view_w": view_w,
         "view_h": view_h,
         "mode": mode,
@@ -181,6 +187,7 @@ def _render_one_frame(task: tuple[np.ndarray, dict[str, Any]]) -> np.ndarray:
     qpos, tel = task
     st = _WORKER_STATE
     m, d = st["m"], st["d"]
+    T_wb = st["T_wb"]
     d.qpos[:] = qpos
     d.qvel[:] = 0.0
     mujoco.mj_forward(m, d)
@@ -190,9 +197,11 @@ def _render_one_frame(task: tuple[np.ndarray, dict[str, Any]]) -> np.ndarray:
 
     k_idx = int(tel["k"])
     kx, ky = float(st["knobs"][k_idx]["xy_m"][0]), float(st["knobs"][k_idx]["xy_m"][1])
-    palm_z = float(tel["palm_xyz"][2])
-    z_track = 0.056 + 0.35 * max(0.0, palm_z - 0.175)
-    st["cam_right"].lookat[:] = [kx - 0.015, ky, z_track]
+    board_z0 = float(T_wb[2, 3])
+    palm_z_rel = float(tel["palm_xyz"][2]) - board_z0
+    z_track_rel = 0.056 + 0.35 * max(0.0, palm_z_rel - 0.175)
+    look_w = (T_wb @ np.array([kx - 0.015, ky, z_track_rel, 1.0]))[:3]
+    st["cam_right"].lookat[:] = look_w
     st["renderer"].update_scene(d, camera=st["cam_right"])
     img_r = st["renderer"].render()
 
@@ -228,8 +237,8 @@ def _render_one_frame(task: tuple[np.ndarray, dict[str, Any]]) -> np.ndarray:
     draw.text((14, 30), f"{mod_txt}  |  Phase: {phase}", fill=p_col, font=st["font_sm"])
     draw.text((W - 148, 15), "1.0x Real-Time", fill=(120, 232, 152), font=st["font_md"])
 
-    draw.rectangle([10, TOP_H + 8, 244, TOP_H + 30], fill=(14, 18, 26, 200))
-    draw.text((16, TOP_H + 12), "Tianji M6-S 7-DoF + Adapter Overview", fill=(232, 238, 245), font=st["font_xs"])
+    draw.rectangle([10, TOP_H + 8, 312, TOP_H + 30], fill=(14, 18, 26, 200))
+    draw.text((16, TOP_H + 12), "Tianji M6-S Column Side-Mount (z=1.23m)", fill=(232, 238, 245), font=st["font_xs"])
     if st["mode"] == "all20":
         _draw_4x5_grid(draw, 10, H - BOT_H - 142, st["knobs"], tel["completed"], k_idx, st["font_xs"])
 
@@ -237,8 +246,8 @@ def _render_one_frame(task: tuple[np.ndarray, dict[str, Any]]) -> np.ndarray:
     lbl_r = "A3.2_v1.2 Hand Close-Up" if st["mode"] == "single" else f"Close-Up (Knob {k_idx + 1:02d}/{s['n_knobs']})"
     draw.text((VIEW_W + 16, TOP_H + 12), lbl_r, fill=(232, 238, 245), font=st["font_xs"])
 
-    _draw_force_panel(draw, W - 300, TOP_H + 8, tel["f3"], tel["sub_f3"], st["font_xs"])
-    _draw_tianji_arm_panel(draw, W - 300, TOP_H + 100, tel, st["font_xs"])
+    _draw_force_panel(draw, W - 324, TOP_H + 8, tel["f3"], tel["sub_f3"], st["font_xs"])
+    _draw_tianji_arm_panel(draw, W - 324, TOP_H + 100, tel, st["font_xs"])
 
     n_done = sum(1 for c in tel["completed"] if c)
     if st["mode"] == "single":
@@ -303,6 +312,7 @@ def render_tianji_demo_video(
             trace_meta["obs_modality"],
             trace_meta["knobs"],
             trace_meta["summary"],
+            trace_meta.get("T_world_from_board"),
         ),
     ) as pool:
         with imageio.get_writer(

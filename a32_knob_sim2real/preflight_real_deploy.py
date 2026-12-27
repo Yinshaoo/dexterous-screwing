@@ -42,10 +42,15 @@ from a32_knob_sim2real.tactile_proxy import (
     VALID_MODALITIES,
 )
 from a32_knob_sim2real.tianji_arm import (
+    DEFAULT_BOARD_IN_WORLD_RPY_DEG,
+    DEFAULT_BOARD_IN_WORLD_XYZ_M,
     MOUNT_CALIBRATION_PROVENANCE,
+    TIANJI_RIG_ARM_MOUNTS,
     compute_board_hole_palm_se3,
+    default_board_pose_in_arm_base,
     flange_pose_to_palm_pose,
     get_flange_from_palm_transform,
+    get_world_from_arm_base_transform,
     palm_pose_to_flange_pose,
     probe_tianji_sdk_environment,
     require_bundle_hand_pose,
@@ -62,8 +67,8 @@ def run_preflight_checks(
     task: str = "single_screw",
     tianji_sdk_root: Path | str | None = None,
     hand_hardware_config: Path | str | None = None,
-    board_origin_xyz_m: Sequence[float] = (0.58, 0.0, 0.0),
-    board_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
+    board_origin_xyz_m: Sequence[float] | None = None,
+    board_rpy_deg: Sequence[float] | None = None,
     orient_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
     run_dry_run: bool = False,
     n_screws: int = 20,
@@ -74,12 +79,31 @@ def run_preflight_checks(
     if task not in ("single_screw", "multi_screw"):
         raise ValueError(f"Invalid task={task!r}; expected 'single_screw' or 'multi_screw'")
 
+    def_b_xyz, def_b_rpy = default_board_pose_in_arm_base(hand_side)
+    if board_origin_xyz_m is None and board_rpy_deg is None:
+        eff_board_xyz = def_b_xyz
+        eff_board_rpy = def_b_rpy
+    else:
+        eff_board_xyz = def_b_xyz if board_origin_xyz_m is None else tuple(float(v) for v in board_origin_xyz_m)
+        eff_board_rpy = (0.0, 0.0, 0.0) if board_rpy_deg is None else tuple(float(v) for v in board_rpy_deg)
+
     bpath = Path(bundle_path)
     report: dict[str, Any] = {
         "task": task,
         "hand_side": hand_side,
         "sdk_version_required": A3_SDK_VERSION,
         "bundle_input": str(bpath),
+        "mount_configuration": "robot_sim_platform_column_side_mount",
+        "arm_mount_on_base_stl": TIANJI_RIG_ARM_MOUNTS[hand_side],
+        "default_board_in_world": {
+            "xyz_m": list(DEFAULT_BOARD_IN_WORLD_XYZ_M[hand_side]),
+            "rpy_deg": list(DEFAULT_BOARD_IN_WORLD_RPY_DEG[hand_side]),
+        },
+        "board_in_arm_base": {
+            "xyz_m": list(eff_board_xyz),
+            "rpy_deg": list(eff_board_rpy),
+        },
+        "T_world_from_arm_base": np.round(get_world_from_arm_base_transform(hand_side), 6).tolist(),
         "checks": {},
         "warnings": [],
         "blocking_issues": [],
@@ -184,8 +208,8 @@ def run_preflight_checks(
         report["blocking_issues"].append(str(exc))
     else:
         T_palm = compute_board_hole_palm_se3(
-            board_origin_xyz_m=board_origin_xyz_m,
-            board_rpy_deg=board_rpy_deg,
+            board_origin_xyz_m=eff_board_xyz,
+            board_rpy_deg=eff_board_rpy,
             hole_xy_m=(0.0, 0.0),
             z_lift_m=0.0,
             nominal_palm_in_knob_xyz_m=nom_pos,
@@ -280,8 +304,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--task", choices=("single_screw", "multi_screw"), default="single_screw")
     p.add_argument("--tianji-sdk-root", type=Path, default=None, help="Path to local AGIMani/a3.2-tianji-arm-hand-control clone.")
     p.add_argument("--hand-hardware-config", type=Path, default=None, help="Optional a32_hardware.json path.")
-    p.add_argument("--board-origin-xyz", type=_parse_vec3, default=(0.58, 0.0, 0.0), help="Board origin x,y,z (m) in arm base.")
-    p.add_argument("--board-rpy-deg", type=_parse_vec3, default=(0.0, 0.0, 0.0), help="Board roll,pitch,yaw (deg) in arm base.")
+    p.add_argument("--board-origin-xyz", type=_parse_vec3, default=None, help="Board origin x,y,z (m) in MARVIN arm base (default: column side-mount rig).")
+    p.add_argument("--board-rpy-deg", type=_parse_vec3, default=None, help="Board roll,pitch,yaw (deg) in MARVIN arm base (default: column side-mount rig).")
     p.add_argument("--orient-rpy-deg", type=_parse_vec3, default=(0.0, 0.0, 0.0), help="Extra palm roll,pitch,yaw adjustment (deg).")
     p.add_argument("--run-dry-run", action="store_true", help="Also execute offline 50 Hz SDK 2.0.0 dry-run check.")
     p.add_argument("--n-screws", type=int, default=20, help="Number of screws for multi_screw dry-run check.")

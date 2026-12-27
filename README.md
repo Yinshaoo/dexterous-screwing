@@ -2,29 +2,144 @@
 
 # Dexterous Screwing
 
-**High-Speed & Disturbance-Robust Multi-Finger Dexterous Screwing on the A3.2 20-DoF Anthropomorphic Hand**
+**Real-Hardware-Ready Dexterous Screwing & In-Hand Manipulation on Column Side-Mounted Tianji MARVIN M6-S (7-DoF) + A3.2_v1.2 (20-DoF, 27-DoF Total)**
 
 [![Simulation](https://img.shields.io/badge/Physics-Newton%201.9%20%7C%20SolverMuJoCo-0A66C2?style=flat-square)](https://github.com/newton-physics/newton)
 [![RL](https://img.shields.io/badge/RL-PyTorch%20%7C%20SB3%20PPO-EE4C2C?style=flat-square)](https://stable-baselines3.readthedocs.io/)
-[![Hand](https://img.shields.io/badge/Hand-A3.2%2020--DoF%20Left%20Hand-2EA44F?style=flat-square)](#architecture--physical-contracts)
+[![Hardware](https://img.shields.io/badge/Platform-Tianji%20MARVIN%20M6--S%20%2B%20A3.2__v1.2%20(27--DoF)-2EA44F?style=flat-square)](#tianji-marvin-m6-s--a32_v12-27-dof-column-side-mount-assembly)
+[![SDK](https://img.shields.io/badge/Control-A3%20SDK%202.0.0%20%7C%20%E2%89%A44.0N%20%7C%202%C3%972%20Matrix-FF6F00?style=flat-square)](#real-hardware-readiness--three-tier-gono-go-checklist)
+[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-106%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
 [![Playback](https://img.shields.io/badge/All%20Videos-1.0x%20Real%20Sim%20Time-8957E5?style=flat-square)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.4.0)
-[![Sim2Real](https://img.shields.io/badge/Sim--to--Real-Pure%20Proprioception%20%7C%20%E2%89%A44N-FF6F00?style=flat-square)](a32_knob_sim2real/)
 
-*Pure finger-contact manipulation — zero tool/knob actuators, zero external torque injection, zero weld constraints, and strictly `0.0°` wrist yaw.*
+*Pure finger-contact manipulation — zero tool/knob actuators, zero external torque injection, zero weld constraints, `0.0` privileged leakage, and strictly `0.0°` wrist yaw.*
 
-[Watch Full-HD 1.0x MP4 & Deploy Bundle (`v0.4.0`)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.4.0) · [Sim-to-Real Deploy Guide](a32_knob_sim2real/README.md) · [Tianji MARVIN Real-Hardware Guide](docs/tianji-real-hardware-deploy.md) · [Benchmark Summary](#benchmark-summary) · [Quick Start](#quick-start) · [Repo Map](docs/repo-map.md) · [Dev Workflow](docs/development-workflow.md)
+[Tianji 27-DoF Showcase](#tianji-marvin-m6-s--a32_v12-27-dof-column-side-mount-assembly) · [Real-Hardware Go/No-Go](#real-hardware-readiness--three-tier-gono-go-checklist) · [Demo Progress & Benchmarks](#repository-demo-progress--benchmark-summary) · [Hand-Only Visual Showcase](#visual-showcase-core-hand-only-benchmarks-10x-real-time) · [Quick Start](#quick-start) · [Tianji Deploy Guide](docs/tianji-real-hardware-deploy.md) · [Sim-to-Real Guide](a32_knob_sim2real/README.md) · [Repo Map](docs/repo-map.md)
 
 </div>
 
 ---
 
-## Visual Showcase (All 1.0x Real Simulation Time)
+## Tianji MARVIN M6-S + `A3.2_v1.2` (27-DoF) Column Side-Mount Assembly
+
+Full-arm real-hardware integration aligned strictly to `AGIMani/robot-sim-platform` (`rig.json`, `dual_tianji.urdf`, `tabletop_scene`): **Tianji MARVIN M6-S-CCS-696-V4.0 (7-DoF)** arms side-mounted at **`z = 1.23 m`** on a **`100 mm × 100 mm × 1.50 m`** vertical center column with ground footplate (`0.40 × 0.45 × 0.03 m`), 6-piece flange adapter (`T_sdk_flange_from_v12_palm`: `xyz = [-0.82, ±0.02, +22.14] mm`), and official **`A3.2_v1.2` (20-DoF, left & right, 24 convex hulls/hand)** under **`A3 C++ Control SDK 2.0.0`** (`AA 55` + CRC-16 Modbus over USB CDC / TCP `5001`, strict rotary caps, fail-closed chirality & E-stop guards).
+
+- **Verified `robot-sim-platform` Workbench Geometry (Both Arms)**: Birch board placed flush on the `1.2 × 0.8 m` tabletop (`z_top = 0.750 m`) at `world_xyz = [-0.28, -0.06, +0.750] m` (left) / `[+0.28, -0.06, +0.750] m` (right), `world_rpy = [0, 0, +90°]` — **`<= 0.049 mm`** IK position error, **`<= 0.011°`** orientation error, **`>= 18.9°`** joint-limit margin across all 7 joints × 40 hole/clearance poses (`>= 25.0°` left), **`>= 21.6°`** Pilot-CCS J6–J7 coupling margin, and **`0.000 N`** collision across column, ground footplate, workbench table, birch board, neighbor knobs, and arm links.
+- **Clean Arm/Hand Control Split & Side-Mount Coordinate Safety**: The 7-DoF Tianji arm executes bounded quintic lift/glide/lower transits with fingers verified open, then **rigidly locks the wrist** (`<= 0.26 mm` / `<= 0.037°` max drift) while the 50 Hz pure-NumPy `A3.2_v1.2` policy tightens each knob (`≤ 4.0 N` force budget, `0.0` privileged leakage). Because MARVIN `fx_kine` operates in arm local base coordinates (`Base_L`/`Base_R`, where `+Z` is horizontal out of the column), `retract_safe()` lifts strictly along the **board surface normal `+Z_board` (= world UP)**, `TianjiWorkspaceBounds` enforces a board-frame tabletop floor guard, and `calibrate_board_from_3_points()` recovers exact `T_arm_base_from_board` directly from 3 measured MARVIN FK corner points.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/tianji_a32_v12_single_left_no_tactile.gif" alt="Column Side-Mounted Tianji MARVIN M6-S + A3.2_v1.2 Left Single-Screw (no_tactile, 197D)" width="100%"/>
+      <br/>
+      <sub><b>Single-Screw — Left <code>no_tactile</code> (197D, Tier 1 First Commissioning Target)</b><br/>Column Side-Mount (<code>z=1.23 m</code>) → Locked-Wrist Screwing (<code>51.1 RPM</code>, <code>95.5% ≤ 4.0 N</code>, <code>0.000 N</code> col) → Safe Retract</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/tianji_a32_v12_all20_highlight.gif" alt="Column Side-Mounted Tianji MARVIN M6-S + A3.2_v1.2 Left 20/20 Multi-Screw Board Highlight (no_tactile, 197D)" width="100%"/>
+      <br/>
+      <sub><b>20/20 Multi-Screw Board — Left <code>no_tactile</code> (197D) Highlight</b><br/>7-DoF Quintic Arm Transit + Locked-Wrist Screwing (<code>20/20</code>, <code>+180.2</code> turns, <code>52.0 RPM</code>, <code>0.000 N</code> col)</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/media/tianji_a32_v12_2x2_showcase.png" alt="Column Side-Mounted Tianji MARVIN M6-S + A3.2_v1.2 2x2 Matrix Visual Comparison (Left/Right x no_tactile/with_tactile, Single and 20/20 Board)" width="100%"/>
+</p>
+<p align="center">
+  <sub><i><b>2×2 Column Side-Mount Visual Comparison</b> — Top-Left: Single Left <code>no_tactile</code> (<code>51.1 RPM</code>) · Top-Right: Single Right <code>with_tactile</code> (<code>66.2 RPM</code>) · Bottom-Left: 20/20 Left <code>with_tactile</code> final state (<code>73.0 RPM</code>, all <code>20/20</code> flush) · Bottom-Right: 20/20 Right <code>no_tactile</code> arm transit (<code>46.0 RPM</code>).</i></sub>
+</p>
+
+### Verified 2×2 Closed-Loop 27-DoF Column Side-Mount Demo Metrics (`run_tianji_demos.py`, Pure CPU)
+
+All 8 full-arm closed-loop rollouts (`Single-Screw` × 4 and `4×5 20-Screw Board` × 4) ran with **`0.0` privileged leakage**, **`0` SDK `2.0.0` rotary limit violations**, **`0` Tianji CCS joint/coupling violations**, and **`0.000 N`** collision across birch board, workbench table, vertical column, footplate, neighbor knobs, and arm/adapter links:
+
+| 27-DoF Column Side-Mount Demo (`A3.2_v1.2` + `SDK 2.0.0`) | Actor Dim | Completed | Total Turns | Mean RPM | `≤ 4.0 N` Force | Mean P90 Force | Board / Table / Col / Nbr / Arm | Max Wrist Drift | Min Joint / J6–J7 Margin | IK Err (`mm / deg`) | 1.0× Duration |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Single Left `no_tactile`** *(Tier 1)* | `197D` | **1 / 1** | `9.02` | **51.1** | **95.46%** | `2.60 N` | **0.000 N (all 5)** | `0.18 mm` / `0.032°` | `29.7° / 29.7°` | `0.034 / 0.009` | `13.84 s` |
+| **Single Left `with_tactile`** | `233D` | **1 / 1** | `9.01` | **72.8** | **95.15%** | `2.44 N` | **0.000 N (all 5)** | `0.16 mm` / `0.028°` | `29.7° / 29.7°` | `0.034 / 0.009` | `10.68 s` |
+| **Single Right `no_tactile`** | `197D` | **1 / 1** | `9.01` | **45.2** | **94.98%** | `3.21 N` | **0.000 N (all 5)** | `0.15 mm` / `0.027°` | `28.4° / 28.4°` | `0.027 / 0.007` | `15.20 s` |
+| **Single Right `with_tactile`** | `233D` | **1 / 1** | `9.02` | **66.2** | **94.87%** | `3.37 N` | **0.000 N (all 5)** | `0.13 mm` / `0.022°` | `28.4° / 28.4°` | `0.027 / 0.007` | `11.44 s` |
+| **20/20 Board Left `no_tactile`** *(Tier 1)* | `197D` | **20 / 20** | `180.24` | **52.0** | **95.97%** | `2.50 N` | **0.000 N (all 5)** | `0.26 mm` / `0.037°` | `25.0° / 25.7°` | `0.049 / 0.011` | `242.36 s` |
+| **20/20 Board Left `with_tactile`** | `233D` | **20 / 20** | `180.29` | **73.0** | **94.86%** | `2.42 N` | **0.000 N (all 5)** | `0.21 mm` / `0.030°` | `25.0° / 25.7°` | `0.049 / 0.011` | `182.44 s` |
+| **20/20 Board Right `no_tactile`** | `197D` | **20 / 20** | `180.31` | **46.0** | **94.97%** | `3.12 N` | **0.000 N (all 5)** | `0.20 mm` / `0.031°` | `18.9° / 21.6°` | `0.047 / 0.010` | `269.60 s` |
+| **20/20 Board Right `with_tactile`** | `233D` | **20 / 20** | `180.29` | **65.7** | **95.13%** | `3.35 N` | **0.000 N (all 5)** | `0.18 mm` / `0.030°` | `18.9° / 21.6°` | `0.047 / 0.010` | `199.12 s` |
+
+---
+
+## Real-Hardware Readiness & Three-Tier Go/No-Go Checklist
+
+Full wiring, column side-mount & flange↔`A3.2_v1.2` transform provenance, MARVIN arm-base coordinate notes, E-stop architecture, and live CLI reference live in **[`docs/tianji-real-hardware-deploy.md`](docs/tianji-real-hardware-deploy.md)**. Hardware execution is governed by three fail-closed readiness tiers:
+
+| Readiness Tier | Configuration | Status | Gate Rationale & Required Unlock Conditions |
+| :--- | :--- | :---: | :--- |
+| **Tier 1** | **Left Arm (Arm A) + Left Hand `no_tactile` (`197D`)** | **CONDITIONAL GO**<br>*(First Commissioning Target)* | Software, weights, SDK `2.0.0` transport, side-mount coordinate safety (`retract_safe` board-normal lift, tabletop floor guard, 3-point calibration), and 27-DoF demos 100% verified. Requires completing the **4-step on-site pre-energize sequence** below before live contact. |
+| **Tier 2** | **Right Arm (Arm B) + Right Hand** | **LOCKED (NO-GO)** | Upstream `AGIMani/a3.2-tianji-arm-hand-control` only field-tested Arm A + left hand; right flange transform is a simulation mirror; SDK `2.0.0` linear linkage table uses left-hand parameters.<br>**Unlock**: Free-air Arm B FK/IK verification + physical right-hand slot/linkage calibration against delivery config + explicit `--ack-right-hand-linkage --confirm-right-arm-unverified`. |
+| **Tier 3** | **`with_tactile` (`233D`, 36D `kFunTouchData 0x04`)** | **LOCKED (NO-GO)** | All exported `with_tactile` bundles carry `calibrated_for_hardware=False` (`uses_iq_feed_0x212=False`; strictly separated from motor IQ feedforward `setTouchIqFeed` / CAN `0x212`).<br>**Unlock**: Confirm physical `kFunTouchData (0x04)` skin arrays are installed, calibrate per-slot Newton full-scale & taxel aggregation, and run 3.0 s `zeroTouch()` host-side baseline subtraction. |
+
+### Tier 1 On-Site 4-Step Pre-Energize Commissioning Sequence (Left `no_tactile`)
+1. **Offline Pure-CPU Preflight & Dry-Run** ([`preflight_real_deploy.py`](a32_knob_sim2real/preflight_real_deploy.py)): Verify bundle SHA-256, `0.0` leakage, `< 1e-6` NumPy parity, Linux x86-64 `TIANJI_SDK_ROOT`, column side-mount `T_world_from_arm_base` & flange↔palm SE(3) round-trip, and 50 Hz SDK `2.0.0` dry-run (`0` rotary violations).
+2. **Host, E-Stop & FUN `0x01` Handshake Check** ([`hand_transport.py`](a32_knob_sim2real/hand_transport.py)): Confirm Linux x86-64 PC, `dialout` group for `/dev/ttyACM*` (or Ethernet TCP `5001` + MARVIN IP), physical E-stop in hand + software E-stop (`FUN 0x21` broadcast off + MIT zero-vel/iq hold + MARVIN `state=0`), and FUN `0x01` reporting `proto_major=1, app_major=1, hand_side=left`.
+3. **Free-Air Wrist Alignment (`--align-only` & `--nudge-rpy-deg`)** ([`deploy_real_hand.py`](a32_knob_sim2real/deploy_real_hand.py)): Run with fingers encoder-verified open at `+45 mm` air clearance above a dummy knob to verify actual flange clocking and `~22.1 mm` adapter Z-height before lowering to `z = 0`.
+4. **3-Point Birch Board Calibration** (`calibrate_board_from_3_points` in [`tianji_arm.py`](a32_knob_sim2real/tianji_arm.py)): Teach physical `(board_origin_xyz, board_rpy_deg)` directly in MARVIN arm local base frame (`Base_L`) using 3 corner holes `(0,0)`, `(3,0)`, `(0,4)` before removing `--align-only` (single-screw) or launching [`deploy_real_multi_screw.py`](a32_multi_knob/deploy_real_multi_screw.py) with `--live --confirm-hardware` (20-screw board).
+
+### Command Quick Reference (Zero Private Paths)
+
+```bash
+# 1. Pure-CPU preflight + 50 Hz SDK 2.0.0 dry-run (uses column side-mount defaults automatically)
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle <DATA_DIR>/dual_deploy_bundle --hand-side left --task single_screw --run-dry-run
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle <DATA_DIR>/dual_deploy_bundle --hand-side left --task multi_screw --n-screws 20 --run-dry-run
+
+# 2. Direct single-screw & multi-screw deployer offline checks
+python3 -m a32_knob_sim2real.deploy_real_hand \
+  --bundle <DATA_DIR>/dual_deploy_bundle --hand-side left --dry-run --seconds 6.0
+python3 -m a32_multi_knob.deploy_real_multi_screw \
+  --bundle <DATA_DIR>/dual_deploy_bundle --hand-side left --obs-modality no_tactile --preflight --dry-run --n-screws 20
+
+# 3. Tier 1 on-site wrist alignment (--align-only, pass 3-point calibrated pose in MARVIN arm base frame)
+python3 -m a32_knob_sim2real.deploy_real_hand \
+  --bundle <DATA_DIR>/dual_deploy_bundle --hand-side left \
+  --arm-backend tianji --arm-ip <MARVIN_IP> --tianji-sdk-root <TIANJI_SDK_ROOT> \
+  --hand-transport usb --hand-usb /dev/ttyACM0 \
+  --target-screw-xyz -0.480,0.517,0.233 --board-rpy-deg 90.0,0.0,90.0 \
+  --orient-rpy-deg 0.0,0.0,0.0 --nudge-rpy-deg 0.0,0.0,0.0 \
+  --align-only --confirm-hardware
+
+# 4. Reproduce 27-DoF column side-mounted Tianji M6-S + A3.2_v1.2 CPU demos & 1.0x OSMesa HD MP4 videos
+CUDA_VISIBLE_DEVICES="" python3 -m a32_knob_sim2real.run_tianji_demos \
+  --mode single --hand-side left --obs-modality no_tactile \
+  --bundle <DATA_DIR>/dual_deploy_bundle --out-dir <OUT_DIR>/tianji_single_left
+CUDA_VISIBLE_DEVICES="" MUJOCO_GL=osmesa LIBGL_ALWAYS_SOFTWARE=1 \
+python3 -m a32_knob_sim2real.render_tianji_demo_video \
+  --trace-dir <OUT_DIR>/tianji_single_left --out-mp4 <OUT_DIR>/tianji_single_left_1x.mp4
+```
+
+Key deployment & demo modules: [`docs/tianji-real-hardware-deploy.md`](docs/tianji-real-hardware-deploy.md) · [`preflight_real_deploy.py`](a32_knob_sim2real/preflight_real_deploy.py) · [`deploy_real_hand.py`](a32_knob_sim2real/deploy_real_hand.py) · [`deploy_real_multi_screw.py`](a32_multi_knob/deploy_real_multi_screw.py) · [`run_tianji_demos.py`](a32_knob_sim2real/run_tianji_demos.py) · [`render_tianji_demo_video.py`](a32_knob_sim2real/render_tianji_demo_video.py).
+
+---
+
+## Repository Demo Progress & Benchmark Summary
+
+All five active **`A3.2_v1.2` + `SDK 2.0.0`** tracks follow the permanent **`2×2` policy matrix** (`left`/`right` × `no_tactile`/`with_tactile`), `0.0` privileged leakage, and `≤ 4.0 N` force compliance (plus the legacy `v0.3.0`/`v0.4.0` certified `1204` baselines retained for reproducibility):
+
+| Demo Track & Package | Control Regime & Platform | Current Verified Status | Key Measured Metrics | Spec / Report |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Single-Knob Sim-to-Real (`≤ 4.0 N`)**<br>[`a32_knob_sim2real/`](a32_knob_sim2real/) | Fixed wrist (`nu=20`) Asymmetric PPO (`197D` / `233D`), **`A3.2_v1.2` + `SDK 2.0.0`** + **Column Side-Mounted Tianji M6-S (27-DoF)** | **`A3.2_v1.2` `2×2` Certified + Tianji 27-DoF 4/4 Verified**<br>*(Tier 1 Left `no_tactile` Conditional GO)* | • `v1.2` 84-ep cert (4/4): Nom **`24/24`** (`46.9–69.6 RPM`, **`95.8–97.4% ≤ 4 N`**), DR1 **`36/36`** (`100%`), DR1.3 `22–24/24`<br>• Tianji 27-DoF column side-mount (4/4): **`45.2–72.8 RPM`**, `0.000 N` col, `<= 0.18 mm` drift, `>= 28.4°` margin<br>• Legacy `v0.4.0`: `84/84` @ `63.8 RPM`, `0.27 ms` NumPy | [Deploy Guide](a32_knob_sim2real/README.md) · [Tianji Guide](docs/tianji-real-hardware-deploy.md) |
+| **2. 4×5 20-Knob Sequential Board (`≤ 4.0 N`)**<br>[`a32_multi_knob/`](a32_multi_knob/) | Bounded quintic arm-flange hops + locked-wrist tightening (`197D`/`233D`), **`A3.2_v1.2` + `SDK 2.0.0`** + **Column Side-Mounted Tianji M6-S (27-DoF)** | **`A3.2_v1.2` `2×2` 20/20 Certified + Tianji 27-DoF 4/4 Verified**<br>*(Tier 1 Left `no_tactile` Conditional GO)* | • Hand-only `v1.2` `20/20`: `no_tactile` **`53.0 / 45.7 RPM`** (`97.1% / 96.4% ≤ 4 N`, bit-exact replay); `with_tactile` **`71.1 / 65.7 RPM`** DR0 & **`62.5 / 48.2 RPM`** DR1 (`0.000 N` col)<br>• Tianji 27-DoF column side-mount `20/20` (4/4): **`46.0–73.0 RPM`**, `0.000 N` col (all 5), `<= 0.26 mm` drift, `>= 18.9°` margin<br>• Legacy `v0.3.0`: `20/20` (`+240.7 t`) @ `101.9 RPM` | [v1.2 Spec](docs/demos/multi-screw-sequential.md) · [v0.3.0 Doc](docs/a32-multi-knob-4x5-demo-20261216.md) |
+| **3. PH2 Screwdriver Driving & E2E Chain (`≤ 4.0 N`)**<br>[`a32_ph2_screwdriver/`](a32_ph2_screwdriver/) | Free 6-DoF PH2 tool, fixed wrist (`nu=20`), `152D`/`188D` residual Asymmetric PPO + multi-size tool DR + 4-stage E2E deployer (`deploy_real_e2e_chain.py`) | **`A3.2_v1.2` `2×2` Stage-3 Strong-DR Trained & E2E Deployer CPU-Verified**<br>*(OOD `<= 4 N` force-gate promotion pending; `v0.3.0` certified)* | • `v1.2` Stage-3 `2×2` (`400k` steps/cell): `0.0` leakage, `< 3e-7` parity; OOD force gate still tightening (`max_ood_force > 6 N`, `min_ood_pct_le_4n < 90%`)<br>• Legacy `v0.3.0` (`1204`): **`68/68` (100%)** under `DR=1.0–1.5`, 50 s endurance **`+9.94` turns** | [v1.2 & E2E Spec](docs/demos/ph2-screwdriver-and-e2e-chain.md) · [v0.3.0 RL](docs/a32-ph2-residual-rl-20261210.md) |
+| **4. Demo 1: Flat PH2 Pickup → In-Hand Reorientation**<br>[`a32_screwdriver_reorient/`](a32_screwdriver_reorient/) | Stage 1 bounded lift (`wrist_z`, `wrist_pitch`, `wrist_yaw=0`) + Stage 2 fixed-wrist (`nu=20`) pivot (`148D`/`172D`) + 7-bucket multi-size DR | **Stack, Scene, 7-Bucket DR & Pure-NumPy Deployer CPU-Verified**<br>*(Initial `2×2` baseline trained; handoff success optimization pending)* | • `20` CPU tests pass (`0.0` leakage, `0` SDK `2.0.0` violations, bistable CoM `[110, 150] mm` & 7 tool-size buckets verified)<br>• Initial full-stage `2×2` RL baseline completed (`qualified_for_publish = false`) | [Demo 1 Spec](docs/demos/screwdriver-inhand-reorient.md) |
+| **5. Demo 2: Heterogeneous 5-Switch Mechanical Bank**<br>[`a32_switch_bank/`](a32_switch_bank/) | Fixed wrist (`nu=20`), 3× toggle + rocker + push-button on `24 mm` pitch (`72 mm` span), passive spatial-tendon bistable detents (`1.5–3.2 N`) | **CPU Scene, Negative Controls & `0.0 mm` L/R Mirror Verified**<br>*(Vendor STEP swap & RL training pending)* | • `4/4` CPU tests pass: `4` detent negative controls, `0/200` knuckle sweep, `0.0 mm` L/R mirror symmetry, SDK `2.0.0` caps verified | [Demo 2 Spec](docs/demos/tactile-feedback-everyday-objects.md) |
+| *(Legacy Ref)* **High-Speed Single 25 mm Star Knob**<br>[`a32_knob_board/`](a32_knob_board/) | Direct 12D tripod finger-velocity PPO (`96D` obs) + 1-DoF axial `wrist_z` (`1204` left hand) | **Certified** *(Release `v0.3.0`, historical reference)* | **`12/12` @ `108.0 RPM`** (`1.800 t/s`), `0.00 N` board force, `95.0%` pad purity, bit-exact replay (`337` steps) | [Doc](docs/a32-knob-board-speed-rl-20261215.md) |
+
+---
+
+## Visual Showcase: Core Hand-Only Benchmarks (1.0x Real Time)
 
 > Click any preview below to watch or download the **Full-HD `1280×720 @ 25 fps` 1.0x real-time MP4** from [Release `v0.4.0`](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.4.0) / [`v0.3.0`](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.3.0).
 
 ### 1. Sim-to-Real Hardware-Ready Single Knob — 100% Fixed Wrist, Pure Proprioception & `≤ 4.0 N` Force-Safe ([`a32_knob_sim2real/`](a32_knob_sim2real/))
 
-Direct-to-hardware single-knob screwing via **Asymmetric Actor-Critic PPO** (`240D` privileged Critic during training → **`197D` pure-proprioception Actor** exported as a **`489 KB` zero-dependency NumPy bundle**, `0.0` privileged leakage verified, **`0.20–0.27 ms`** per 50 Hz step). Runs with a **100% frozen fixed wrist (`nu == 20`, zero arm-hand coupling)** and **no tactile/current/vision sensors**, achieving **`84 / 84` (100%)** across all held-out suites: **`24/24` nominal @ `63.8 RPM`** (**`97.17% ≤ 4.0 N`**, `P50 = 1.44 N`, `P90 = 2.24 N`, `0.00 N` board force), **`36/36` full `DR=1.0` @ `56.3 RPM`** (`±3.5 mm` XY, `±2 mm` Z, `±2°/±4°` mount, `0.5–15 mNm` threads, `±25%` PD, `0–40 ms` delay, encoder bias/noise; **`90.72% ≤ 4.0 N`**, `P90 = 3.70 N`), and **`24/24` OOD `DR=1.3` @ `47.8 RPM`** (`88.8% ≤ 4.0 N`, `P90 = 3.88 N`).
+Direct-to-hardware single-knob screwing via **Asymmetric Actor-Critic PPO** (`240D` privileged Critic → **`197D` pure-proprioception Actor** exported as a **`489 KB` zero-dependency NumPy bundle**, `0.0` privileged leakage verified, **`0.20–0.27 ms`** per 50 Hz step). In `v0.4.0` (`1204` left hand), achieves **`84 / 84` (100%)** (`24/24` nominal @ `63.8 RPM`, `97.17% ≤ 4.0 N`; `36/36` `DR=1.0` @ `56.3 RPM`, `90.72% ≤ 4.0 N`; `24/24` `DR=1.3` @ `47.8 RPM`); upgraded on **`A3.2_v1.2` + `SDK 2.0.0`** across the full `2×2` matrix and integrated onto the column side-mounted 7-DoF Tianji MARVIN M6-S arm above.
 
 <p align="center">
   <a href="https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.4.0/00_a32_knob_sim2real_fixed_wrist_4N_1x.mp4">
@@ -39,7 +154,7 @@ Direct-to-hardware single-knob screwing via **Asymmetric Actor-Critic PPO** (`24
 
 ### 2. 4×5 All-20-Knobs Sequential Board Assembly — High-Speed 3-Finger Cooperative Residual PPO ([`a32_multi_knob/`](a32_multi_knob/))
 
-Photo-matched **4×5 (20-knob)** birch board where **all 20 black 6-lobe star M6 knobs are full 2-DoF dynamic helical screws** (`nq = 63, nu = 23`, zero wrist yaw). A 64-knot staggered 3-finger tripod reference gait + **13D Residual PPO** (12D joint residual + 1D adaptive cadence up to `5.2 Hz`, 104D translation-invariant obs) tightens **all `20 / 20` knobs sequentially (`+240.65` total turns)** in a single unbroken **`174.46 s`** Newton `SolverMuJoCo` rollout at **`101.9 RPM` mean** (`97.3–105.8 RPM`; **`24/24 @ 105.1 RPM`** held-out 360° audit), with genuine 3-finger cooperation on every knob (`T/I/M ≥ 15.9%`, `48.5%` simultaneous multi-finger contact), **`0.000 N`** neighbor collision force across all 20 knobs and all 19 serpentine quintic transits, and bit-exact **`8,723`-step** open-loop deterministic replay (`err = 0.0`).
+Photo-matched **4×5 (20-knob)** birch board where **all 20 black 6-lobe star M6 knobs are full 2-DoF dynamic helical screws** (`0.0°` wrist yaw). Release `v0.3.0` tightens **all `20 / 20` knobs sequentially (`+240.65` total turns)** in a single unbroken **`174.46 s`** rollout at **`101.9 RPM` mean** (`0.000 N` neighbor/transit collision, bit-exact `8,723`-step replay); the upgraded **`A3.2_v1.2` + `SDK 2.0.0`** stack reuses the certified fixed-wrist single-knob `2×2` policy zero-shot across all 20 knobs on both hand-only (`45.7–71.1 RPM`) and column side-mounted 27-DoF Tianji MARVIN M6-S (`46.0–73.0 RPM`) scenes.
 
 <p align="center">
   <a href="https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.3.0/00_a32_multi_knob_4x5_all20_102rpm_1x.mp4">
@@ -76,7 +191,7 @@ Direct 12D tripod finger-velocity PPO from scratch on a hand-collidable birch bo
 
 ### 4. Free 6-DoF PH2 Screwdriver — Disturbance-Robust 132D Residual PPO ([`a32_ph2_screwdriver/`](a32_ph2_screwdriver/))
 
-In-hand manipulation of a **free 6-DoF PH2 screwdriver** engaging a Phillips M6 screw with zero hand-tool or tool-screw welds. Trained via 132D residual PPO over a 55-cycle continuous reference gait under severe domain randomization (CoM offset up to `3.95 mm`, `1.75×` handle mass, `3.11 mNm` thread resistance, and random lateral impulse pushes). Achieves **`68/68` (100%)** robustness pass rate and **`+9.94` continuous turns** over `50 s` under 13 lateral impulses.
+In-hand manipulation of a **free 6-DoF PH2 screwdriver** engaging a Phillips M6/M4 screw with zero hand-tool or tool-screw welds. Release `v0.3.0` achieves **`68/68` (100%)** robustness pass rate under severe domain randomization (`DR = 1.0–1.5`, CoM offset up to `3.95 mm`, `1.75×` handle mass, `3.11 mNm` thread resistance, lateral impulses) and **`+9.94` continuous turns** over `50 s` under 13 lateral impulses; the `A3.2_v1.2` + `SDK 2.0.0` `2×2` multi-size residual PPO & 4-stage E2E deployer (`deploy_real_e2e_chain.py`) are CPU-verified and under force-gate optimization.
 
 <p align="center">
   <a href="https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.3.0/02_a32_ph2_screwdriver_dr15_compare_1x.mp4">
@@ -89,68 +204,76 @@ In-hand manipulation of a **free 6-DoF PH2 screwdriver** engaging a Phillips M6 
 
 ---
 
-## Benchmark Summary
-
-| Task & Package | Method & Action Space | Key Verified Metric (Independent Held-Out Audit) | Contact & Safety Audit | Open-Loop Replay | Detailed Report |
-|---|---|---|---|---|---|
-| **Sim-to-Real Single Knob (`≤ 4 N`)**<br>[`a32_knob_sim2real/`](a32_knob_sim2real/) | **Asymmetric PPO** (`197D` pure proprioception Actor, **100% Fixed Wrist `nu=20`**) + gentle 3-finger tripod gait | **`84/84` (100%)**:<br>Nom `24/24` @ **`63.8 RPM`**<br>`DR=1.0` `36/36` @ **`56.3 RPM`**<br>`DR=1.3` `24/24` @ **`47.8 RPM`** | **Nom `97.2% ≤ 4.0 N`** (`P90 = 2.24 N`, board `0.00 N`)<br>**`DR=1.0` `90.7% ≤ 4.0 N`** (`P90 = 3.70 N`)<br>Zero-dep NumPy `0.27 ms` / step | `423` steps<br>`err = 0.0` | [Deploy Guide](a32_knob_sim2real/README.md) |
-| **4×5 All-20-Knobs Board**<br>[`a32_multi_knob/`](a32_multi_knob/) | Staggered 3-finger IK gait + **13D Residual PPO** (104D obs) + serpentine quintic transit | **`24/24` (100%) @ `105.1 RPM`**<br>All-20 rollout: **`20/20` (`+240.65` turns)** in `174.5 s` (**`101.9 RPM`** mean) | **3-finger coop on all 20/20** (`T/I/M = 20.6/30.5/48.9%`, `multi = 50.3%`, `pad = 98.4%`)<br>Neighbor **`0.000 N`** · All 19 transits **`0.000 N`** | `8,723` steps<br>`err = 0.0` | [Doc](docs/a32-multi-knob-4x5-demo-20261216.md) |
-| **Single Board Knob (25 mm)**<br>[`a32_knob_board/`](a32_knob_board/) | Direct **12D Tripod Velocity PPO** (96D obs) + 1-DoF axial `wrist_z` | **`12/12` @ `108.0 RPM`** (`1.800 t/s`)<br>24-angle held-out: `22/24` (`98.7 RPM` qual mean) | Pad `95.0%` · Torque support `94.1%`<br>Board force **`0.00 N`** · Yaw `0.000°` | `337` steps<br>`err = 0.0` | [Doc](docs/a32-knob-board-speed-rl-20261215.md) |
-| **Free PH2 Screwdriver**<br>[`a32_ph2_screwdriver/`](a32_ph2_screwdriver/) | 55-cycle reference gait + **132D Residual PPO** (20-DoF finger control) | **`68/68` (100%)** under `DR = 1.0–1.5`<br>50 s endurance: **`+9.94` turns** (`10.0 mm` flush) | Free 6-DoF tool · Max tilt `2.32°` (50 s)<br>13 lateral impulses · Yaw `0.000°` | Bit-exact verified | [Ref](docs/a32-ph2-continuous-20261209.md) · [RL](docs/a32-ph2-residual-rl-20261210.md) |
-
----
-
 ## Architecture & Physical Contracts
 
 ```mermaid
 flowchart LR
-    subgraph Learner["RL Learner (Python 3.10 · PyTorch CUDA · SB3 PPO)"]
-        P["PPO Policy + VecNormalize"]
+    subgraph Learner["RL Learner (Python 3.10 · PyTorch · SB3 Asymmetric PPO)"]
+        P["Privileged Critic + Deployable Actor (197D / 233D)"]
     end
     subgraph Workers["Parallel CPU Physics Workers (Python 3.12 · Newton 1.9 · SolverMuJoCo)"]
         W1["Worker 1..N (Zero-copy Binary IPC)"]
         G["Staggered Reference Gait + Residual Mixer"]
         M["Native MuJoCo Elliptic Contacts + Self-Collision"]
     end
-    subgraph Audit["Independent Verification & 1.0x Rendering"]
-        A["24-Angle 360° Audit + Bit-Exact Open-Loop Replay"]
-        R["Streaming Multi-Worker OSMesa 1280×720 @ 25fps"]
+    subgraph Deploy["Verification, 1.0x OSMesa & Real Hardware (50 Hz Pure NumPy)"]
+        A["84-Ep Certification + 27-DoF Column Side-Mount Demos"]
+        H["Tianji MARVIN SDK + A3.2 SDK 2.0.0 Wire Bridge"]
     end
 
-    P -- "12D / 13D / 20D Finger Actions" --> W1
+    P -- "SDK 2.0.0-Clamped Actions" --> W1
     W1 --> G --> M
-    M -- "Translation-Invariant Obs + Per-Finger CW Torque Audit" --> P
-    P -. "Frozen Best Weights" .-> A --> R
+    M -- "Proprioception (+ Optional 36D FUN 0x04 Tactile)" --> P
+    P -. "Zero-Leakage NumPy Bundle" .-> A --> H
 ```
 
-### Enforced Simulation Contracts
+### Enforced Simulation & Hardware Contracts
 1. **Pure Contact-Driven Physics**: Every step asserts `qfrc_applied == 0` and `xfrc_applied == 0` on all screws, knobs, and tools; zero screw/tool actuators and zero weld constraints.
 2. **Belly-Pad & Tangential Torque Auditing**: Contact forces are decomposed per contact in native MuJoCo frames into each active finger's distal belly-pad zone (`thumb`, `index`, `middle`) and clockwise tightening torque (`-Z`) along the screw axis.
-3. **Zero Wrist Yaw**: Wrist joints are strictly translational (`wrist_z` during turning, or 3-DoF Cartesian `wrist_x, wrist_y, wrist_z` during multi-knob transits) — fingers provide 100% of rotational work.
-4. **Explicit Simulation Scope**: All PD gains, effort caps (`0.6 Nm`), joint slew rates, friction parameters, hand self-collision carrier knuckle excludes (5 co-located MCP/CMC pairs), and pre-engaged ideal helical equality constraints (`z = -pitch * theta / (2*pi)`) are explicit simulation assumptions, not hardware-calibrated parameters.
+3. **Zero Wrist Yaw & Clean Arm/Hand Split**: During tightening, the wrist is strictly fixed (`nu = 20` or rigidly locked Tianji arm with `<= 0.26 mm` drift and `0.0°` yaw); 7-DoF Tianji transits execute only after encoder-verified open release and retract strictly along board surface normal (`+Z_board` = world UP).
+4. **SDK `2.0.0` Limits, Chirality & Explicit Simulation Scope**: Every commanded target is clamped inside strict `A3 SDK 2.0.0` rotary caps (`ThumbRoll ≤ 119.75°`, `ThumbFlex ≤ 99.69°`, 4-finger yaw `±20.0°`) with fail-closed left/right chirality checks. All PD gains, effort caps (`0.32–0.60 Nm`), joint slew rates, friction parameters, hand self-collision carrier knuckle excludes (5 co-located MCP/CMC pairs), and pre-engaged ideal helical equality constraints (`z = -pitch * theta / (2*pi)`) are explicit simulation assumptions, not factory-calibrated hardware specs.
 
 ---
 
-## Repository Structure
+## Repository Structure & Test Coverage
 
 ```text
 dexterous-screwing/
-├── a32_knob_sim2real/      # Hardware-ready fixed-wrist <=4N single-knob PPO, A3.2 SDK 2.0.0 bridge, Tianji MARVIN arm adapter & 27-DoF demos
-├── a32_multi_knob/         # 4x5 (20-knob) 3-finger cooperative residual PPO, all-20 sequential demo, live Tianji deployer & renderer
-├── a32_knob_board/         # Single 25 mm 6-lobe star knob high-speed 12D PPO & dual-view renderer
-├── a32_ph2_screwdriver/    # Free 6-DoF PH2 screwdriver 55-cycle reference, 132D residual PPO & comparison renderer
-├── docs/                   # Experiment reports, real-hardware deploy guide, repo-map, dev workflow & preview media
-│   ├── tianji-real-hardware-deploy.md  # Tianji MARVIN M6-S + A3.2_v1.2 (SDK 2.0.0) wiring, preflight & go/no-go guide
-│   ├── repo-map.md         # Single-page index of packages, entrypoints & platform dependency pin
-│   ├── development-workflow.md  # Context management, artifact hygiene & dual-track async review rules
-│   └── media/              # Auto-playing inline GIF teasers & final-state showcase image
+├── a32_knob_sim2real/         # A3.2_v1.2 + SDK 2.0.0 2x2 single-knob PPO, column side-mount Tianji MARVIN adapter, A3.2 wire bridge, preflight & 27-DoF demos
+├── a32_multi_knob/            # 4x5 (20-knob) sequential multi-screw v1.2 2x2 stack, zero-shot 20/20 runner, live Tianji deployer & v0.3.0 archive
+├── a32_ph2_screwdriver/       # Free 6-DoF PH2 screwdriver v1.2 2x2 residual PPO, multi-size DR, 4-stage E2E deployer & v0.3.0 archive
+├── a32_screwdriver_reorient/  # Demo 1: Flat PH2 pickup -> fixed-wrist in-hand reorientation (A3.2_v1.2 + SDK 2.0.0 2x2, 7-bucket DR, pure-NumPy deployer)
+├── a32_switch_bank/           # Demo 2: Heterogeneous 5-switch mechanical bank (A3.2_v1.2 + SDK 2.0.0, passive spatial-tendon bistable detents)
+├── a32_knob_board/            # Legacy v0.3.0 high-speed single 25 mm 6-lobe star knob 12D PPO (108.0 RPM)
+├── docs/
+│   ├── tianji-real-hardware-deploy.md  # Tianji MARVIN M6-S column side-mount + A3.2_v1.2 (SDK 2.0.0) wiring, local-base coordinates, preflight & Go/No-Go
+│   ├── repo-map.md                     # Single-page index of all 6 packages, 9 test suites, entrypoints & platform boundaries
+│   ├── development-workflow.md         # Context management, CPU-vs-GPU compute hygiene, dual-track review & permanent 2x2 matrix standard
+│   ├── demos/                          # Public-safe specs for multi-screw v1.2, PH2 & E2E chain, Demo 1 (reorient) & Demo 2 (5-switch bank)
+│   ├── media/                          # Compact tracked README previews (6 GIFs + 2 PNGs, Tianji previews each < 1.15 MB)
+│   └── a32-*.md                        # Dated experiment & verification reports for core benchmarks
 ├── scripts/
-│   └── repo_guard.py       # Public-safe hygiene check (secrets, forbidden files, links & syntax)
-├── tests/
-│   ├── test_v12_sdk200_dual_hand.py  # CPU tests for A3.2_v1.2 symmetry, SDK 2.0.0 & chirality guard
-│   └── test_tianji_arm_adapter.py    # CPU tests for Tianji MARVIN adapter, A3.2 wire bridge & real deployers
+│   └── repo_guard.py                   # Public-safe hygiene check (secrets/IPs, forbidden files, bloat, Markdown links & Python AST syntax)
+├── tests/                              # 106 pure-CPU 0-GPU unit & contract tests across 9 suites:
+│   ├── test_tianji_arm_adapter.py      #   24 tests: Tianji column side-mount (z=1.23m), board-normal retract, 3-pt cal, A3.2 wire bridge, preflight & E-stop
+│   ├── test_v12_sdk200_dual_hand.py    #   19 tests: A3.2_v1.2 symmetry, SDK 2.0.0 rotary/stroke kinematics, chirality guard & dual bundle
+│   ├── test_tactile_proxy.py           #   12 tests: 6-slot kFunTouchData (0x04) proxy, DR bounds, NaN masking & 2x2 modality contract
+│   ├── test_screwdriver_reorient_rl.py #   12 tests: Demo 1 2x2 RL smoke, zero leakage, dry-run & modality/safety guards
+│   ├── test_audit_fixes_tactile_dr.py  #   10 tests: tactile DR contract & scale adaptation (8 standard + 2 opt-in RUN_NEWTON_DR_TESTS=1)
+│   ├── test_multi_screw_v12.py         #    9 tests: 20-screw v1.2 2x2 obs parity, stall trigger, reward anti-cheat & SDK 2.0.0 deploy
+│   ├── test_ph2_screwdriver_v12.py     #    8 tests: PH2 v1.2 2x2 multi-size alignment, reward anti-cheat, promotion gates & E2E deployer
+│   ├── test_screwdriver_reorient.py    #    8 tests: Demo 1 PH2 provenance, bistable CoM pivot, 7-bucket DR & handoff gate
+│   └── test_switch_bank.py             #    4 tests: Demo 2 bistable detents (1.5-3.2 N), 0.0 mm L/R mirror & 0/200 knuckle sweep
 ├── pyproject.toml
 └── README.md
+```
+
+Run public-repo hygiene and the full 0-GPU CPU test suite (`106` tests total):
+
+```bash
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 scripts/repo_guard.py
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p "test_*.py" -v
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 RUN_NEWTON_DR_TESTS=1 <SIM_PY> -m unittest tests/test_audit_fixes_tactile_dr.py -v
 ```
 
 ---
@@ -158,41 +281,30 @@ dexterous-screwing/
 ## Quick Start
 
 ### Environment Split (Dual-Env Binary IPC)
-Physics workers run in an isolated **Python 3.12 + Newton 1.9 + MuJoCo 4.1** environment while the PPO learner and OSMesa video renderer run in **Python 3.10 + PyTorch CUDA + Stable-Baselines3**, communicating over detached binary pipes (immune to Warp stdout banners).
+Physics workers run in an isolated **Python 3.12 + Newton 1.9 + MuJoCo 4.1** environment (`<SIM_PY>`) while the PPO learner, pure-CPU tests, and OSMesa video renderer run in **Python 3.10 + PyTorch + Stable-Baselines3** (`<RL_PY>`), communicating over detached binary pipes (immune to Warp stdout banners). Small-MLP PPO jobs with CPU MuJoCo rollouts default to **CPU-only (`--gres=none`, `--device cpu`)** per [`docs/development-workflow.md`](docs/development-workflow.md).
 
-### Running Any Demo Pipeline (via Slurm)
+### Training & Demo Pipelines
 
 ```bash
-# 0. Tianji MARVIN M6-S + A3.2_v1.2 (SDK 2.0.0) Pure-CPU Preflight, Dry-Run & 27-DoF Simulation Demos
-#    See docs/tianji-real-hardware-deploy.md for live hardware setup & physical-site Go/No-Go checklist.
-python3 -m a32_knob_sim2real.preflight_real_deploy --bundle /path/to/dual_deploy_bundle --hand-side left --task single_screw --run-dry-run
-python3 -m a32_knob_sim2real.deploy_real_hand --bundle /path/to/dual_deploy_bundle --hand-side left --dry-run --seconds 6.0
-python3 -m a32_multi_knob.deploy_real_multi_screw --bundle /path/to/dual_deploy_bundle --hand-side left --obs-modality no_tactile --preflight --run-dry-run
-python3 -m a32_knob_sim2real.run_tianji_demos --mode single --hand-side left --obs-modality no_tactile --bundle /path/to/dual_deploy_bundle --out-dir /tmp/tianji_demo
-
-# 0b. Sim-to-Real Single-Knob Training Pipeline (Slurm)
+# 1. Single-Knob Sim-to-Real (A3.2_v1.2 + SDK 2.0.0, CPU-only --gres=none default)
 sbatch a32_knob_sim2real/run_build_verify.sbatch
-sbatch a32_knob_sim2real/run_smoke_gpu.sbatch
-sbatch a32_knob_sim2real/run_train_gpu.sbatch
-sbatch a32_knob_sim2real/run_polish_gpu.sbatch
+sbatch a32_knob_sim2real/run_smoke_cpu.sbatch
+sbatch a32_knob_sim2real/run_train_cpu.sbatch
+sbatch a32_knob_sim2real/run_polish_cpu.sbatch
 sbatch a32_knob_sim2real/run_cert_render.sbatch
 
-# 1. 4x5 All-20-Knobs Sequential Assembly: Scene verify -> 3-finger IK gait -> 1-GPU PPO -> All-20 demo & video
-python -m a32_multi_knob.verify_scene
-python -m a32_multi_knob.verify_all20_scene
-python -m a32_multi_knob.build_tripod_gait
-sbatch a32_multi_knob/run_smoke_gpu.sbatch
-sbatch a32_multi_knob/run_train_fast_gpu.sbatch
-sbatch a32_multi_knob/run_all20_demo.sbatch /path/to/best_checkpoint_dir
+# 2. 4x5 All-20-Knobs Sequential Assembly (Zero-shot reuse of certified single-knob v1.2 bundle)
+python3 -m a32_multi_knob.scene_multi_v12 --hand-side left --all20
+python3 -m a32_multi_knob.run_all20_v12 \
+  --hand-side left --bundle <DATA_DIR>/dual_deploy_bundle/left --out-dir <OUT_DIR>/demo_all20_left --goal-turns 9.0
 
-# 2. Single 25 mm Star Knob High-Speed PPO
-python -m a32_knob_board.verify_scene
-sbatch a32_knob_board/run_smoke_gpu.sbatch
-sbatch a32_knob_board/run_train_gpu.sbatch
+# 3. Free 6-DoF PH2 Screwdriver (A3.2_v1.2 + SDK 2.0.0 2x2 CPU-only)
+sbatch a32_ph2_screwdriver/run_v12_verify_cpu.sbatch
+sbatch a32_ph2_screwdriver/run_v12_train_cpu.sbatch
 
-# 3. Free 6-DoF PH2 Screwdriver Disturbance-Robust Residual PPO
-sbatch a32_ph2_screwdriver/run_residual_rl.sbatch
-sbatch a32_ph2_screwdriver/render_residual_videos.sbatch
+# 4. Demo 1 (Flat PH2 Pickup -> Reorient) & Demo 2 (5-Switch Bank) CPU verification
+sbatch a32_screwdriver_reorient/run_cpu_verify.sbatch
+sbatch a32_switch_bank/run_cpu_verify.sbatch
 ```
 
 ---

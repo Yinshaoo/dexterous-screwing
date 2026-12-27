@@ -1,14 +1,14 @@
 # `a32_knob_sim2real` — Sim-to-Real Hardware-Deployable Single-Knob Screwing
 
-Direct-to-hardware **100% Fixed-Wrist, Pure-Proprioception, `≤ 4.0 N` Force-Safe** 3-finger cooperative screwing controller for the **A3.2 20-DoF hand** on a **25 mm 6-lobe M6 star knob** (`pitch = 1.0 mm`, `head_height = 11.0 mm`), supporting both **official `A3.2_v1.2` (left & right hands, 24 convex hulls, wrist-flange origin)** with **A3 C++ Control SDK `2.0.0`** (`setJointAnglesDeg`, degrees, strict rotary limits) and backwards-compatible `v0.4.0` (`tsensei_v3_2_20d_1204` left hand) bundles.
+Direct-to-hardware **100% Fixed-Wrist, `≤ 4.0 N` Force-Safe** 3-finger cooperative screwing controller for the **A3.2 20-DoF hand** on a **25 mm 6-lobe M6 star knob** (`pitch = 1.0 mm`, `head_height = 11.0 mm`), certified across the full **`A3.2_v1.2` (`left`/`right`, 24 convex hulls, `palm_link` wrist-flange origin) × `no_tactile` (`197D` pure proprioception) / `with_tactile` (`233D`, 36D `kFunTouchData 0x04`) `2×2` matrix** under **A3 C++ Control SDK `2.0.0`** (`setJointAnglesDeg`, degrees, strict rotary limits), integrated with the **Tianji MARVIN M6-S (7-DoF) column side-mounted** arm adapter (`tianji_arm.py`, `hand_transport.py`, `preflight_real_deploy.py`), and backwards-compatible with legacy `v0.4.0` (`tsensei_v3_2_20d_1204` left hand) bundles.
 
-> **Dual Left + Right Policy Rule**: Every single-hand policy retains both `left/` and `right/` entries in `dual_hand_manifest.json`. Because M6 threads are chiral (CW = tighten) and the `A3.2_v1.2` right hand is the palm-XZ mirror of the left hand, mirroring a left-hand CW policy yields right-hand CCW unscrewing; `left/` and `right/` CW policies are therefore built and trained separately (and any untrained side is marked `pending_retrain`). Before energizing physical right-hand hardware, verify right-hand linear linkage parameters against the device delivery config per A3.2 developer docs.
+> **Dual Left + Right & Dual-Modality (`2×2`) Rule**: Every single-hand policy retains independent `left/` and `right/` entries in `dual_hand_manifest.json` across both `no_tactile` (`197D`) and `with_tactile` (`233D`) modalities. Because M6 threads are chiral (CW = tighten) and the `A3.2_v1.2` right hand is the palm-XZ mirror of the left hand, mirroring a left-hand CW policy yields right-hand CCW unscrewing; `left/` and `right/` CW policies are therefore built and trained separately. Before energizing physical right-hand / Arm B hardware or `with_tactile` policies, satisfy the fail-closed gates in [`docs/tianji-real-hardware-deploy.md`](../docs/tianji-real-hardware-deploy.md).
 
 ## Key Hardware-Deployability Guarantees
 
 1. **Zero Privileged Observations (`0.0` leakage cryptographically audited)**:
-   - Trained with **Asymmetric Actor-Critic PPO** (`asym_ppo.py`): the training-only Critic receives privileged contact forces, knob state, and DR parameters (`240D`), while the exported **Actor strictly slices `obs[:, :197]`** (pure proprioception ONLY).
-   - Real-hardware inputs at **50 Hz**: 12 active joint encoder angles `q`, velocities `qd`, tracking deflection `q_cmd - q_meas` (implicit proprioceptive contact cue!), previous action, internal gait clock `(sin/cos φ)`, and a 4-frame (`100 ms`) history buffer. **No tactile sensors, no motor-current sensor, no vision/knob pose required.**
+   - Trained with **Asymmetric Actor-Critic PPO** (`asym_ppo.py`): the training-only Critic receives privileged contact forces, knob state, and DR parameters (`240D` for `no_tactile` / `276D` for `with_tactile`), while the exported **Actor strictly slices `obs[:, :197]` (`no_tactile`) or `obs[:, :233]` (`with_tactile`)**.
+   - Real-hardware inputs at **50 Hz** (`no_tactile`, Tier 1 first commissioning target): 12 active joint encoder angles `q`, velocities `qd`, tracking deflection `q_cmd - q_meas` (implicit proprioceptive contact cue!), previous action, internal gait clock `(sin/cos φ)`, and a 4-frame (`100 ms`) history buffer. **No tactile sensors, no motor-current sensor, no vision/knob pose required.** Optional `with_tactile` (`233D`) appends the canonical `36D` 6-slot `kFunTouchData (0x04)` skin tactile proxy from `tactile_proxy.py` (strictly separated from `setTouchIqFeed` CAN `0x212`, `calibrated_for_hardware=False` until physical skin calibration + 3.0 s `zeroTouch()`).
 2. **100% Fixed Wrist (`nu == 20`, zero arm-hand coupling)**:
    - Zero wrist joints and zero wrist actuators during screwing — simply position the A3.2 hand at the fixed nominal pose above the knob, hold the arm stationary, and run the 50 Hz hand loop.
 3. **Strict `≤ 4.0 N` Hardware Force Budget**:
@@ -19,9 +19,22 @@ Direct-to-hardware **100% Fixed-Wrist, Pure-Proprioception, `≤ 4.0 N` Force-Sa
 
 ---
 
-## Independent 84-Episode Pure-NumPy Hardware Certification — `v0.4.0` (`tsensei_v3_2_20d_1204`, left hand)
+## Certified `A3.2_v1.2` + `SDK 2.0.0` `2×2` Single-Knob Benchmark (`left`/`right` × `no_tactile`/`with_tactile`)
 
-> **Status Note**: The certified `84 / 84` benchmark below is from Release **`v0.4.0`** (`tsensei_v3_2_20d_1204` left hand). Dedicated **`A3.2_v1.2` left and right** CW tightening policies under **SDK `2.0.0`** are pending certification once their training runs complete.
+All four `A3.2_v1.2` + `SDK 2.0.0` cells are trained independently and certified strictly through the zero-dependency pure-NumPy `Sim2RealKnobController` (`0.0` privileged leakage, `< 4.2e-7` NumPy-vs-PyTorch max error, `0` SDK `2.0.0` rotary limit violations, bit-exact open-loop replay):
+
+| Cell (`A3.2_v1.2` + `SDK 2.0.0`) | Actor Dim | Nominal `24/24` (360°) | Full `DR=1.0` (`36` eps) | OOD `DR=1.3` (`24` eps) | `24 s` Endurance | Tianji M6-S Column Side-Mount 27-DoF Single-Screw (`run_tianji_demos.py`) |
+| :--- | :---: | :--- | :--- | :--- | :--- | :--- |
+| **Left `no_tactile`** *(Tier 1: First Commissioning Target)* | `197D` | **`24/24` (100%)**<br>`62.2 RPM` · **`97.36% ≤ 4 N`** (`P90 2.17 N`) | **`36/36` (100%)**<br>`54.9 RPM` · **`92.80% ≤ 4 N`** (`P90 3.40 N`) | **`24/24` (100%)**<br>`46.1 RPM` · `88.31% ≤ 4 N` | `+14.59` turns<br>`98.42% ≤ 4 N` | **`1/1` (`9.02 t`) @ `51.1 RPM`**<br>`95.46% ≤ 4 N` (`P90 2.60 N`), `0.000 N` col, `0.18 mm` drift, `29.7°` margin |
+| **Left `with_tactile`** *(requires physical `FUN 0x04` cal)* | `233D` | **`24/24` (100%)**<br>`69.6 RPM` · **`96.53% ≤ 4 N`** (`P90 2.32 N`) | **`36/36` (100%)**<br>`55.5 RPM` · **`92.27% ≤ 4 N`** (`P90 3.52 N`) | **`24/24` (100%)**<br>`46.5 RPM` · `89.44% ≤ 4 N` | `+13.70` turns<br>`97.92% ≤ 4 N` | **`1/1` (`9.01 t`) @ `72.8 RPM`**<br>`95.15% ≤ 4 N` (`P90 2.44 N`), `0.000 N` col, `0.16 mm` drift, `29.7°` margin |
+| **Right `no_tactile`** *(requires right linkage + Arm B cal)* | `197D` | **`24/24` (100%)**<br>`46.9 RPM` · **`96.29% ≤ 4 N`** (`P90 2.95 N`) | **`36/36` (100%)**<br>`47.4 RPM` · **`90.12% ≤ 4 N`** (`P90 3.73 N`) | **`23/24` (95.8%)**<br>`39.7 RPM` · `88.77% ≤ 4 N` | `+13.56` turns<br>`98.00% ≤ 4 N` | **`1/1` (`9.01 t`) @ `45.2 RPM`**<br>`94.98% ≤ 4 N` (`P90 3.21 N`), `0.000 N` col, `0.15 mm` drift, `28.4°` margin |
+| **Right `with_tactile`** *(requires right + `FUN 0x04` cal)* | `233D` | **`24/24` (100%)**<br>`64.3 RPM` · **`95.76% ≤ 4 N`** (`P90 3.02 N`) | **`36/36` (100%)**<br>`48.9 RPM` · **`89.48% ≤ 4 N`** (`P90 3.87 N`) | **`22/24` (91.7%)**<br>`40.7 RPM` · `87.97% ≤ 4 N` | `+15.03` turns<br>`97.92% ≤ 4 N` | **`1/1` (`9.02 t`) @ `66.2 RPM`**<br>`94.87% ≤ 4 N` (`P90 3.37 N`), `0.000 N` col, `0.13 mm` drift, `28.4°` margin |
+
+*(Every column side-mounted Tianji 27-DoF demo achieved `0.000 N` collision across column, ground footplate, workbench table, birch board, neighbor knobs, and arm links, `0` SDK `2.0.0` rotary limit violations, and `0` Tianji CCS joint/coupling violations. See the root [`README.md`](../README.md) for the matching 20/20 multi-screw board Tianji results.)*
+
+---
+
+## Legacy `v0.4.0` Reference Benchmark (`tsensei_v3_2_20d_1204`, left hand)
 
 Evaluated strictly through the exported zero-dependency `Sim2RealKnobController` (`eval_sim2real.py`, `final_deploy_bundle`, `actor_policy_weights.npz` parity vs PyTorch `3.58e-7`, zero-privilege-leakage diff `0.0`):
 
@@ -53,25 +66,25 @@ For full **Tianji MARVIN M6-S + A3.2_v1.2 (`SDK 2.0.0`)** wiring, flange-to-palm
 Verify any certified `A3.2_v1.2` dual-hand bundle offline (pure CPU, zero hardware, zero GPU):
 
 ```bash
-# Pure-CPU preflight (bundle integrity, zero-leakage/parity, flange<->palm SE(3) & SDK 2.0.0 dry-run)
+# Pure-CPU preflight (bundle integrity, zero-leakage/parity, column side-mount flange<->palm SE(3) & SDK 2.0.0 dry-run)
 python3 -m a32_knob_sim2real.preflight_real_deploy \
-  --bundle /path/to/dual_deploy_bundle \
+  --bundle <DATA_DIR>/dual_deploy_bundle \
   --hand-side left \
   --task single_screw \
   --run-dry-run
 
 # Direct single-knob SDK 2.0.0 dry-run
 python3 -m a32_knob_sim2real.deploy_real_hand \
-  --bundle /path/to/dual_deploy_bundle \
+  --bundle <DATA_DIR>/dual_deploy_bundle \
   --hand-side left \
   --dry-run --seconds 6.0
 
-# 27-DoF Tianji M6-S + A3.2_v1.2 closed-loop CPU simulation demo & 1.0x video renderer
+# 27-DoF Tianji M6-S (column side-mounted, z=1.23 m) + A3.2_v1.2 closed-loop CPU demo & 1.0x video renderer
 python3 -m a32_knob_sim2real.run_tianji_demos \
   --mode single --hand-side left --obs-modality no_tactile \
-  --bundle /path/to/dual_deploy_bundle --out-dir /tmp/tianji_single_left
+  --bundle <DATA_DIR>/dual_deploy_bundle --out-dir <OUT_DIR>/tianji_single_left
 python3 -m a32_knob_sim2real.render_tianji_demo_video \
-  --trace-dir /tmp/tianji_single_left --out-mp4 /tmp/tianji_single_left.mp4
+  --trace-dir <OUT_DIR>/tianji_single_left --out-mp4 <OUT_DIR>/tianji_single_left.mp4
 ```
 
 Legacy `v0.4.0` (`tsensei_v3_2_20d_1204`) bundles can still be checked with `python3 -m a32_knob_sim2real.deploy_example --bundle ./final_deploy_bundle --dry-run --seconds 10.0`.

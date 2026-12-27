@@ -46,9 +46,12 @@ from a32_knob_sim2real.tactile_proxy import (
     apply_tactile_dr,
 )
 from a32_knob_sim2real.tianji_arm import (
+    TIANJI_M6S_LOWER_DEG_7,
     TIANJI_M6S_LOWER_RAD_7,
+    TIANJI_M6S_UPPER_DEG_7,
     TIANJI_M6S_UPPER_RAD_7,
     apply_palm_orientation_adjustment,
+    check_j6_j7_coupling,
     check_tianji_joint_limits_deg,
     pose_xyz_rpy_to_se3,
     quat_wxyz_to_rotmat,
@@ -80,11 +83,13 @@ def _quintic_blend(frac: float) -> float:
 
 
 def _build_body_classification(m: mujoco.MjModel, side: str, active_knob_name: str, all_knob_names: list[str]) -> dict[str, Any]:
-    """Map MuJoCo body IDs to 6-slot finger groups (matching env_sim2real.py), arm/adapter, board, and knobs."""
+    """Map MuJoCo body IDs to 6-slot finger groups, arm/adapter, column/foot, table, board, and knobs."""
     finger_prefixes = ("thumb", "index", "middle", "ring", "little")
     slot_body_ids: dict[int, int] = {}
     hand_bids: set[int] = set()
     arm_bids: set[int] = set()
+    column_bids: set[int] = set()
+    table_bids: set[int] = set()
     board_bid = m.body("birch_board").id
     active_knob_bid = m.body(active_knob_name).id
     knob_bid_set = {m.body(kn).id for kn in all_knob_names}
@@ -92,7 +97,11 @@ def _build_body_classification(m: mujoco.MjModel, side: str, active_knob_name: s
     arm_prefixes = (f"{side}_base_link", f"{side}_link", f"{side}_sdk_flange")
     for bid in range(m.nbody):
         bname = m.body(bid).name
-        if any(bname.startswith(pref) for pref in arm_prefixes):
+        if bname in ("tsensei_support_column", "tsensei_support_foot"):
+            column_bids.add(bid)
+        elif bname == "workbench_table":
+            table_bids.add(bid)
+        elif any(bname.startswith(pref) for pref in arm_prefixes):
             arm_bids.add(bid)
         elif bname == "palm_link":
             hand_bids.add(bid)
@@ -108,6 +117,8 @@ def _build_body_classification(m: mujoco.MjModel, side: str, active_knob_name: s
         "slot_body_ids": slot_body_ids,
         "hand_bids": hand_bids,
         "arm_bids": arm_bids,
+        "column_bids": column_bids,
+        "table_bids": table_bids,
         "board_bid": board_bid,
         "active_knob_bid": active_knob_bid,
         "knob_bid_set": knob_bid_set,
@@ -118,18 +129,22 @@ def _measure_step_contacts(
     m: mujoco.MjModel,
     d: mujoco.MjData,
     cls: dict[str, Any],
-) -> tuple[np.ndarray, np.ndarray, float, float, float]:
-    """Measure per-slot 6D resultant 3D force ||sum(F_world)||_2 (matching env_sim2real.py), centroids & collision forces."""
+) -> tuple[np.ndarray, np.ndarray, float, float, float, float, float]:
+    """Measure per-slot 6D resultant 3D force ||sum(F_world)||_2, centroids & all collision forces (board, table, column/foot, neighbors, arm)."""
     slot_f_world = np.zeros((TOUCH_SLOT_COUNT, 3), dtype=np.float64)
     slot_uv_num = np.zeros((TOUCH_SLOT_COUNT, 2), dtype=np.float64)
     slot_w = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
     board_n = 0.0
+    table_n = 0.0
+    column_n = 0.0
     nbr_n = 0.0
     arm_col_n = 0.0
 
     cf = np.zeros(6, dtype=np.float64)
     hand_bids = cls["hand_bids"]
     arm_bids = cls["arm_bids"]
+    column_bids = cls["column_bids"]
+    table_bids = cls["table_bids"]
     board_bid = cls["board_bid"]
     active_knob_bid = cls["active_knob_bid"]
     knob_bids = cls["knob_bid_set"]
@@ -144,16 +159,27 @@ def _measure_step_contacts(
         if fmag <= 1e-9:
             continue
 
-        # Board collision (hand or arm hitting board)
+        # Birch board collision (hand or arm hitting birch board)
         if (b1 == board_bid and (b2 in hand_bids or b2 in arm_bids)) or (
             b2 == board_bid and (b1 in hand_bids or b1 in arm_bids)
         ):
             board_n += fmag
 
-        # Arm/adapter collision with any knob or board
-        if (b1 in arm_bids and (b2 == board_bid or b2 in knob_bids)) or (
-            b2 in arm_bids and (b1 == board_bid or b1 in knob_bids)
+        # Workbench table collision (hand or arm hitting table/legs)
+        if (b1 in table_bids and (b2 in hand_bids or b2 in arm_bids)) or (
+            b2 in table_bids and (b1 in hand_bids or b1 in arm_bids)
         ):
+            table_n += fmag
+
+        # Support column / footplate collision (hand or arm hitting column or ground footplate)
+        if (b1 in column_bids and (b2 in hand_bids or b2 in arm_bids)) or (
+            b2 in column_bids and (b1 in hand_bids or b1 in arm_bids)
+        ):
+            column_n += fmag
+
+        # Arm/adapter collision with board, table, column/foot, any knob, OR arm self-collision
+        arm_other = {board_bid} | table_bids | column_bids | knob_bids | arm_bids
+        if (b1 in arm_bids and b2 in arm_other) or (b2 in arm_bids and b1 in arm_other):
             arm_col_n += fmag
 
         # Neighbor knob collision (hand hitting non-active knob)
@@ -178,7 +204,7 @@ def _measure_step_contacts(
     centroid_uv = np.zeros((TOUCH_SLOT_COUNT, 2), dtype=np.float64)
     nz = slot_w > 1e-9
     centroid_uv[nz] = np.clip(slot_uv_num[nz] / slot_w[nz, None], -1.0, 1.0)
-    return slot_f, centroid_uv, board_n, nbr_n, arm_col_n
+    return slot_f, centroid_uv, board_n, table_n, column_n, nbr_n, arm_col_n
 
 
 def _step_control_tick(
@@ -196,6 +222,8 @@ def _step_control_tick(
 
     sub_peak_f6 = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
     board_peak = 0.0
+    table_peak = 0.0
+    column_peak = 0.0
     nbr_peak = 0.0
     arm_col_peak = 0.0
     last_f6 = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
@@ -204,9 +232,11 @@ def _step_control_tick(
     for sub in range(substeps):
         mujoco.mj_step(m, d)
         if sub % 4 == 3 or sub == substeps - 1:
-            f6, uv, bn, nn, an = _measure_step_contacts(m, d, cls)
+            f6, uv, bn, tn, cn, nn, an = _measure_step_contacts(m, d, cls)
             sub_peak_f6 = np.maximum(sub_peak_f6, f6)
             board_peak = max(board_peak, bn)
+            table_peak = max(table_peak, tn)
+            column_peak = max(column_peak, cn)
             nbr_peak = max(nbr_peak, nn)
             arm_col_peak = max(arm_col_peak, an)
             if sub == substeps - 1:
@@ -217,7 +247,9 @@ def _step_control_tick(
         "slot_uv": last_uv,
         "sub_f3": sub_peak_f6[:3],
         "f3": last_f6[:3],
-        "board_n": board_peak,
+        "board_n": max(board_peak, table_peak),
+        "table_n": table_peak,
+        "column_n": column_peak,
         "nbr_n": nbr_peak,
         "arm_col_n": arm_col_peak,
     }
@@ -324,29 +356,32 @@ def run_tianji_demo(
     hole_ik = scene_meta["hole_ik"]
     all_knob_names = [k["name"] for k in knobs]
     knob_rot_qadr = [int(m.jnt_qposadr[m.joint(k["rot_joint"]).id]) for k in knobs]
-    R_palm_des = quat_wxyz_to_rotmat(scene_meta["nominal_palm_quat_wxyz"])
+    T_world_from_board = np.asarray(scene_meta["T_world_from_board"], dtype=np.float64).reshape(4, 4)
+    R_palm_in_board = quat_wxyz_to_rotmat(scene_meta["nominal_palm_quat_wxyz"])
     p_palm_rel = np.asarray(scene_meta["nominal_palm_in_knob_xyz_m"], dtype=np.float64)
+    R_palm_world = T_world_from_board[:3, :3] @ R_palm_in_board
 
-    # Compute initial Tianji pre-approach pose
+    # Compute initial Tianji pre-approach pose (in native world frame!)
     if mode == "single":
-        # Start offset & tilted (+55mm Z, -25mm X, pitch +12 deg, roll -10 deg) so alignment is clearly visible!
+        # Start offset & tilted (+55mm Z, -25mm board-X, pitch +12 deg, roll +/-10 deg) so alignment is clearly visible!
         k0x, k0y = float(knobs[0]["xy_m"][0]), float(knobs[0]["xy_m"][1])
-        T_engage = np.eye(4, dtype=np.float64)
-        T_engage[:3, :3] = R_palm_des
-        T_engage[:3, 3] = np.array([k0x + p_palm_rel[0], k0y + p_palm_rel[1], p_palm_rel[2]])
+        T_board_engage = np.eye(4, dtype=np.float64)
+        T_board_engage[:3, :3] = R_palm_in_board
+        T_board_engage[:3, 3] = np.array([k0x + p_palm_rel[0], k0y + p_palm_rel[1], p_palm_rel[2]])
         roll_sign = -1.0 if hand_side == "left" else 1.0
-        T_pre = apply_palm_orientation_adjustment(T_engage, [10.0 * roll_sign, 12.0, 0.0])
-        T_pre[:3, 3] += np.array([-0.025, 0.0, 0.055])
+        T_board_pre = apply_palm_orientation_adjustment(T_board_engage, [10.0 * roll_sign, 12.0, 0.0])
+        T_board_pre[:3, 3] += np.array([-0.025, 0.0, 0.055])
+        T_world_pre = T_world_from_board @ T_board_pre
         q_arm_init, pe_pre, re_pre = solve_tianji_palm_ik_mujoco(
             m, d_ik,
             arm_qpos_adr=arm_qadr,
             arm_dof_adr=arm_dadr,
             palm_body_id=palm_bid,
-            target_palm_pos_m=T_pre[:3, 3],
-            target_palm_rot=T_pre[:3, :3],
+            target_palm_pos_m=T_world_pre[:3, 3],
+            target_palm_rot=T_world_pre[:3, :3],
             q_init_rad=np.asarray(hole_ik[0]["q_clear_rad"], dtype=np.float64),
             q_rest_rad=DEFAULT_ARM_SEED_RAD[hand_side],
-            max_iters=200,
+            max_iters=220,
         )
         if pe_pre > 0.5 or re_pre > 0.3:
             q_arm_init = np.asarray(hole_ik[0]["q_clear_rad"], dtype=np.float64)
@@ -373,10 +408,14 @@ def run_tianji_demo(
     sdk2_violations = 0
     tianji_limit_violations = 0
     max_board_n_all = 0.0
+    max_table_n_all = 0.0
+    max_column_n_all = 0.0
     max_nbr_n_all = 0.0
     max_arm_col_n_all = 0.0
     max_wrist_drift_mm_all = 0.0
     max_wrist_drift_deg_all = 0.0
+    min_joint_margin_deg_all = 999.0
+    min_j67_margin_deg_all = 999.0
 
     def _record_tick(
         phase: str,
@@ -388,8 +427,10 @@ def run_tianji_demo(
         wrist_drift_deg: float = 0.0,
         force_record: bool = False,
     ) -> None:
-        nonlocal tick_idx, max_board_n_all, max_nbr_n_all, max_arm_col_n_all
+        nonlocal tick_idx, max_board_n_all, max_table_n_all, max_column_n_all, max_nbr_n_all, max_arm_col_n_all
         max_board_n_all = max(max_board_n_all, float(tel_step["board_n"]))
+        max_table_n_all = max(max_table_n_all, float(tel_step["table_n"]))
+        max_column_n_all = max(max_column_n_all, float(tel_step["column_n"]))
         max_nbr_n_all = max(max_nbr_n_all, float(tel_step["nbr_n"]))
         max_arm_col_n_all = max(max_arm_col_n_all, float(tel_step["arm_col_n"]))
 
@@ -408,6 +449,8 @@ def run_tianji_demo(
                 "f3": [round(float(v), 3) for v in tel_step["f3"]],
                 "sub_f3": [round(float(v), 3) for v in tel_step["sub_f3"]],
                 "board_n": round(float(tel_step["board_n"]), 3),
+                "table_n": round(float(tel_step["table_n"]), 3),
+                "column_n": round(float(tel_step["column_n"]), 3),
                 "nbr_n": round(float(tel_step["nbr_n"]), 3),
                 "arm_col_n": round(float(tel_step["arm_col_n"]), 3),
                 "wrist_locked": bool(wrist_locked),
@@ -419,9 +462,17 @@ def run_tianji_demo(
         tick_idx += 1
 
     def _check_arm_limits() -> None:
-        nonlocal tianji_limit_violations
-        if check_tianji_joint_limits_deg(np.rad2deg(d.qpos[arm_qadr]), check_coupling=True):
+        nonlocal tianji_limit_violations, min_joint_margin_deg_all, min_j67_margin_deg_all
+        qd = np.rad2deg(d.qpos[arm_qadr])
+        if check_tianji_joint_limits_deg(qd, check_coupling=True):
             tianji_limit_violations += 1
+        min_joint_margin_deg_all = min(
+            min_joint_margin_deg_all,
+            float(np.min(qd - TIANJI_M6S_LOWER_DEG_7)),
+            float(np.min(TIANJI_M6S_UPPER_DEG_7 - qd)),
+        )
+        _, max_q7 = check_j6_j7_coupling(float(qd[5]), float(qd[6]), margin_deg=0.0)
+        min_j67_margin_deg_all = min(min_j67_margin_deg_all, float(max_q7 - abs(qd[6])))
 
     # ---- Execute all knobs sequentially (1 knob for `single`, 20 knobs for `all20`) ----
     q_arm_cur = q_arm_init.copy()
@@ -472,15 +523,17 @@ def run_tianji_demo(
                 ts = _step_control_tick(m, d, q_arm_target_rad=q_t, q_hand_target_rad=ctrl.q_start20, cls=cls)
                 _check_arm_limits()
                 _record_tick("ARM_TRANSIT", k_idx, ts, wrist_locked=False)
-            # 2. Glide (+45 mm clearance across board)
-            p_prev_c = np.array([knobs[k_idx - 1]["xy_m"][0] + p_palm_rel[0], knobs[k_idx - 1]["xy_m"][1] + p_palm_rel[1], p_palm_rel[2] + 0.045])
-            p_next_c = np.array([kspec["xy_m"][0] + p_palm_rel[0], kspec["xy_m"][1] + p_palm_rel[1], p_palm_rel[2] + 0.045])
-            dist_xy = float(np.linalg.norm(p_next_c[:2] - p_prev_c[:2]))
+            # 2. Glide (+45 mm clearance across board, mapped into native world coordinates)
+            p_prev_b = np.array([knobs[k_idx - 1]["xy_m"][0] + p_palm_rel[0], knobs[k_idx - 1]["xy_m"][1] + p_palm_rel[1], p_palm_rel[2] + 0.045, 1.0])
+            p_next_b = np.array([kspec["xy_m"][0] + p_palm_rel[0], kspec["xy_m"][1] + p_palm_rel[1], p_palm_rel[2] + 0.045, 1.0])
+            p_prev_w = (T_world_from_board @ p_prev_b)[:3]
+            p_next_w = (T_world_from_board @ p_next_b)[:3]
+            dist_xy = float(np.linalg.norm(p_next_w[:2] - p_prev_w[:2]))
             n_glide = max(18, int(round(dist_xy / (0.18 * CONTROL_DT))))
             glide_qs = _plan_7dof_cartesian_glide(
                 m, d_ik,
                 arm_qpos_adr=arm_qadr, arm_dof_adr=arm_dadr, palm_bid=palm_bid,
-                p_start_m=p_prev_c, p_end_m=p_next_c, R_palm=R_palm_des,
+                p_start_m=p_prev_w, p_end_m=p_next_w, R_palm=R_palm_world,
                 q_start_rad=prev_clear, q_rest_rad=DEFAULT_ARM_SEED_RAD[hand_side],
                 n_steps=n_glide,
             )
@@ -657,6 +710,7 @@ def run_tianji_demo(
         raise ValueError(f"Non-zero privileged leakage {audited_leak} in {exp_manifest_path}")
 
     summary = {
+        "mount_configuration": scene_meta["mount_configuration"],
         "mode": mode,
         "hand_model": A3_HAND_MODEL_V12,
         "arm_model": scene_meta["arm_model"],
@@ -672,13 +726,19 @@ def run_tianji_demo(
         "mean_sub_pct_le_4N": round(mean_sub_le4, 2),
         "mean_p90_f_n": round(mean_p90, 3),
         "max_board_n": round(max_board_n_all, 4),
+        "max_table_n": round(max_table_n_all, 4),
+        "max_column_n": round(max_column_n_all, 4),
         "max_nbr_n": round(max_nbr_n_all, 4),
         "max_arm_col_n": round(max_arm_col_n_all, 4),
         "max_wrist_drift_mm": round(max_wrist_drift_mm_all, 3),
         "max_wrist_drift_deg": round(max_wrist_drift_deg_all, 3),
+        "min_joint_margin_deg": round(min_joint_margin_deg_all, 2),
+        "min_j67_coupling_margin_deg": round(min_j67_margin_deg_all, 2),
         "sdk2_rotary_violations": sdk2_violations,
         "tianji_limit_violations": tianji_limit_violations,
         "zero_priv_leakage_diff": audited_leak,
+        "board_in_world_xyz_m": scene_meta["board_in_world_xyz_m"],
+        "board_in_world_rpy_deg": scene_meta["board_in_world_rpy_deg"],
         "board_in_tianji_base_xyz_m": scene_meta["board_in_tianji_base_xyz_m"],
         "board_in_tianji_base_rpy_deg": scene_meta["board_in_tianji_base_rpy_deg"],
         "wall_time_s": round(time.perf_counter() - t_wall0, 2),
@@ -689,10 +749,14 @@ def run_tianji_demo(
     np.savez_compressed(out_dir / "tianji_demo_trace.npz", qpos=np.asarray(qpos_trace, dtype=np.float64))
     trace_meta = {
         "scene_xml": scene_meta["scene_xml"],
+        "mount_configuration": scene_meta["mount_configuration"],
         "mode": mode,
         "hand_side": hand_side,
         "obs_modality": obs_modality,
         "fps": summary["fps"],
+        "board_in_world_xyz_m": scene_meta["board_in_world_xyz_m"],
+        "board_in_world_rpy_deg": scene_meta["board_in_world_rpy_deg"],
+        "T_world_from_board": scene_meta["T_world_from_board"],
         "knobs": knobs,
         "summary": summary,
         "frames": frames_tel,

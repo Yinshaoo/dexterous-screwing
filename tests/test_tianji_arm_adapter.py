@@ -73,18 +73,28 @@ from a32_knob_sim2real.tactile_proxy import (
     build_modality_metadata,
 )
 from a32_knob_sim2real.tianji_arm import (
+    DEFAULT_BOARD_IN_WORLD_RPY_DEG,
+    DEFAULT_BOARD_IN_WORLD_XYZ_M,
     T_1204_BASE_FROM_V12_PALM,
     T_SDK_FLANGE_FROM_1204_BASE,
     T_SDK_FLANGE_FROM_V12_PALM,
+    TIANJI_RIG_ARM_MOUNTS,
+    TIANJI_RIG_SUPPORT_COLUMN,
+    TIANJI_RIG_SUPPORT_FOOT,
+    TIANJI_RIG_TABLETOP,
     TianjiMarvinArmAdapter,
     TianjiSafetyAbortError,
     TianjiWorkspaceBounds,
     apply_palm_orientation_adjustment,
+    calibrate_board_from_3_points,
     check_j6_j7_coupling,
     check_tianji_joint_limits_deg,
     compute_board_hole_palm_se3,
+    compute_board_in_arm_base_from_world,
+    default_board_pose_in_arm_base,
     flange_pose_to_palm_pose,
     get_flange_from_palm_transform,
+    get_world_from_arm_base_transform,
     palm_pose_to_flange_pose,
     plan_quintic_joint_trajectory_deg,
     pose_xyz_rpy_to_se3,
@@ -1314,6 +1324,159 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
                 arm_stall.align_palm_pose(T_tgt2, hand_verified_open=True, lock_after=True)
             self.assertTrue(arm_stall.estop_latched)
             self.assertIn("max_following_err_exceeded", arm_stall.estop_reason)
+
+
+class TestColumnSideMountAndCoordinateConsistency(unittest.TestCase):
+    """Regression tests aligning Tianji column side-mount to `robot-sim-platform` & real SDK coordinates."""
+
+    def test_column_side_mount_rig_transforms_and_world_chain(self) -> None:
+        # Verify authoritative `rig.json` column, footplate, tabletop & side-mounted shoulder specs
+        self.assertEqual(TIANJI_RIG_SUPPORT_COLUMN["size_m"], (0.1, 0.1, 1.5))
+        self.assertEqual(TIANJI_RIG_SUPPORT_COLUMN["center_m"], (-0.253, 0.253, 0.75))
+        self.assertEqual(TIANJI_RIG_SUPPORT_FOOT["size_m"], (0.4, 0.45, 0.03))
+        self.assertEqual(TIANJI_RIG_TABLETOP["top_z_m"], 0.750)
+        self.assertAlmostEqual(TIANJI_RIG_ARM_MOUNTS["left"]["xyz_m"][2], 1.23, places=6)
+        self.assertAlmostEqual(TIANJI_RIG_ARM_MOUNTS["right"]["xyz_m"][2], 1.23, places=6)
+
+        # Left shoulder sits on -X side of 100mm column at (-0.047, -0.577, 1.23), local +Z -> -X_world, +X -> +Z_world
+        T_w_l = get_world_from_arm_base_transform("left")
+        np.testing.assert_allclose(T_w_l[:3, 3], [-0.047, -0.577, 1.230], atol=1e-6)
+        np.testing.assert_allclose(T_w_l[:3, 2], [-1.0, 0.0, 0.0], atol=1e-6)  # J1 axis horizontal outward left
+        np.testing.assert_allclose(T_w_l[:3, 0], [0.0, 0.0, +1.0], atol=1e-6)  # local +X points world UP
+
+        # Right shoulder sits on +X side of 100mm column at (+0.053, -0.577, 1.23), local +Z -> +X_world, +X -> +Z_world
+        T_w_r = get_world_from_arm_base_transform("right")
+        np.testing.assert_allclose(T_w_r[:3, 3], [+0.053, -0.577, 1.230], atol=1e-6)
+        np.testing.assert_allclose(T_w_r[:3, 2], [+1.0, 0.0, 0.0], atol=1e-6)  # J1 axis horizontal outward right
+        np.testing.assert_allclose(T_w_r[:3, 0], [0.0, 0.0, +1.0], atol=1e-6)  # local +X points world UP
+
+        # Exact round-trip between world board frame and MARVIN local arm base frame for BOTH sides
+        for side in ("left", "right"):
+            T_w_arm = get_world_from_arm_base_transform(side)
+            xyz_arm, rpy_arm_deg, T_arm_board = compute_board_in_arm_base_from_world(side)
+            T_arm_board_rebuilt = pose_xyz_rpy_to_se3(xyz_arm, np.deg2rad(rpy_arm_deg))
+            np.testing.assert_allclose(T_arm_board_rebuilt, T_arm_board, atol=1e-10)
+            T_w_board_expected = pose_xyz_rpy_to_se3(
+                DEFAULT_BOARD_IN_WORLD_XYZ_M[side],
+                np.deg2rad(DEFAULT_BOARD_IN_WORLD_RPY_DEG[side]),
+            )
+            np.testing.assert_allclose(T_w_arm @ T_arm_board, T_w_board_expected, atol=1e-10)
+
+    def test_side_mount_retract_safe_lifts_along_board_normal_not_arm_base_z(self) -> None:
+        """Critical real-robot fix: on a column side-mounted arm, retract_safe MUST lift in world +Z, not arm-local +Z!"""
+
+        class _AnchoredMockKine(_MockMarvinKine):
+            def __init__(self, arm_index: int, anchor_xyz_mm: Sequence[float]):
+                super().__init__(arm_index)
+                self._anchor_xyz_mm = np.asarray(anchor_xyz_mm, dtype=np.float64)
+
+        for side in ("left", "right"):
+            arm_idx = 0 if side == "left" else 1
+            b_xyz, b_rpy = default_board_pose_in_arm_base(side)
+            # Place initial mock flange 0.16 m ABOVE the board along world +Z (which is +X in side-mounted arm base!)
+            anchor_arm_m = np.asarray(b_xyz, dtype=np.float64) + np.array([0.16, 0.0, 0.0])
+            robot = _MockMarvinRobot(q_init_deg=(0.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0))
+            kine = _AnchoredMockKine(arm_idx, anchor_arm_m * 1000.0)
+            arm = TianjiMarvinArmAdapter(
+                ip="127.0.0.1",
+                hand_side=side,
+                board_origin_xyz_m=b_xyz,
+                board_rpy_deg=b_rpy,
+                max_step_deg=5.0,
+                max_vel_deg_s=60.0,
+                max_acc_deg_s2=180.0,
+                confirm_hardware=True,
+                confirm_right_arm_unverified=(side == "right"),
+                robot_factory=lambda r=robot: (r, None),
+                kine_factory=lambda idx, _, k=kine: k,
+                sleep_fn=lambda _: None,
+            )
+            with arm:
+                arm.enter_position_mode()
+                T_w_arm = get_world_from_arm_base_transform(side)
+                T_palm_before_arm = arm.fk_palm_se3_m(robot.q_deg[arm_idx])
+                T_palm_before_world = T_w_arm @ T_palm_before_arm
+
+                arm.retract_safe(lift_z_m=0.045, hand_verified_open=True)
+                T_palm_after_arm = arm.fk_palm_se3_m(robot.q_deg[arm_idx])
+                T_palm_after_world = T_w_arm @ T_palm_after_arm
+
+                delta_world = T_palm_after_world[:3, 3] - T_palm_before_world[:3, 3]
+                # Must lift purely +0.045 m vertically UP in world Z, with 0.0 mm sideways motion in world X/Y!
+                np.testing.assert_allclose(delta_world, [0.0, 0.0, +0.045], atol=1e-5)
+
+                # Tabletop floor guard must reject targets below board Z=0 on a side-mounted arm
+                T_base_board = pose_xyz_rpy_to_se3(b_xyz, np.deg2rad(b_rpy))
+                T_below_table = T_base_board @ pose_xyz_rpy_to_se3([0.0, 0.0, -0.05], [0.0, 0.0, 0.0])
+                with self.assertRaises(TianjiSafetyAbortError):
+                    arm.workspace_bounds.check_flange_in_board_frame(T_below_table, T_base_board)
+
+    def test_3point_board_calibration_self_consistent_across_side_mount_and_world(self) -> None:
+        for side in ("left", "right"):
+            # Test both nominal flat tabletop AND tilted/shifted real bench board
+            for world_xyz, world_rpy_deg in (
+                (DEFAULT_BOARD_IN_WORLD_XYZ_M[side], DEFAULT_BOARD_IN_WORLD_RPY_DEG[side]),
+                ((DEFAULT_BOARD_IN_WORLD_XYZ_M[side][0] + 0.015, -0.04, 0.742), (1.8, -1.2, 87.5)),
+            ):
+                _, _, T_arm_board_gt = compute_board_in_arm_base_from_world(
+                    side,
+                    board_world_xyz_m=world_xyz,
+                    board_world_rpy_deg=world_rpy_deg,
+                )
+                p00 = (T_arm_board_gt @ np.array([-0.084, -0.124, 0.0, 1.0]))[:3]
+                p30 = (T_arm_board_gt @ np.array([+0.084, -0.124, 0.0, 1.0]))[:3]
+                p04 = (T_arm_board_gt @ np.array([-0.084, +0.124, 0.0, 1.0]))[:3]
+                xyz_cal, rpy_cal_deg, T_cal = calibrate_board_from_3_points(p00, p30, p04)
+                np.testing.assert_allclose(T_cal, T_arm_board_gt, atol=1e-12)
+                np.testing.assert_allclose(pose_xyz_rpy_to_se3(xyz_cal, np.deg2rad(rpy_cal_deg)), T_arm_board_gt, atol=1e-12)
+                self.assertLess(rotation_error_deg(T_cal[:3, :3], T_arm_board_gt[:3, :3]), 1e-10)
+
+        # Preflight CLI with default side-mount arguments reports column side-mount config and passes
+        with tempfile.TemporaryDirectory() as td:
+            bdir = _make_synthetic_bundle(Path(td) / "preflight_side", hand_side="left", task="single")
+            rep = run_preflight_checks(bdir, hand_side="left", task="single_screw", run_dry_run=False)
+            self.assertTrue(rep["preflight_passed"])
+            self.assertEqual(rep["mount_configuration"], "robot_sim_platform_column_side_mount")
+            self.assertAlmostEqual(rep["arm_mount_on_base_stl"]["xyz_m"][2], 1.23, places=6)
+
+    def test_mujoco_column_side_mount_scene_geometry_and_zero_collision(self) -> None:
+        from a32_knob_sim2real.tianji_sim_scene import DEFAULT_TIANJI_ASSET_ROOT, build_tianji_a32_scene
+
+        if not (DEFAULT_TIANJI_ASSET_ROOT / "manifest.json").is_file():
+            self.skipTest("Staged Tianji M6-S assets not present in this environment")
+        import mujoco
+
+        with tempfile.TemporaryDirectory() as td:
+            for side in ("left", "right"):
+                q_start = np.clip(np.full(20, 0.20, dtype=np.float64), SDK2_SAFE_LOWER_RAD_20 + 0.02, SDK2_SAFE_UPPER_RAD_20 - 0.02)
+                q_start[[5, 9, 13, 17]] = 0.0
+                meta = build_tianji_a32_scene(
+                    Path(td) / f"scene_{side}",
+                    hand_side=side,
+                    mode="single",
+                    nominal_palm_in_knob_xyz_m=[-0.084348, 0.011407 if side == "left" else -0.011413, 0.175604],
+                    nominal_palm_quat_wxyz=[0.620847, -0.064998 if side == "left" else 0.065004, 0.779999, 0.043887 if side == "left" else -0.043871],
+                    start_qpos_rad_20=q_start,
+                )
+                self.assertEqual(meta["mount_configuration"], "robot_sim_platform_column_side_mount")
+                ik = meta["ik_verification"]
+                self.assertLess(ik["max_pos_err_mm"], 0.1)
+                self.assertLess(ik["max_rot_err_deg"], 0.05)
+                self.assertGreaterEqual(ik["min_joint_margin_deg"], 15.0)
+                self.assertGreaterEqual(ik["min_j67_coupling_margin_deg"], 15.0)
+                self.assertEqual(ik["max_deep_penetrations_at_start"], 0)
+
+                m = mujoco.MjModel.from_xml_path(meta["scene_xml"])
+                d = mujoco.MjData(m)
+                mujoco.mj_forward(m, d)
+                # Confirm collidable column, footplate, and tabletop exist
+                for gname in ("tsensei_support_column_col", "tsensei_support_foot_col", "workbench_top_col"):
+                    gid = m.geom(gname).id
+                    self.assertGreater(int(m.geom_contype[gid]), 0)
+                # Confirm arm shoulder base link sits at exact z = 1.23 m on column side face!
+                base_bid = m.body(f"{side}_base_link").id
+                expected_pos = [-0.047, -0.577, 1.230] if side == "left" else [+0.053, -0.577, 1.230]
+                np.testing.assert_allclose(d.xpos[base_bid], expected_pos, atol=1e-5)
 
 
 if __name__ == "__main__":

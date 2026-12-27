@@ -772,8 +772,8 @@ def run_single_screw_live_session(
     *,
     hand_transport: Any,
     arm: Any | None = None,
-    target_screw_xyz_m: Sequence[float] = (0.58, 0.0, 0.0),
-    board_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
+    target_screw_xyz_m: Sequence[float] | None = None,
+    board_rpy_deg: Sequence[float] | None = None,
     orient_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
     nudge_rpy_deg: Sequence[float] | None = None,
     align_only: bool = False,
@@ -786,12 +786,28 @@ def run_single_screw_live_session(
 ) -> dict[str, Any]:
     """Execute a fail-closed single-screw hardware session with optional Tianji arm alignment & rigid wrist hold."""
     from a32_knob_sim2real.hand_transport import open_hand_and_verify
-    from a32_knob_sim2real.tianji_arm import compute_board_hole_palm_se3, require_bundle_hand_pose
+    from a32_knob_sim2real.tianji_arm import (
+        compute_board_hole_palm_se3,
+        default_board_pose_in_arm_base,
+        require_bundle_hand_pose,
+    )
 
     nom_pos: list[float] | None = None
     nom_quat: list[float] | None = None
+    eff_target_xyz: Sequence[float]
+    eff_board_rpy: Sequence[float]
     if arm is not None:
         nom_pos, nom_quat = require_bundle_hand_pose(ctrl.cfg, context="single_screw_live")
+        def_xyz, def_rpy = default_board_pose_in_arm_base(ctrl.hand_side)
+        eff_target_xyz = (
+            getattr(arm, "board_origin_xyz_m", def_xyz) if target_screw_xyz_m is None else target_screw_xyz_m
+        )
+        eff_board_rpy = (
+            getattr(arm, "board_rpy_deg", def_rpy) if board_rpy_deg is None else board_rpy_deg
+        )
+    else:
+        eff_target_xyz = (0.0, 0.0, 0.0) if target_screw_xyz_m is None else target_screw_xyz_m
+        eff_board_rpy = (0.0, 0.0, 0.0) if board_rpy_deg is None else board_rpy_deg
 
     align_rec: dict[str, Any] | None = None
     nudge_rec: dict[str, Any] | None = None
@@ -821,8 +837,8 @@ def run_single_screw_live_session(
         if arm is not None:
             assert nom_pos is not None and nom_quat is not None
             T_palm = compute_board_hole_palm_se3(
-                board_origin_xyz_m=target_screw_xyz_m,
-                board_rpy_deg=board_rpy_deg,
+                board_origin_xyz_m=eff_target_xyz,
+                board_rpy_deg=eff_board_rpy,
                 hole_xy_m=(0.0, 0.0),
                 z_lift_m=0.0,
                 nominal_palm_in_knob_xyz_m=nom_pos,
@@ -957,8 +973,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--arm-backend", choices=("none", "tianji"), default="none", help="Arm positioning backend (default: none)")
     p.add_argument("--arm-ip", type=str, default=None, help="Tianji MARVIN controller IPv4 address")
     p.add_argument("--tianji-sdk-root", type=Path, default=None, help="Path to local AGIMani/a3.2-tianji-arm-hand-control clone")
-    p.add_argument("--target-screw-xyz", type=_parse_vec3_arg, default=(0.58, 0.0, 0.0), help="Screw origin x,y,z (m) in arm base")
-    p.add_argument("--board-rpy-deg", type=_parse_vec3_arg, default=(0.0, 0.0, 0.0), help="Board roll,pitch,yaw (deg) in arm base")
+    p.add_argument("--target-screw-xyz", type=_parse_vec3_arg, default=None, help="Screw origin x,y,z (m) in MARVIN arm local base (default: column side-mount rig)")
+    p.add_argument("--board-rpy-deg", type=_parse_vec3_arg, default=None, help="Board roll,pitch,yaw (deg) in MARVIN arm local base (default: column side-mount rig)")
     p.add_argument("--orient-rpy-deg", type=_parse_vec3_arg, default=(0.0, 0.0, 0.0), help="Local palm orientation tweak R,P,Y (deg)")
     p.add_argument("--nudge-rpy-deg", type=_parse_vec3_arg, default=None, help="Bounded incremental palm orientation nudge R,P,Y (deg)")
     p.add_argument("--align-only", action="store_true", help="Align Tianji wrist over screw and hold without starting finger screwing")
