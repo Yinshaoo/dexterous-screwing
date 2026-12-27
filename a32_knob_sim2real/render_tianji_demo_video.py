@@ -250,17 +250,18 @@ def _render_one_frame(task: tuple[np.ndarray, dict[str, Any]]) -> np.ndarray:
     _draw_tianji_arm_panel(draw, W - 324, TOP_H + 100, tel, st["font_xs"])
 
     n_done = sum(1 for c in tel["completed"] if c)
+    max_f_str = f"Max {s['max_f_n']:.2f}N" if "max_f_n" in s else f"P90 {s['mean_p90_f_n']:.2f}N"
     if st["mode"] == "single":
         bot_txt = (
             f"t = {tel['t']:5.2f} s   |   Turns: +{tel['k_turns']:5.2f}   |   "
-            f"Mean {s['mean_screwing_rpm']:.1f} RPM   |   <=4.0N: {s['mean_pct_le_4N']:.1f}% (P90 {s['mean_p90_f_n']:.2f}N)   |   "
+            f"{s['mean_screwing_rpm']:.1f} RPM   |   <=4.0N: {s['mean_pct_le_4N']:.1f}% ({max_f_str})   |   "
             f"Board {tel['board_n']:.2f}N   ArmCol {tel['arm_col_n']:.2f}N"
         )
     else:
         bot_txt = (
             f"t = {tel['t']:6.2f} s   |   Done: {n_done:02d}/{s['n_knobs']}   |   "
             f"Knob #{k_idx + 1:02d}: +{tel['k_turns']:4.2f} t   |   Total: +{tel['tot_turns']:5.1f} t   |   "
-            f"{s['mean_screwing_rpm']:.1f} RPM   |   <=4N {s['mean_pct_le_4N']:.1f}%   |   "
+            f"<=4N {s['mean_pct_le_4N']:.1f}% ({max_f_str})   |   "
             f"Board {tel['board_n']:.2f}N  Nbr {tel['nbr_n']:.2f}N  Arm {tel['arm_col_n']:.2f}N"
         )
     draw.text((14, H - BOT_H + 15), bot_txt, fill=(232, 240, 250), font=st["font_md"])

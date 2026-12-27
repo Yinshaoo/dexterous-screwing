@@ -86,6 +86,45 @@ DEFAULT_MAX_REACH_M = 0.696
 # palm_link Z = +0.1756 m, fingertips at 0..11 mm). 0.140 m leaves ~39.6 mm downward tolerance margin while
 # preventing the A3.2 hand palm and 6-piece flange adapter from crashing into the birch board / tabletop.
 DEFAULT_MIN_BOARD_FLANGE_Z_M = 0.140
+# PH2 screwdriver tool-length safety constants (`ph2_a32_stock`: 205 mm total length, 60 mm fixture block, ~55 mm handle grip overlap)
+DEFAULT_PH2_TOOL_LENGTH_M = 0.205
+DEFAULT_PH2_FIXTURE_HEIGHT_M = 0.060
+DEFAULT_PH2_GRIP_OVERLAP_M = 0.055
+
+
+def compute_min_board_flange_z_m(
+    *,
+    tool_length_m: float = 0.0,
+    fixture_height_m: float = 0.0,
+    grip_overlap_m: float = 0.0,
+    base_hand_floor_z_m: float = DEFAULT_MIN_BOARD_FLANGE_Z_M,
+) -> float:
+    """Compute tool-length-aware dynamic SDK flange floor Z (m) in board/tabletop frame.
+
+    Never drops below `base_hand_floor_z_m` (`0.140 m`). For a bare hand (`tool_length_m == 0.0`,
+    `fixture_height_m == 0.0`), returns `0.140 m`. For a `205 mm` PH2 screwdriver on a `60 mm` fixture
+    with `55 mm` handle-grip overlap, returns `0.350 m` (~41-48 mm margin below nominal 0.391-0.398 m flange Z).
+    """
+    for name, val in (
+        ("tool_length_m", tool_length_m),
+        ("fixture_height_m", fixture_height_m),
+        ("grip_overlap_m", grip_overlap_m),
+        ("base_hand_floor_z_m", base_hand_floor_z_m),
+    ):
+        if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+            raise ValueError(f"{name} must be a finite float, got {val!r}")
+        if not math.isfinite(float(val)) or float(val) < 0.0:
+            raise ValueError(f"{name} must be finite >= 0.0, got {val!r}")
+    if float(base_hand_floor_z_m) < DEFAULT_MIN_BOARD_FLANGE_Z_M - 1e-9:
+        raise ValueError(
+            f"base_hand_floor_z_m={base_hand_floor_z_m} must be >= {DEFAULT_MIN_BOARD_FLANGE_Z_M:.3f} m"
+        )
+    if float(grip_overlap_m) > float(tool_length_m) + 1e-9:
+        raise ValueError(
+            f"grip_overlap_m={grip_overlap_m} cannot exceed tool_length_m={tool_length_m}"
+        )
+    protruding = max(0.0, float(tool_length_m) - float(grip_overlap_m))
+    return round(float(base_hand_floor_z_m) + protruding + float(fixture_height_m), 5)
 DEFAULT_CONTROL_HZ = 50.0
 DEFAULT_MAX_ORIENT_RPY_DEG = 15.0
 DEFAULT_MAX_IK_JUMP_DEG = 45.0
@@ -824,6 +863,28 @@ class TianjiWorkspaceBounds:
     min_flange_z_m: float = -DEFAULT_MAX_REACH_M
     max_flange_z_m: float = DEFAULT_MAX_REACH_M
     min_board_flange_z_m: float | None = DEFAULT_MIN_BOARD_FLANGE_Z_M
+
+    @classmethod
+    def for_tool(
+        cls,
+        *,
+        tool_length_m: float = 0.0,
+        fixture_height_m: float = 0.0,
+        grip_overlap_m: float = 0.0,
+        max_reach_m: float = DEFAULT_MAX_REACH_M,
+    ) -> "TianjiWorkspaceBounds":
+        """Build workspace bounds with dynamic tool-length-aware tabletop flange floor guard."""
+        floor_z = compute_min_board_flange_z_m(
+            tool_length_m=tool_length_m,
+            fixture_height_m=fixture_height_m,
+            grip_overlap_m=grip_overlap_m,
+        )
+        return cls(
+            max_reach_m=float(max_reach_m),
+            min_flange_z_m=-float(max_reach_m),
+            max_flange_z_m=float(max_reach_m),
+            min_board_flange_z_m=floor_z,
+        )
 
     def check_flange_xyz(self, xyz_m: Sequence[float] | np.ndarray) -> None:
         p = np.asarray(xyz_m, dtype=np.float64).reshape(3)

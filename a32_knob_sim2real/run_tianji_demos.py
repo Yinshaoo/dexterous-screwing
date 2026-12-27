@@ -25,6 +25,13 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from a32_knob_sim2real.compliant_force_guard import (
+    DEFAULT_KNOB_COMPLIANT_GUARD,
+    CompliantForceGuardConfig,
+    apply_compliant_hand_actuator_gains,
+    apply_compliant_substep_impedance,
+    compute_force_statistics,
+)
 from a32_knob_sim2real.deploy_real_hand import Sim2RealKnobController, resolve_side_bundle_dir
 from a32_knob_sim2real.gait_math import CONTROL_DT, TACTILE_SIM_FORCE_FULL_SCALE_N
 from a32_knob_sim2real.hand_v12 import DEFAULT_DATA_ROOT
@@ -215,10 +222,29 @@ def _step_control_tick(
     q_hand_target_rad: np.ndarray,
     cls: dict[str, Any],
     substeps: int = 40,
+    hand_qadr: np.ndarray | None = None,
+    hand_dadr: np.ndarray | None = None,
+    hand_cmd_state: np.ndarray | None = None,
+    urdf_lo20: np.ndarray | None = None,
+    urdf_hi20: np.ndarray | None = None,
+    force_guard: CompliantForceGuardConfig | None = None,
+    ecap_20: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Advance physics by 1 control tick (50 Hz = 40 substeps @ 2 kHz) and return force telemetry."""
     d.ctrl[:7] = q_arm_target_rad
-    d.ctrl[7:27] = q_hand_target_rad
+    use_guard = (
+        force_guard is not None
+        and force_guard.enabled
+        and hand_qadr is not None
+        and hand_dadr is not None
+        and hand_cmd_state is not None
+        and urdf_lo20 is not None
+        and urdf_hi20 is not None
+    )
+    if not use_guard:
+        d.ctrl[7:27] = q_hand_target_rad
+    cur_cmd = hand_cmd_state.copy() if hand_cmd_state is not None else q_hand_target_rad.copy()
+    dt_sub = float(m.opt.timestep)
 
     sub_peak_f6 = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
     board_peak = 0.0
@@ -230,6 +256,19 @@ def _step_control_tick(
     last_uv = np.zeros((TOUCH_SLOT_COUNT, 2), dtype=np.float64)
 
     for sub in range(substeps):
+        if use_guard:
+            cur_cmd, q_eff = apply_compliant_substep_impedance(
+                cur_cmd,
+                q_hand_target_rad,
+                d.qpos[hand_qadr],
+                d.qvel[hand_dadr],
+                urdf_lo20,
+                urdf_hi20,
+                dt_sub,
+                force_guard,
+                ecap_20=ecap_20,
+            )
+            d.ctrl[7:27] = q_eff
         mujoco.mj_step(m, d)
         if sub % 4 == 3 or sub == substeps - 1:
             f6, uv, bn, tn, cn, nn, an = _measure_step_contacts(m, d, cls)
@@ -252,6 +291,7 @@ def _step_control_tick(
         "column_n": column_peak,
         "nbr_n": nbr_peak,
         "arm_col_n": arm_col_peak,
+        "hand_cmd_state": cur_cmd,
     }
 
 
@@ -301,9 +341,10 @@ def run_tianji_demo(
     bundle_dir: Path,
     out_dir: Path,
     goal_turns: float = 9.0,
-    max_knob_seconds: float = 16.0,
+    max_knob_seconds: float = 100.0,
     trace_stride: int = 2,
     tuck_ring_little_for_multi: bool = True,
+    force_guard: CompliantForceGuardConfig | None = None,
 ) -> dict[str, Any]:
     """Run closed-loop 7-DoF Tianji M6-S + A3.2_v1.2 demo (`single` or `all20`) and save trace + audit report."""
     if mode not in ("single", "all20"):
@@ -314,17 +355,25 @@ def run_tianji_demo(
         raise ValueError(f"Invalid obs_modality={obs_modality!r}")
 
     t_wall0 = time.perf_counter()
+    guard = DEFAULT_KNOB_COMPLIANT_GUARD if force_guard is None else force_guard
     side_bundle = resolve_side_bundle_dir(bundle_dir, hand_side=hand_side, expected_obs_modality=obs_modality)
-    ctrl = Sim2RealKnobController(
-        side_bundle,
-        hand_side=hand_side,
-        obs_modality=obs_modality,
-        dt=CONTROL_DT,
-        slew_rate_rad_s=5.0,
-        startup_ramp_s=0.0,
-        enforce_sdk2_limits=True,
-        dry_run=True,
-    )
+    ctrl_kwargs: dict[str, Any] = {
+        "hand_side": hand_side,
+        "obs_modality": obs_modality,
+        "dt": CONTROL_DT,
+        "slew_rate_rad_s": float(guard.slew_rad_s) if guard.enabled else 5.0,
+        "startup_ramp_s": 0.0,
+        "enforce_sdk2_limits": True,
+        "dry_run": True,
+    }
+    if guard.enabled:
+        ctrl_kwargs.update({
+            "min_freq_hz": float(guard.min_freq_hz),
+            "max_freq_hz": float(guard.max_freq_hz),
+            "residual_scale": float(guard.residual_scale),
+            "blend_steps": int(guard.blend_steps),
+        })
+    ctrl = Sim2RealKnobController(side_bundle, **ctrl_kwargs)
     if mode == "all20" and tuck_ring_little_for_multi:
         ctrl.q_start20[12:] = _RING_LITTLE_TUCKED_MULTI_Q8
         ctrl.q_rl_curled8 = _RING_LITTLE_TUCKED_MULTI_Q8.copy()
@@ -343,6 +392,9 @@ def run_tianji_demo(
     )
 
     m = mujoco.MjModel.from_xml_path(scene_meta["scene_xml"])
+    # Apply real-hardware compliant motor servo gains & lever-arm-scaled torque caps (ZERO physics/contact changes!)
+    apply_compliant_hand_actuator_gains(m, list(range(7, 27)), guard)
+    ecap_20 = guard.per_joint_deflection_cap_rad()
     d = mujoco.MjData(m)
     d_ik = mujoco.MjData(m)
 
@@ -417,6 +469,13 @@ def run_tianji_demo(
     min_joint_margin_deg_all = 999.0
     min_j67_margin_deg_all = 999.0
 
+    all_tick_f3_max: list[float] = []
+    all_tick_sub_f3_max: list[float] = []
+    screw_tick_f3_max: list[float] = []
+    screw_tick_sub_f3_max: list[float] = []
+    phase_over_4n: dict[str, int] = {}
+    phase_sub_over_4n: dict[str, int] = {}
+
     def _record_tick(
         phase: str,
         k_idx: int,
@@ -433,6 +492,18 @@ def run_tianji_demo(
         max_column_n_all = max(max_column_n_all, float(tel_step["column_n"]))
         max_nbr_n_all = max(max_nbr_n_all, float(tel_step["nbr_n"]))
         max_arm_col_n_all = max(max_arm_col_n_all, float(tel_step["arm_col_n"]))
+
+        f3_pk = float(np.max(tel_step["f3"]))
+        sub_pk = float(np.max(tel_step["sub_f3"]))
+        all_tick_f3_max.append(f3_pk)
+        all_tick_sub_f3_max.append(sub_pk)
+        if phase == "SCREWING":
+            screw_tick_f3_max.append(f3_pk)
+            screw_tick_sub_f3_max.append(sub_pk)
+        if f3_pk > 4.0:
+            phase_over_4n[phase] = phase_over_4n.get(phase, 0) + 1
+        if sub_pk > 4.0:
+            phase_sub_over_4n[phase] = phase_sub_over_4n.get(phase, 0) + 1
 
         if force_record or (tick_idx % trace_stride == 0):
             k_turns = max(0.0, -float(d.qpos[knob_rot_qadr[k_idx]]) / (2.0 * math.pi))
@@ -563,6 +634,7 @@ def run_tianji_demo(
         # Phase B: 50 Hz Fixed-Wrist A3.2_v1.2 + SDK 2.0.0 Screwing (7-DoF Tianji arm strictly locked!)
         q_hand_init = d.qpos[hand_qadr].copy()
         ctrl.reset(q_hand_init)
+        hand_cmd_state = d.ctrl[7:27].copy()
         prev_t_force = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
         prev_t_valid = np.ones(TOUCH_SLOT_COUNT, dtype=np.float64)
         last_f6 = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
@@ -603,13 +675,29 @@ def run_tianji_demo(
                 q_meas_deg,
                 qd_meas_deg,
                 tactile_frame=t_frame,
-                apply_slew_clamp=True,
+                apply_slew_clamp=(not guard.enabled),
             )
             q_cmd_rad = sdk2_deg_to_rad(q_cmd_deg)
             if sdk2_rotary_violations(q_cmd_rad):
                 sdk2_violations += 1
 
-            ts = _step_control_tick(m, d, q_arm_target_rad=q_arm_cur, q_hand_target_rad=q_cmd_rad, cls=cls)
+            ts = _step_control_tick(
+                m,
+                d,
+                q_arm_target_rad=q_arm_cur,
+                q_hand_target_rad=q_cmd_rad,
+                cls=cls,
+                hand_qadr=hand_qadr,
+                hand_dadr=hand_dadr,
+                hand_cmd_state=hand_cmd_state,
+                urdf_lo20=ctrl.urdf_lo20,
+                urdf_hi20=ctrl.urdf_hi20,
+                force_guard=guard,
+                ecap_20=ecap_20,
+            )
+            hand_cmd_state = ts["hand_cmd_state"]
+            if guard.enabled:
+                ctrl.q_cmd20 = hand_cmd_state.copy()
             _check_arm_limits()
 
             last_f6 = ts["slot_f6"]
@@ -697,6 +785,10 @@ def run_tianji_demo(
     mean_sub_le4 = float(np.mean([r["sub_pct_le_4N"] for r in knob_reports]))
     mean_p90 = float(np.mean([r["p90_f_n"] for r in knob_reports]))
     tot_turns = float(sum(r["turns"] for r in knob_reports))
+    all_f3_stats = compute_force_statistics(all_tick_f3_max, limit_n=4.0)
+    all_sub_stats = compute_force_statistics(all_tick_sub_f3_max, limit_n=4.0)
+    screw_f3_stats = compute_force_statistics(screw_tick_f3_max, limit_n=4.0)
+    screw_sub_stats = compute_force_statistics(screw_tick_sub_f3_max, limit_n=4.0)
 
     exp_manifest_path = side_bundle / "export_manifest.json"
     if not exp_manifest_path.is_file():
@@ -718,6 +810,7 @@ def run_tianji_demo(
         "obs_modality": obs_modality,
         "sdk_version": A3_SDK_VERSION,
         "bundle_dir": str(side_bundle),
+        "compliant_force_guard": guard.to_dict(),
         "n_knobs": len(knobs),
         "n_completed": n_comp,
         "total_turns": round(tot_turns, 2),
@@ -725,6 +818,22 @@ def run_tianji_demo(
         "mean_pct_le_4N": round(mean_le4, 2),
         "mean_sub_pct_le_4N": round(mean_sub_le4, 2),
         "mean_p90_f_n": round(mean_p90, 3),
+        "max_f_n": all_f3_stats["max_n"],
+        "p99_f_n": all_f3_stats["p99_n"],
+        "p95_f_n": all_f3_stats["p95_n"],
+        "p90_f_n": all_f3_stats["p90_n"],
+        "all_pct_le_4N": all_f3_stats["pct_le_4N"],
+        "all_over_4N_count": all_f3_stats["over_4N_count"],
+        "sub_max_f_n": all_sub_stats["max_n"],
+        "sub_p99_f_n": all_sub_stats["p99_n"],
+        "sub_p95_f_n": all_sub_stats["p95_n"],
+        "sub_p90_f_n": all_sub_stats["p90_n"],
+        "all_sub_pct_le_4N": all_sub_stats["pct_le_4N"],
+        "all_sub_over_4N_count": all_sub_stats["over_4N_count"],
+        "screwing_force_stats": screw_f3_stats,
+        "screwing_sub_force_stats": screw_sub_stats,
+        "phase_over_4N": phase_over_4n,
+        "phase_sub_over_4N": phase_sub_over_4n,
         "max_board_n": round(max_board_n_all, 4),
         "max_table_n": round(max_table_n_all, 4),
         "max_column_n": round(max_column_n_all, 4),
@@ -776,9 +885,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--bundle", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--goal-turns", type=float, default=9.0)
-    p.add_argument("--max-knob-seconds", type=float, default=16.0)
+    p.add_argument("--max-knob-seconds", type=float, default=100.0)
     p.add_argument("--trace-stride", type=int, default=2)
+    p.add_argument(
+        "--no-compliant-force-guard",
+        action="store_true",
+        help="Disable <=4.0 N compliant motor guard (legacy baseline comparison mode).",
+    )
     args = p.parse_args(argv)
+    fg = CompliantForceGuardConfig(enabled=False) if args.no_compliant_force_guard else DEFAULT_KNOB_COMPLIANT_GUARD
     run_tianji_demo(
         mode=args.mode,
         hand_side=args.hand_side,
@@ -788,6 +903,7 @@ def main(argv: list[str] | None = None) -> None:
         goal_turns=args.goal_turns,
         max_knob_seconds=args.max_knob_seconds,
         trace_stride=args.trace_stride,
+        force_guard=fg,
     )
 
 

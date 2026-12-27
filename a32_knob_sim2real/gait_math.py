@@ -131,16 +131,19 @@ def compute_residual_target_20(
     step_idx: int,
     dt: float = CONTROL_DT,
     blend_steps: int = BLEND_STEPS,
+    min_freq_hz: float = MIN_FREQ_HZ,
+    max_freq_hz: float = MAX_FREQ_HZ,
+    residual_scale: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Deterministic action-to-20D-joint-target mapping shared by RL worker and real-hand deploy SDK."""
     act = np.clip(np.asarray(action13, dtype=np.float64), -1.0, 1.0)
-    freq_hz = float(np.clip(BASE_FREQ_HZ + FREQ_SPAN_HZ * act[12], MIN_FREQ_HZ, MAX_FREQ_HZ))
+    freq_hz = float(np.clip(BASE_FREQ_HZ + FREQ_SPAN_HZ * act[12], float(min_freq_hz), float(max_freq_hz)))
     phi_next = (float(phi) + freq_hz * dt) % 1.0
 
-    res_next = (1.0 - RES_ALPHA) * res12_state + RES_ALPHA * (RES_SCALE_RAD * act[:12])
+    res_next = (1.0 - RES_ALPHA) * res12_state + RES_ALPHA * (RES_SCALE_RAD * float(residual_scale) * act[:12])
     q_ref12 = eval_gait_knots(knots12, phi_next)
 
-    # Smooth cosine blend-in from safe wide pre-approach q_start onto the knob over first 0.32 s
+    # Smooth cosine blend-in from safe wide pre-approach q_start onto the knob over first `blend_steps` ticks
     ramp = 0.5 - 0.5 * math.cos(math.pi * min(1.0, float(step_idx + 1) / max(float(blend_steps), 1.0)))
     q12_des = (1.0 - ramp) * q_start20[:12] + ramp * (q_ref12 + res_next)
     q12_des = np.clip(q12_des, lower12, upper12)

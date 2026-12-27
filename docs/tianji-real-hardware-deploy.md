@@ -44,7 +44,7 @@ This guide documents the end-to-end real-hardware integration, physical mounting
 - MARVIN `fx_kine` (`Marvin_Kine.fk()` / `ik()`) operates strictly in the **arm's own local base frame (`Base_L`/`Base_R`)**, where local `+Z` points **horizontally out of the column** along J1 (NOT vertically up!).
 - [`a32_knob_sim2real/tianji_arm.py`](../a32_knob_sim2real/tianji_arm.py) enforces four side-mount coordinate and trajectory safety invariants:
   1. **Board-Normal Vertical Retraction & Orientation Gate (`retract_safe`, `TianjiMarvinArmAdapter.__init__`, `preflight_real_deploy.py`)**: Always lifts along `T_arm_base_from_board[:3, 2]` (board surface normal `+Z_board` = world UP), never raw arm-base `+Z`. Omitting `--board-rpy-deg` preserves the column side-mount default RPY (`[90, 0, 90]°` left / `[-90, 0, -90]°` right, never silently falling back to `(0, 0, 0)`), and both `__init__` and `retract_safe()` fail closed if `ez_world[2] <= 0.5` unless `allow_nonstandard_board_orientation=True` is explicitly set.
-  2. **Hand-Length Tabletop Floor Guard (`TianjiWorkspaceBounds.min_board_flange_z_m = 0.140 m`)**: Explicitly distinguishes **SDK flange Z height** (nominal screwing flange `z_board = +0.1796 m` / `~180 mm`, `palm_link` `z_board = +0.1756 m`) from **fingertip / knob height** (`0..11 mm` above the birch board). Enforces `flange_z_in_board >= 0.140 m` (`~39.6 mm` downward margin below nominal screwing height so the A3.2 hand palm and 6-piece flange adapter can never crash through the tabletop) in addition to the rotation-invariant `<= 0.696 m` spherical reach cap.
+  2. **Hand-Length & Tool-Length Dynamic Tabletop Floor Guard (`TianjiWorkspaceBounds.min_board_flange_z_m` & `for_tool()`)**: Explicitly distinguishes **SDK flange Z height** from **fingertip / tool-tip height**. Bare-hand knob screwing enforces `flange_z_in_board >= 0.140 m` (nominal screwing flange `~0.180 m`, fingertips `0..11 mm`), while PH2 screwdriver driving uses `compute_min_board_flange_z_m(tool_length_m=0.205, fixture_height_m=0.060, grip_overlap_m=0.055) = 0.350 m` via `TianjiWorkspaceBounds.for_tool(...)` so the rigid steel Phillips blade can never drive into the wooden fixture or tabletop (`<= 0.696 m` spherical reach cap preserved).
   3. **Full-Trajectory FK Workspace & Floor Pre-Validation (`_validate_trajectory_deg`)**: Before commanding step 0 of any quintic joint motion (`move_joints_quintic_deg`, `align_palm_pose`, `nudge_palm_rpy_deg`, `retract_safe`, and `move_to_waypoint`), runs FK across planned trajectory points to enforce spherical reach (`<= 0.696 m`) and tabletop flange floor (`z_board >= 0.140 m`) in addition to CCS joint limits, J6–J7 coupling, and `max_step_deg`.
   4. **3-Point Calibration in Arm Local Base Frame (`calibrate_board_from_3_points`)**: Teaching 3 corner holes `(0,0)`, `(3,0)`, `(0,4)` via MARVIN FK directly recovers `T_arm_base_from_board` (`board_origin_xyz_m`, `board_rpy_deg`) while strictly enforcing upward board normal (`dot(ez, expected_up) > 0.5`, rejecting swapped `(p00, p04, p30)` orderings that point `-Z_world` into the table), corner orthogonality (`|dot(ex, ey_raw)| < 0.25`), and non-degenerate edge lengths.
 
@@ -54,6 +54,14 @@ Verified in [`a32_knob_sim2real/tianji_sim_scene.py`](../a32_knob_sim2real/tianj
   - **Left**: `world_xyz = [-0.280, -0.060, +0.750] m`, `world_rpy = [0, 0, +90] deg` → MARVIN `Base_L` frame: **`board_origin_xyz = [-0.480, +0.517, +0.233] m`, `board_rpy = [+90.0, 0.0, +90.0] deg`**.
   - **Right**: `world_xyz = [+0.280, -0.060, +0.750] m`, `world_rpy = [0, 0, +90] deg` → MARVIN `Base_R` frame: **`board_origin_xyz = [-0.480, -0.517, +0.227] m`, `board_rpy = [-90.0, 0.0, -90.0] deg`**.
 - **Verified IK Accuracy, Joint Margins & Full-Rig Collisions**: `<= 0.049 mm` position error (`0.027–0.034 mm` single-screw / `0.047–0.049 mm` 20-screw), `<= 0.011°` orientation error, **`>= 18.9°`** joint-limit margin on all 7 joints (`>= 25.0°` left, `>= 18.9°` right), **`>= 21.6°`** Pilot-CCS J6–J7 coupling margin, and **`0.000 N`** collision across column, ground footplate, workbench table, birch board, neighbor knobs, and arm links across all `20/20` holes.
+- **Verified PH2 Screwdriver Workbench Fixture Geometry (`a32_ph2_screwdriver/tianji_ph2_scene.py`)**:
+  - **Left**: `world_xyz = [-0.360, -0.180, +0.750] m`, `world_rpy = [0, 0, +90] deg` — IK err `0.004 mm / 0.002°`, min joint margin `23.9°`, J6–J7 coupling margin `46.8°`, `flange_z >= 0.350 m` floor verified, `0.000 N` collisions.
+  - **Right**: `world_xyz = [+0.420, -0.220, +0.750] m`, `world_rpy = [0, 0, +135] deg` — IK err `0.005 mm / 0.001°`, min joint margin `30.1°`, J6–J7 coupling margin `33.1°`, `flange_z >= 0.350 m` floor verified, `0.000 N` collisions.
+
+### Compliant `<= 4.0 N` Motor-Loop Configuration (`a32_knob_sim2real/compliant_force_guard.py`)
+To eliminate high-speed kinetic collision impulses (`5–18 N` over `2–5 ms` from `armature = 0.002 kg·m²` reflected across `~20 mm` distal lever arms) and short-lever static pinch spikes (`6–25 N`) without altering any physical friction/contact model:
+- Configure per-joint lever-arm-scaled H7 motor current/torque caps (`tau_cap_j = f_eff_n * L_flexed_j`: `0.035–0.128 Nm` for knob screwing; `0.027–0.102 Nm` for PH2 driving), overdamped servo PD (`kp = 1.88–2.10`, `kd = 0.35–0.40`), firmware-rate slew interpolation, excess-velocity damping governor, and smooth `tanh` encoder-deflection admittance (strictly onboard motor encoders `(q_meas, qd_meas)`, zero privileged info).
+- Always bench-verify peak fingertip force against a digital force gauge on one finger before contacting the knob or PH2 handle.
 
 ---
 
@@ -78,6 +86,15 @@ python3 -m a32_knob_sim2real.preflight_real_deploy \
   --hand-side left \
   --task multi_screw \
   --n-screws 20 \
+  --run-dry-run
+
+# PH2 screwdriver preflight + dry-run (enforces dynamic 0.350 m tool-length flange floor)
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle <ph2_side_bundle> \
+  --fixed-scene-meta <ph2_scene_meta_json> \
+  --hand-side left \
+  --obs-modality no_tactile \
+  --task ph2_screwdriver \
   --run-dry-run
 ```
 
@@ -137,4 +154,17 @@ Before energizing motors on the physical robot PC, verify EVERY item below:
 7. **Right Hand & Right Arm Caveats (NO-GO Until Physically Verified)**:
    - Upstream `AGIMani/a3.2-tianji-arm-hand-control` only field-tested **Arm A (left arm)** and **left hand**.
    - Right-arm adapter transform is a simulation mirror; right-hand SDK 2.0.0 linear linkage uses left-hand parameters. Verify right-hand slot/linkage calibration and Arm B FK/IK in free air before touching any board.
-8. **Tactile Calibration (`with_tactile` only)**: Start real-robot commissioning with **`no_tactile` (197D pure proprioception)** first! Only switch to `with_tactile` after confirming physical `kFunTouchData (0x04)` skin arrays are installed, calibrated per-slot in Newtons, and zeroed via 3.0 s `zeroTouch()` baseline subtraction.
+8. **Tactile Calibration (`with_tactile` only)**: Start real-robot commissioning with **`no_tactile` (197D knob / 152D PH2 pure proprioception)** first! Only switch to `with_tactile` after confirming physical `kFunTouchData (0x04)` skin arrays are installed, calibrated per-slot in Newtons, and zeroed via 3.0 s `zeroTouch()` baseline subtraction.
+
+---
+
+## 5. Read-Only Integration Audit: Demo 1 (`a32_screwdriver_reorient/`) & `deploy_real_e2e_chain.py`
+
+A read-only audit of the existing Demo 1 CPU `2×2` training artifacts (`1.5M` steps/cell, `26.6k–28.1k` episodes/cell) and [`a32_ph2_screwdriver/deploy_real_e2e_chain.py`](../a32_ph2_screwdriver/deploy_real_e2e_chain.py) identifies four concrete blockers before integrating full flat-pickup → reorient → engage → drive onto the column side-mounted Tianji MARVIN M6-S rig:
+
+1. **Demo 1 Policy Readiness (`0.0%` Success — NO-GO for Hardware)**: All 4 cells (`left/right × no_tactile/with_tactile`) achieved `best_success_rate = 0.0%`, `stage2 = 0.0%`, `min_axis ≈ 86.7–87.7°` (tool remains flat on table), and `<= 4.0 N = 99.97–100.0%` (`qualified_for_publish = False`). Blind from-scratch PPO converged to a zero-contact passive local minimum; like PH2 Stage 1 (`cyclic_gait.py`), Demo 1 requires a verified Stage-1 pickup/lift trajectory prior + curriculum before residual RL.
+2. **Tactile Dimension Mismatch (`24D` vs `36D`)**: Demo 1 `with_tactile` exports `policy_obs_dim = 172` (`148D` proprio + **`24D`** tactile), whereas `deploy_real_e2e_chain.py` validates against the shared **`36D`** `tactile_proxy` (`184D`). Unify Demo 1 `with_tactile` onto shared 36D `kFunTouchData (0x04)` before E2E tactile handoff.
+3. **Tianji Arm Binding & Dynamic Floor Switching**: `deploy_real_e2e_chain.py` currently only ships `MockDryRunArm` behind `ArmInterface`; live execution needs a `TianjiE2EArmAdapter` mapping virtual Stage-1 `(wrist_z, wrist_pitch)` (`+250 mm`, `+36°`) to 7-DoF MARVIN IK in local `Base_L`/`Base_R` with dynamic flange floor switching (`0.140 m` empty hand approaching flat screwdriver on table → `0.350 m` once vertical screwdriver is gripped).
+4. **Stage 3 Axial Engage Force Sensing**: MARVIN M6-S `tianji_arm.py` exposes joint positions/velocities without a native wrist 6-axis F/T sensor; `compliant_axial_engage(<= 4.0 N)` requires either an external wrist F/T sensor or calibrated `kFunTouchData (0x04)` / joint-torque proxy.
+
+**Recommended Next Steps**: (1) Add a verified Stage-1 pickup/reorient prior + unify Demo 1 `with_tactile` to 36D `tactile_proxy`; (2) implement & CPU-mock-test `TianjiE2EArmAdapter` with dynamic `0.140 m <-> 0.350 m` floor switching; (3) commission Stage 4 PH2 driving on Tier 1 Left `no_tactile` first while Demo 1 is re-trained.

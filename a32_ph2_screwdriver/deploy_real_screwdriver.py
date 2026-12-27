@@ -256,6 +256,8 @@ class PH2RealHardwareController:
         require_tactile_calibrated: bool = False,
         require_reference_cycle: bool = False,
         tactile_config: TactileProxyConfig | None = None,
+        ref_playback_scale: float = 1.0,
+        residual_scale: float = 1.0,
     ):
         bdir = resolve_ph2_bundle_dir(bundle_dir, hand_side=hand_side, obs_modality=obs_modality)
         self.bundle_dir = bdir
@@ -389,6 +391,12 @@ class PH2RealHardwareController:
         self.res_max = float(self.cfg.get("residual_max_rad", 0.35))
         self.res_alpha = float(self.cfg.get("residual_alpha", 0.65))
         self.res_gain = float(self.cfg.get("residual_gain", 0.1225))
+        self.ref_playback_scale = float(ref_playback_scale)
+        if not (math.isfinite(self.ref_playback_scale) and 0.1 <= self.ref_playback_scale <= 2.0):
+            raise DeploymentContractError(f"ref_playback_scale={ref_playback_scale!r} must be in [0.1, 2.0]")
+        self.residual_scale = float(residual_scale)
+        if not (math.isfinite(self.residual_scale) and 0.0 <= self.residual_scale <= 2.0):
+            raise DeploymentContractError(f"residual_scale={residual_scale!r} must be in [0.0, 2.0]")
         self._ref_seat_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
         self._ref_c0_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
         self._ref_cycle_cmds = np.zeros((0, ACT_DIM), dtype=np.float64)
@@ -550,22 +558,36 @@ class PH2RealHardwareController:
 
     def _query_ref_q(self, policy_step_idx: int) -> tuple[np.ndarray, float]:
         if not self._has_ref_cycle:
-            return self.q_home20, (policy_step_idx * self.base_freq_hz * self.dt) % 1.0
+            return self.q_home20, (policy_step_idx * self.base_freq_hz * self.ref_playback_scale * self.dt) % 1.0
         n_seat = len(self._ref_seat_cmds)
-        if policy_step_idx < n_seat:
+        s_f = float(policy_step_idx) * self.ref_playback_scale
+        if s_f < n_seat:
+            i0 = min(int(math.floor(s_f)), n_seat - 1)
+            i1 = min(i0 + 1, n_seat - 1)
+            frac = s_f - math.floor(s_f)
+            q_seat = (1.0 - frac) * self._ref_seat_cmds[i0] + frac * self._ref_seat_cmds[i1]
             denom = float(max(1, min(self.seat_blend_ramp_steps, n_seat)))
-            u = min(1.0, float(policy_step_idx + 1) / denom)
+            u = min(1.0, (s_f + 1.0) / denom)
             if self.seat_blend_mode == "linear":
                 a = u
             else:
                 a = (0.5 - 0.5 * math.cos(math.pi * u)) ** self.seat_blend_power
-            return (1.0 - a) * self.q_home20 + a * self._ref_seat_cmds[policy_step_idx], 0.0
-        k = policy_step_idx - n_seat
+            return (1.0 - a) * self.q_home20 + a * q_seat, 0.0
+        k_f = s_f - float(n_seat)
         n_c0 = len(self._ref_c0_cmds)
-        if k < n_c0:
-            return self._ref_c0_cmds[k], float(k) / float(max(1, n_c0))
-        idx = (k - n_c0) % len(self._ref_cycle_cmds)
-        return self._ref_cycle_cmds[idx], float(idx) / float(len(self._ref_cycle_cmds))
+        if k_f < n_c0 and n_c0 > 0:
+            i0 = min(int(math.floor(k_f)), n_c0 - 1)
+            i1 = min(i0 + 1, n_c0 - 1)
+            frac = k_f - math.floor(k_f)
+            q_c0 = (1.0 - frac) * self._ref_c0_cmds[i0] + frac * self._ref_c0_cmds[i1]
+            return q_c0, float(k_f) / float(max(1, n_c0))
+        n_cyc = len(self._ref_cycle_cmds)
+        c_f = (k_f - float(n_c0)) % float(n_cyc)
+        i0 = int(math.floor(c_f)) % n_cyc
+        i1 = (i0 + 1) % n_cyc
+        frac = c_f - math.floor(c_f)
+        q_cyc = (1.0 - frac) * self._ref_cycle_cmds[i0] + frac * self._ref_cycle_cmds[i1]
+        return q_cyc, float(c_f) / float(n_cyc)
 
     def step(
         self,
@@ -644,7 +666,7 @@ class PH2RealHardwareController:
             lo20=self.sdk_lo20,
             hi20=self.sdk_hi20,
             phi=self.phi,
-            cadence_hz=self.base_freq_hz,
+            cadence_hz=self.base_freq_hz * self.ref_playback_scale,
             ep_time_frac=float(self.policy_step_idx) / float(self.max_episode_steps),
             blend_alpha=blend_alpha,
         )
@@ -715,7 +737,11 @@ class PH2RealHardwareController:
             }
 
         act20 = self.actor(actor_in).astype(np.float64)
-        self.res20 = np.clip(self.res_alpha * self.res20 + self.res_gain * act20, -self.res_max, self.res_max)
+        self.res20 = np.clip(
+            self.res_alpha * self.res20 + self.res_gain * self.residual_scale * act20,
+            -self.res_max,
+            self.res_max,
+        )
         q_ref, _ = self._query_ref_q(self.policy_step_idx)
         q_des = self._clamp_target20(q_ref + blend_alpha * self.res20)
 

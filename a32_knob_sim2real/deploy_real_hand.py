@@ -53,6 +53,8 @@ from a32_knob_sim2real.gait_math import (
     BASE_FREQ_HZ,
     BLEND_STEPS,
     CONTROL_DT,
+    MAX_FREQ_HZ,
+    MIN_FREQ_HZ,
     POLICY_OBS_DIM,
     TACTILE_SIM_FORCE_FULL_SCALE_N,
     ProprioceptionHistory,
@@ -242,6 +244,10 @@ class Sim2RealKnobController:
         dry_run: bool = False,
         allow_uncalibrated_tactile: bool = False,
         require_hardware_calibrated: bool = False,
+        min_freq_hz: float = MIN_FREQ_HZ,
+        max_freq_hz: float = MAX_FREQ_HZ,
+        residual_scale: float = 1.0,
+        blend_steps: int = BLEND_STEPS,
     ):
         if obs_modality is not None and obs_modality not in VALID_MODALITIES:
             raise TactileContractError(f"Invalid obs_modality={obs_modality!r}; expected one of {VALID_MODALITIES}")
@@ -333,6 +339,10 @@ class Sim2RealKnobController:
         self.startup_ramp_steps = int(round(max(0.0, startup_ramp_s) / self.dt))
         self.stall_err_thresh = float(stall_err_thresh_rad)
         self.stall_hold_steps = int(round(max(0.1, stall_hold_s) / self.dt))
+        self.min_freq_hz = float(min_freq_hz)
+        self.max_freq_hz = float(max_freq_hz)
+        self.residual_scale = float(residual_scale)
+        self.blend_steps = int(blend_steps)
 
         self.hist = ProprioceptionHistory(self.lower12, self.upper12)
         self.reset(self.q_start20)
@@ -496,7 +506,10 @@ class Sim2RealKnobController:
             phi=self.phi,
             step_idx=self.policy_step_idx,
             dt=self.dt,
-            blend_steps=BLEND_STEPS,
+            blend_steps=self.blend_steps,
+            min_freq_hz=self.min_freq_hz,
+            max_freq_hz=self.max_freq_hz,
+            residual_scale=self.residual_scale,
         )
         q_des = self._clamp_target20(q_des)
         if apply_slew_clamp:
