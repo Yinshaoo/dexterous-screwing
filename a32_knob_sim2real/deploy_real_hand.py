@@ -521,7 +521,7 @@ class Sim2RealKnobController:
         # Pure-proprioceptive bottom-out / torque-stall monitor
         err_rms = float(np.sqrt(np.mean((self.q_cmd20[:12] - q_meas[:12]) ** 2)))
         self.err_ema = 0.90 * self.err_ema + 0.10 * err_rms
-        if self.policy_step_idx > BLEND_STEPS + 40 and self.err_ema >= self.stall_err_thresh:
+        if self.policy_step_idx > self.blend_steps + 40 and self.err_ema >= self.stall_err_thresh:
             self.stall_counter += 1
         else:
             self.stall_counter = max(0, self.stall_counter - 1)

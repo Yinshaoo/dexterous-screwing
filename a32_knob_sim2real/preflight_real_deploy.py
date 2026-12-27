@@ -102,8 +102,12 @@ def run_preflight_checks(
         p_def_b, r_def_b = se3_to_xyz_rpy(se3_inverse(T_w_arm_def) @ T_w_fix_def)
         def_b_xyz = tuple(float(v) for v in p_def_b)
         def_b_rpy = tuple(float(v) for v in np.rad2deg(r_def_b))
+        default_world_xyz = list(DEFAULT_PH2_FIXTURE_IN_WORLD_XYZ_M[hand_side])
+        default_world_rpy = list(DEFAULT_PH2_FIXTURE_IN_WORLD_RPY_DEG[hand_side])
     else:
         def_b_xyz, def_b_rpy = default_board_pose_in_arm_base(hand_side)
+        default_world_xyz = list(DEFAULT_BOARD_IN_WORLD_XYZ_M[hand_side])
+        default_world_rpy = list(DEFAULT_BOARD_IN_WORLD_RPY_DEG[hand_side])
     eff_board_xyz = def_b_xyz if board_origin_xyz_m is None else tuple(float(v) for v in board_origin_xyz_m)
     eff_board_rpy = def_b_rpy if board_rpy_deg is None else tuple(float(v) for v in board_rpy_deg)
 
@@ -116,8 +120,8 @@ def run_preflight_checks(
         "mount_configuration": "robot_sim_platform_column_side_mount",
         "arm_mount_on_base_stl": TIANJI_RIG_ARM_MOUNTS[hand_side],
         "default_board_in_world": {
-            "xyz_m": list(DEFAULT_BOARD_IN_WORLD_XYZ_M[hand_side]),
-            "rpy_deg": list(DEFAULT_BOARD_IN_WORLD_RPY_DEG[hand_side]),
+            "xyz_m": default_world_xyz,
+            "rpy_deg": default_world_rpy,
         },
         "board_in_arm_base": {
             "xyz_m": list(eff_board_xyz),

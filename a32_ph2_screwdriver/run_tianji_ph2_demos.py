@@ -684,7 +684,7 @@ def run_tianji_ph2_demo(
     return report
 
 
-def main(argv: list[str] | None = None) -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Run closed-loop 7-DoF Tianji M6-S + A3.2_v1.2 + PH2 screwdriver demo (0-GPU CPU).")
     p.add_argument("--hand-side", choices=VALID_HAND_SIDES, required=True)
     p.add_argument("--obs-modality", choices=VALID_MODALITIES, required=True)
@@ -692,14 +692,18 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--fixed-scene-meta", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--goal-turns", type=float, default=2.0)
-    p.add_argument("--max-seconds", type=float, default=16.0)
+    p.add_argument("--max-seconds", type=float, default=65.0)
     p.add_argument("--eval-bucket", choices=tuple(OOD_EVAL_BUCKETS), default="nominal")
     p.add_argument("--dr-friction-scale", type=float, default=1.0)
     p.add_argument("--dr-thread-scale", type=float, default=1.0)
     p.add_argument("--trace-stride", type=int, default=2)
     p.add_argument("--no-compliant-force-guard", action="store_true")
     p.add_argument("--no-trace", action="store_true")
-    args = p.parse_args(argv)
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _build_arg_parser().parse_args(argv)
     fg = CompliantForceGuardConfig(enabled=False) if args.no_compliant_force_guard else DEFAULT_PH2_COMPLIANT_GUARD
     run_tianji_ph2_demo(
         hand_side=args.hand_side,

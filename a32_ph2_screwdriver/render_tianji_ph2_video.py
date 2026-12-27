@@ -240,7 +240,10 @@ def render_tianji_ph2_video(
         keyframes_dir.mkdir(parents=True, exist_ok=True)
 
     first_drive = next((i for i, f in enumerate(frames_tel) if f["phase"] == "PH2_DRIVING"), n_frames // 6)
-    first_rel = next((i for i, f in enumerate(frames_tel) if f["phase"] == "SAFE_RELEASE"), max(0, n_frames - 25))
+    first_rel = next(
+        (i for i, f in enumerate(frames_tel) if f["phase"] in ("SAFE_HOLD", "SAFE_RELEASE")),
+        max(0, n_frames - 25),
+    )
     kf_map = {
         0: "key_start.png",
         min(n_frames - 1, (first_drive + first_rel) // 2): "key_drive_mid.png",

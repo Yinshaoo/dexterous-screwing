@@ -437,6 +437,84 @@ class TestTianjiPH2ColumnSideMountScene(unittest.TestCase):
                 self.assertGreaterEqual(ik["min_j67_coupling_margin_deg"], 25.0)
                 self.assertEqual(ik["max_deep_penetrations_at_start"], 0)
 
+    def test_run_tianji_ph2_cli_default_max_seconds_matches_api(self) -> None:
+        """[P1-4] CLI --max-seconds default must match run_tianji_ph2_demo() (65.0 s, not 16.0 s)."""
+        import inspect
+        from a32_ph2_screwdriver.run_tianji_ph2_demos import _build_arg_parser, run_tianji_ph2_demo
+
+        api_default = inspect.signature(run_tianji_ph2_demo).parameters["max_seconds"].default
+        args = _build_arg_parser().parse_args([
+            "--hand-side", "left",
+            "--obs-modality", "no_tactile",
+            "--bundle", "b",
+            "--fixed-scene-meta", "s.json",
+            "--out-dir", "out",
+        ])
+        self.assertAlmostEqual(float(api_default), 65.0, places=6)
+        self.assertAlmostEqual(float(args.max_seconds), float(api_default), places=6)
+
+    def test_preflight_ph2_reports_ph2_default_board_in_world(self) -> None:
+        """[P2-2] preflight_real_deploy --task ph2_screwdriver reports DEFAULT_PH2_FIXTURE_IN_WORLD_*."""
+        with tempfile.TemporaryDirectory(prefix="test_ph2_world_") as td:
+            for side in ("left", "right"):
+                bdir, sm_path = _make_synthetic_ph2_bundle(
+                    Path(td) / side, hand_side=side, obs_modality=MODALITY_NO_TACTILE
+                )
+                rep = run_preflight_checks(
+                    bdir,
+                    hand_side=side,
+                    obs_modality=MODALITY_NO_TACTILE,
+                    task="ph2_screwdriver",
+                    fixed_scene_meta=sm_path,
+                )
+                self.assertTrue(rep["preflight_passed"], msg=str(rep["blocking_issues"]))
+                np.testing.assert_allclose(
+                    rep["default_board_in_world"]["xyz_m"],
+                    list(DEFAULT_PH2_FIXTURE_IN_WORLD_XYZ_M[side]),
+                    atol=1e-9,
+                )
+                np.testing.assert_allclose(
+                    rep["default_board_in_world"]["rpy_deg"],
+                    list(DEFAULT_PH2_FIXTURE_IN_WORLD_RPY_DEG[side]),
+                    atol=1e-9,
+                )
+
+    def test_deploy_real_hand_stall_monitor_uses_instance_blend_steps(self) -> None:
+        """[P2-3] Sim2RealKnobController stall monitor must gate on self.blend_steps + 40, not BLEND_STEPS."""
+        from a32_knob_sim2real.deploy_real_hand import Sim2RealKnobController
+        from a32_knob_sim2real.gait_math import BLEND_STEPS
+        from tests.test_tianji_arm_adapter import _make_synthetic_bundle
+
+        with tempfile.TemporaryDirectory(prefix="test_stall_blend_") as td:
+            bdir = _make_synthetic_bundle(Path(td) / "knob_b", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            custom_blend = BLEND_STEPS + 35  # 55 > BLEND_STEPS(20)
+            ctrl = Sim2RealKnobController(
+                bdir,
+                hand_side="left",
+                obs_modality=MODALITY_NO_TACTILE,
+                startup_ramp_s=0.0,
+                stall_err_thresh_rad=0.05,
+                stall_hold_s=0.10,
+                blend_steps=custom_blend,
+                dry_run=True,
+            )
+            q_zero = np.zeros(20, dtype=np.float64)
+            ctrl.reset(q_zero)
+            # Force large tracking error well beyond BLEND_STEPS + 40 (=60) but <= custom_blend + 40 (=95)
+            q_stuck = np.clip(np.full(20, -0.35, dtype=np.float64), SDK2_SAFE_LOWER_RAD_20, SDK2_SAFE_UPPER_RAD_20)
+            for _ in range(custom_blend + 40):
+                ctrl.q_cmd20[:12] = 0.25
+                _, tel = ctrl.step(q_stuck, np.zeros(20, dtype=np.float64))
+            self.assertEqual(ctrl.stall_counter, 0)
+            self.assertFalse(tel["stall_detected"])
+
+            # Once policy_step_idx > custom_blend + 40, stall counter MUST increment and latch
+            for _ in range(10):
+                ctrl.q_cmd20[:12] = 0.25
+                _, tel = ctrl.step(q_stuck, np.zeros(20, dtype=np.float64))
+            self.assertGreater(ctrl.stall_counter, 0)
+            self.assertTrue(tel["stall_detected"])
+
 
 if __name__ == "__main__":
     unittest.main()
