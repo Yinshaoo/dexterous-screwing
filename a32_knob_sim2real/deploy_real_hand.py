@@ -745,7 +745,132 @@ def run_sdk2_dry_run(
     }
 
 
-def main() -> None:
+def _parse_vec3_arg(text: str) -> tuple[float, float, float]:
+    parts = [float(x.strip()) for x in text.split(",")]
+    if len(parts) != 3 or not all(math.isfinite(v) for v in parts):
+        raise argparse.ArgumentTypeError(f"Expected 3 finite comma-separated floats, got {text!r}")
+    return (parts[0], parts[1], parts[2])
+
+
+def run_single_screw_live_session(
+    ctrl: Sim2RealKnobController,
+    *,
+    hand_transport: Any,
+    arm: Any | None = None,
+    target_screw_xyz_m: Sequence[float] = (0.58, 0.0, 0.0),
+    board_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
+    orient_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
+    nudge_rpy_deg: Sequence[float] | None = None,
+    align_only: bool = False,
+    seconds: float = 12.0,
+    retract_z_m: float = 0.045,
+    max_motor_current_a: float = 1.80,
+    sleep_fn: Any = time.sleep,
+) -> dict[str, Any]:
+    """Execute a fail-closed single-screw hardware session with optional Tianji arm alignment & rigid wrist hold."""
+    from a32_knob_sim2real.tianji_arm import compute_board_hole_palm_se3
+
+    nom_pos = ctrl.cfg.get("hand_position_in_knob_frame_m", [0.0, 0.0, 0.12])
+    nom_quat = ctrl.cfg.get("hand_quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+
+    # Step 1: Read initial hand state and move fingers to wide safe_release pose before any arm motion
+    q_meas_deg, curr_a, _ = hand_transport.read_joint_state_sdk2_deg()
+    ctrl.reset_sdk2_deg(q_meas_deg)
+    q_open_deg = ctrl.safe_release_target_sdk2_deg()
+    hand_transport.send_joint_angles_deg(q_open_deg)
+
+    align_rec: dict[str, Any] | None = None
+    nudge_rec: dict[str, Any] | None = None
+    retract_rec: dict[str, Any] | None = None
+    ticks_run = 0
+    stall_detected = False
+    estop_triggered = False
+    estop_reason = ""
+
+    try:
+        # Step 2: Optional Tianji MARVIN arm wrist positioning & orientation alignment
+        if arm is not None:
+            T_palm = compute_board_hole_palm_se3(
+                board_origin_xyz_m=target_screw_xyz_m,
+                board_rpy_deg=board_rpy_deg,
+                hole_xy_m=(0.0, 0.0),
+                z_lift_m=0.0,
+                nominal_palm_in_knob_xyz_m=nom_pos,
+                nominal_palm_quat_wxyz=nom_quat,
+                orient_rpy_deg=orient_rpy_deg,
+            )
+            align_rec = arm.align_palm_pose(T_palm, hand_verified_open=True, lock_after=True)
+            if nudge_rpy_deg is not None and any(abs(float(v)) > 1e-6 for v in nudge_rpy_deg):
+                nudge_rec = arm.nudge_palm_rpy_deg(nudge_rpy_deg, hand_verified_open=True)
+            if align_only:
+                return {
+                    "mode": "align_only",
+                    "hand_side": ctrl.hand_side,
+                    "obs_modality": ctrl.obs_modality,
+                    "sdk_version": A3_SDK_VERSION,
+                    "arm_aligned": align_rec,
+                    "arm_nudged": nudge_rec,
+                    "arm_locked": bool(arm.is_locked()),
+                    "ticks": 0,
+                }
+            arm.lock_for_tightening()
+
+        # Step 3: 50 Hz fixed-wrist A3.2 finger screwing loop (arm strictly locked; 0.0 deg wrist yaw!)
+        n_steps = max(1, int(round(float(seconds) / ctrl.dt)))
+        is_tactile = ctrl.obs_modality == MODALITY_WITH_TACTILE
+        for _ in range(n_steps):
+            if arm is not None and not arm.is_locked():
+                raise RuntimeError("ARM INTERLOCK: Tianji arm unlocked unexpectedly during 50 Hz screwing!")
+            hand_transport.poll(timeout_s=0.005)
+            q_meas_deg, curr_a, slots = hand_transport.read_joint_state_sdk2_deg()
+            if not np.isfinite(curr_a).all() or float(np.max(np.abs(curr_a))) > float(max_motor_current_a):
+                raise RuntimeError(f"OVER-CURRENT ABORT: max motor current {float(np.max(np.abs(curr_a))):.2f} A")
+            q_cmd_deg, tel = ctrl.step_sdk2_deg(
+                q_meas_deg,
+                None,
+                touch_slots=slots if is_tactile else None,
+                apply_slew_clamp=True,
+            )
+            hand_transport.send_joint_angles_deg(q_cmd_deg)
+            ticks_run += 1
+            if tel.get("stall_detected"):
+                stall_detected = True
+                break
+            sleep_fn(ctrl.dt)
+
+        # Step 4: Safe finger open release followed by safe arm retract
+        hand_transport.send_joint_angles_deg(ctrl.safe_release_target_sdk2_deg())
+        if arm is not None and float(retract_z_m) > 0.0:
+            retract_rec = arm.retract_safe(lift_z_m=float(retract_z_m), hand_verified_open=True)
+    except Exception as exc:
+        estop_triggered = True
+        estop_reason = str(exc)
+        try:
+            hand_transport.estop(estop_reason)
+        except Exception:
+            pass
+        if arm is not None:
+            try:
+                arm.trigger_estop(estop_reason)
+            except Exception:
+                pass
+        raise
+
+    return {
+        "mode": "live_single_screw",
+        "hand_side": ctrl.hand_side,
+        "obs_modality": ctrl.obs_modality,
+        "sdk_version": A3_SDK_VERSION,
+        "ticks": ticks_run,
+        "stall_detected": stall_detected,
+        "estop_triggered": estop_triggered,
+        "arm_aligned": align_rec,
+        "arm_nudged": nudge_rec,
+        "arm_retracted": retract_rec,
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="A3.2_v1.2 + SDK 2.0.0 pure-NumPy single-knob deployment CLI")
     p.add_argument("--bundle", type=Path, required=True, help="Single-side bundle dir OR dual-hand bundle root")
     p.add_argument("--hand-side", choices=("left", "right"), default=None, help="Select left or right side")
@@ -757,6 +882,7 @@ def main() -> None:
     )
     p.add_argument("--combined-layout", choices=("chw", "hwc"), default="chw", help="3D layout for SDK 2.0.0 Combined TouchSlot")
     p.add_argument("--dry-run", action="store_true", help="Run offline SDK 2.0.0 framing, limit, stall & release verification")
+    p.add_argument("--preflight", action="store_true", help="Run pure-CPU hardware & transform preflight audit and exit")
     p.add_argument(
         "--allow-uncalibrated-tactile",
         action="store_true",
@@ -766,37 +892,137 @@ def main() -> None:
     p.add_argument("--startup-ramp-s", type=float, default=1.0)
     p.add_argument("--slew-rate", type=float, default=4.5)
     p.add_argument("--require-v12", action="store_true", help="Fail if bundle hand_model is not A3.2_v1.2")
-    args = p.parse_args()
-    if not args.dry_run:
-        ctrl = Sim2RealKnobController(
+
+    # Optional Tianji MARVIN 7-DoF arm & A3.2 hand live hardware flags
+    p.add_argument("--arm-backend", choices=("none", "tianji"), default="none", help="Arm positioning backend (default: none)")
+    p.add_argument("--arm-ip", type=str, default=None, help="Tianji MARVIN controller IPv4 address")
+    p.add_argument("--tianji-sdk-root", type=Path, default=None, help="Path to local AGIMani/a3.2-tianji-arm-hand-control clone")
+    p.add_argument("--target-screw-xyz", type=_parse_vec3_arg, default=(0.58, 0.0, 0.0), help="Screw origin x,y,z (m) in arm base")
+    p.add_argument("--board-rpy-deg", type=_parse_vec3_arg, default=(0.0, 0.0, 0.0), help="Board roll,pitch,yaw (deg) in arm base")
+    p.add_argument("--orient-rpy-deg", type=_parse_vec3_arg, default=(0.0, 0.0, 0.0), help="Local palm orientation tweak R,P,Y (deg)")
+    p.add_argument("--nudge-rpy-deg", type=_parse_vec3_arg, default=None, help="Bounded incremental palm orientation nudge R,P,Y (deg)")
+    p.add_argument("--align-only", action="store_true", help="Align Tianji wrist over screw and hold without starting finger screwing")
+    p.add_argument("--hand-transport", choices=("none", "usb", "tcp"), default="none", help="Live A3.2 hand transport")
+    p.add_argument("--hand-usb", type=str, default=None, help="A3.2 hand USB CDC device (e.g. /dev/ttyACM0 or auto)")
+    p.add_argument("--hand-tcp-host", type=str, default=None, help="A3.2 hand Ethernet TCP host")
+    p.add_argument("--hand-tcp-port", type=int, default=5001, help="A3.2 hand Ethernet TCP port (default: 5001)")
+    p.add_argument("--hand-hardware-config", type=Path, default=None, help="Optional a32_hardware.json calibration overlay")
+    p.add_argument("--confirm-hardware", action="store_true", help="Explicit safety gate required before energizing real hardware")
+    p.add_argument("--ack-right-hand-linkage", action="store_true", help="Acknowledge SDK 2.0.0 right-hand linear linkage caveat")
+    p.add_argument("--confirm-right-arm-unverified", action="store_true", help="Acknowledge unverified Tianji right-arm (Arm B) mount/control")
+    args = p.parse_args(argv)
+
+    if args.preflight:
+        from a32_knob_sim2real.preflight_real_deploy import run_preflight_checks
+
+        rep = run_preflight_checks(
+            args.bundle,
+            hand_side=args.hand_side or "left",
+            obs_modality=args.obs_modality,
+            task="single_screw",
+            tianji_sdk_root=args.tianji_sdk_root,
+            hand_hardware_config=args.hand_hardware_config,
+            board_origin_xyz_m=args.target_screw_xyz,
+            board_rpy_deg=args.board_rpy_deg,
+            orient_rpy_deg=args.orient_rpy_deg,
+            run_dry_run=bool(args.dry_run),
+        )
+        print(json.dumps(rep, indent=2))
+        if not rep["preflight_passed"]:
+            raise SystemExit(1)
+        return
+
+    if args.dry_run:
+        summary = run_sdk2_dry_run(
             args.bundle,
             hand_side=args.hand_side,
             obs_modality=args.obs_modality,
-            dt=CONTROL_DT,
-            slew_rate_rad_s=args.slew_rate,
+            seconds=args.seconds,
             startup_ramp_s=args.startup_ramp_s,
-            enforce_sdk2_limits=True,
-            tactile_combined_layout=args.combined_layout,
-            dry_run=False,
-            allow_uncalibrated_tactile=args.allow_uncalibrated_tactile,
+            slew_rate_rad_s=args.slew_rate,
+            require_v12=args.require_v12,
+            combined_layout=args.combined_layout,
         )
-        if args.require_v12 and ctrl.hand_model != A3_HAND_MODEL_V12:
-            raise ValueError(f"Expected hand_model={A3_HAND_MODEL_V12!r}, got {ctrl.hand_model!r}")
-        raise SystemExit(
-            f"Controller initialized and verified for {ctrl.hand_side}/{ctrl.obs_modality} (SDK {A3_SDK_VERSION}). "
-            f"Hardware transport bridge must be wired in host app; pass --dry-run for offline verification."
-        )
-    summary = run_sdk2_dry_run(
+        print(json.dumps(summary, indent=2))
+        return
+
+    ctrl = Sim2RealKnobController(
         args.bundle,
         hand_side=args.hand_side,
         obs_modality=args.obs_modality,
-        seconds=args.seconds,
-        startup_ramp_s=args.startup_ramp_s,
+        dt=CONTROL_DT,
         slew_rate_rad_s=args.slew_rate,
-        require_v12=args.require_v12,
-        combined_layout=args.combined_layout,
+        startup_ramp_s=args.startup_ramp_s,
+        enforce_sdk2_limits=True,
+        tactile_combined_layout=args.combined_layout,
+        dry_run=False,
+        allow_uncalibrated_tactile=args.allow_uncalibrated_tactile,
     )
-    print(json.dumps(summary, indent=2))
+    if args.require_v12 and ctrl.hand_model != A3_HAND_MODEL_V12:
+        raise ValueError(f"Expected hand_model={A3_HAND_MODEL_V12!r}, got {ctrl.hand_model!r}")
+
+    if args.arm_backend == "none" and args.hand_transport == "none":
+        raise SystemExit(
+            f"Controller initialized and verified for {ctrl.hand_side}/{ctrl.obs_modality} (SDK {A3_SDK_VERSION}). "
+            f"Pass --hand-transport usb|tcp (and optionally --arm-backend tianji --arm-ip <IP>) with --confirm-hardware "
+            f"for live execution, or pass --dry-run / --preflight for offline verification."
+        )
+
+    if not args.confirm_hardware:
+        raise SystemExit("BLOCKED: Live hardware execution strictly requires --confirm-hardware.")
+    if args.hand_transport == "none":
+        raise SystemExit("BLOCKED: Live execution requires --hand-transport usb or --hand-transport tcp (zero silent mock fallback).")
+
+    from a32_knob_sim2real.hand_transport import A3HandTransportBridge
+    from a32_knob_sim2real.tianji_arm import TianjiMarvinArmAdapter
+
+    hand_bridge = A3HandTransportBridge(
+        hand_side=ctrl.hand_side,
+        usb_port=args.hand_usb if args.hand_transport == "usb" else None,
+        tcp_host=args.hand_tcp_host if args.hand_transport == "tcp" else None,
+        tcp_port=args.hand_tcp_port,
+        hardware_config_path=args.hand_hardware_config,
+        acknowledge_right_hand_linkage=args.ack_right_hand_linkage,
+    )
+    arm_adapter = None
+    if args.arm_backend == "tianji":
+        arm_adapter = TianjiMarvinArmAdapter(
+            ip=args.arm_ip,
+            hand_side=ctrl.hand_side,
+            hand_model=ctrl.hand_model,
+            sdk_root=args.tianji_sdk_root,
+            board_origin_xyz_m=args.target_screw_xyz,
+            board_rpy_deg=args.board_rpy_deg,
+            nominal_palm_in_knob_xyz_m=ctrl.cfg.get("hand_position_in_knob_frame_m", [0.0, 0.0, 0.12]),
+            nominal_palm_quat_wxyz=ctrl.cfg.get("hand_quaternion_wxyz", [1.0, 0.0, 0.0, 0.0]),
+            orient_rpy_deg=args.orient_rpy_deg,
+            confirm_hardware=args.confirm_hardware,
+            confirm_right_arm_unverified=args.confirm_right_arm_unverified,
+        )
+
+    with hand_bridge:
+        if arm_adapter is not None:
+            with arm_adapter:
+                arm_adapter.enter_position_mode()
+                res = run_single_screw_live_session(
+                    ctrl,
+                    hand_transport=hand_bridge,
+                    arm=arm_adapter,
+                    target_screw_xyz_m=args.target_screw_xyz,
+                    board_rpy_deg=args.board_rpy_deg,
+                    orient_rpy_deg=args.orient_rpy_deg,
+                    nudge_rpy_deg=args.nudge_rpy_deg,
+                    align_only=args.align_only,
+                    seconds=args.seconds,
+                )
+        else:
+            res = run_single_screw_live_session(
+                ctrl,
+                hand_transport=hand_bridge,
+                arm=None,
+                seconds=args.seconds,
+            )
+    print(json.dumps(res, indent=2))
 
 
 if __name__ == "__main__":

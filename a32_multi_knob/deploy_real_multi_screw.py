@@ -1367,21 +1367,143 @@ def run_dry_run_benchmark(
     }
 
 
-def main() -> None:
+def _parse_vec3_cli(text: str) -> tuple[float, float, float]:
+    parts = [float(x.strip()) for x in text.split(",")]
+    if len(parts) != 3 or not all(math.isfinite(v) for v in parts):
+        raise argparse.ArgumentTypeError(f"Expected 3 finite comma-separated floats, got {text!r}")
+    return (parts[0], parts[1], parts[2])
+
+
+def run_multi_screw_live_session(
+    ctrl: RealMultiScrewController,
+    *,
+    hand_transport: Any,
+    max_total_ticks: int | None = None,
+    retract_on_complete: bool = True,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Execute a live sequential multi-screw rollout driving real A3.2 hand + real arm backend."""
+    if ctrl.dry_run:
+        raise SafetyAbortError("run_multi_screw_live_session requires a live controller (dry_run=False)")
+    q_init_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
+    ctrl.reset(sdk2_deg_to_rad(q_init_deg))
+    n_wp = len(ctrl.waypoints)
+    tick_cap = max_total_ticks if max_total_ticks is not None else max(3000, n_wp * (ctrl.max_screw_steps + 200))
+    ticks = 0
+    is_tactile = ctrl.obs_modality == MODALITY_WITH_TACTILE
+
+    try:
+        while ctrl.state != SequentialState.COMPLETE and ticks < tick_cap:
+            hand_transport.poll(timeout_s=0.005)
+            q_meas_deg, curr_a, slots = hand_transport.read_joint_state_sdk2_deg()
+            q_cmd_deg, tel = ctrl.step_sdk2_deg(
+                q_meas_deg,
+                None,
+                touch_slots=slots if is_tactile else None,
+                motor_currents_a_20=curr_a,
+            )
+            hand_transport.send_joint_angles_deg(q_cmd_deg)
+            ticks += 1
+            if ctrl.estop_latched or ctrl.state == SequentialState.ESTOP_ABORT:
+                hand_transport.estop(ctrl.estop_reason)
+                if hasattr(ctrl.arm, "trigger_estop"):
+                    ctrl.arm.trigger_estop(ctrl.estop_reason)
+                raise SafetyAbortError(f"Multi-screw E-STOP latched: {ctrl.estop_reason}")
+            sleep_fn(ctrl.dt)
+        if retract_on_complete and hasattr(ctrl.arm, "retract_safe"):
+            ctrl.arm.retract_safe(lift_z_m=0.045, hand_verified_open=True)
+    except Exception as exc:
+        try:
+            hand_transport.estop(str(exc))
+        except Exception:
+            pass
+        if hasattr(ctrl.arm, "trigger_estop"):
+            try:
+                ctrl.arm.trigger_estop(str(exc))
+            except Exception:
+                pass
+        raise
+
+    return {
+        "mode": "live_multi_screw",
+        "hand_side": ctrl.hand_side,
+        "obs_modality": ctrl.obs_modality,
+        "sdk_version": ctrl.sdk_version,
+        "final_state": ctrl.state.value,
+        "screws_completed": len(ctrl.completed_screws),
+        "ticks": ticks,
+        "completed_details": ctrl.completed_screws,
+        "arm_transits": getattr(ctrl.arm, "transit_history", []),
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Standalone SDK 2.0.0 real-robot sequential multi-screw controller.")
     p.add_argument("--bundle", type=Path, required=True, help="Path to 2x2 matrix root, dual-hand dir, or cell bundle dir.")
     p.add_argument("--hand-side", choices=VALID_HAND_SIDES, required=True)
     p.add_argument("--obs-modality", choices=VALID_OBS_MODALITIES, required=True)
     p.add_argument("--dry-run", action="store_true", help="Run simulated multi-screw dry-run + latency benchmark.")
+    p.add_argument("--preflight", action="store_true", help="Run pure-CPU hardware & transform preflight audit and exit.")
+    p.add_argument("--live", action="store_true", help="Run live hardware sequential multi-screw execution (requires --confirm-hardware).")
     p.add_argument("--n-screws", type=int, default=4)
-    args = p.parse_args()
 
-    if not args.dry_run:
+    # First-class Tianji MARVIN arm & A3.2 hand live hardware options
+    p.add_argument("--arm-backend", choices=("none", "tianji"), default="none")
+    p.add_argument("--arm-ip", type=str, default=None, help="Tianji MARVIN controller IPv4 address.")
+    p.add_argument("--tianji-sdk-root", type=Path, default=None, help="Path to local AGIMani/a3.2-tianji-arm-hand-control clone.")
+    p.add_argument("--board-origin-xyz", type=_parse_vec3_cli, default=(0.58, 0.0, 0.0), help="Board origin x,y,z (m) in arm base.")
+    p.add_argument("--board-rpy-deg", type=_parse_vec3_cli, default=(0.0, 0.0, 0.0), help="Board roll,pitch,yaw (deg) in arm base.")
+    p.add_argument("--orient-rpy-deg", type=_parse_vec3_cli, default=(0.0, 0.0, 0.0), help="Extra palm orientation tweak R,P,Y (deg).")
+    p.add_argument("--arm-vel-ratio", type=int, default=15, help="Conservative MARVIN velocity ratio 1..100 (default: 15).")
+    p.add_argument("--arm-acc-ratio", type=int, default=15, help="Conservative MARVIN accel ratio 1..100 (default: 15).")
+    p.add_argument("--hand-transport", choices=("none", "usb", "tcp"), default="none")
+    p.add_argument("--hand-usb", type=str, default=None, help="A3.2 hand USB CDC port (e.g. /dev/ttyACM0 or auto).")
+    p.add_argument("--hand-tcp-host", type=str, default=None, help="A3.2 hand Ethernet TCP host.")
+    p.add_argument("--hand-tcp-port", type=int, default=5001)
+    p.add_argument("--hand-hardware-config", type=Path, default=None, help="Optional a32_hardware.json overlay.")
+    p.add_argument("--confirm-hardware", action="store_true", help="Mandatory safety gate for --live mode.")
+    p.add_argument("--ack-right-hand-linkage", action="store_true", help="Acknowledge SDK 2.0.0 right-hand linear linkage caveat.")
+    p.add_argument("--confirm-right-arm-unverified", action="store_true", help="Acknowledge unverified Tianji Arm B right-arm control.")
+    p.add_argument("--allow-uncalibrated-tactile", action="store_true", help="Bench opt-in for uncalibrated with_tactile bundles.")
+    args = p.parse_args(argv)
+
+    if args.preflight:
+        from a32_knob_sim2real.preflight_real_deploy import run_preflight_checks
+
+        rep = run_preflight_checks(
+            args.bundle,
+            hand_side=args.hand_side,
+            obs_modality=args.obs_modality,
+            task="multi_screw",
+            tianji_sdk_root=args.tianji_sdk_root,
+            hand_hardware_config=args.hand_hardware_config,
+            board_origin_xyz_m=args.board_origin_xyz,
+            board_rpy_deg=args.board_rpy_deg,
+            orient_rpy_deg=args.orient_rpy_deg,
+            run_dry_run=bool(args.dry_run),
+            n_screws=args.n_screws,
+        )
+        print(json.dumps(rep, indent=2))
+        if not rep["preflight_passed"]:
+            raise SystemExit(1)
+        return
+
+    if args.dry_run:
+        report = run_dry_run_benchmark(
+            args.bundle,
+            hand_side=args.hand_side,
+            obs_modality=args.obs_modality,
+            n_screws=args.n_screws,
+        )
+        print(json.dumps(report, indent=2))
+        return
+
+    if not args.live:
         target = resolve_multi_screw_bundle_dir(
             args.bundle,
             hand_side=args.hand_side,
             obs_modality=args.obs_modality,
-            require_hardware_calibrated=(args.obs_modality == MODALITY_WITH_TACTILE),
+            require_hardware_calibrated=(args.obs_modality == MODALITY_WITH_TACTILE and not args.allow_uncalibrated_tactile),
         )
         cfg = json.loads((target / "deploy_config.json").read_text())
         if args.hand_side == "right":
@@ -1389,18 +1511,76 @@ def main() -> None:
         print(
             f"Validated bundle: model={cfg['hand_model']} side={cfg['hand_side']} "
             f"modality={cfg['obs_modality']} sdk={cfg['sdk_version']} dim={cfg['policy_obs_dim']}. "
-            "Pass --dry-run for simulated sequential execution, or instantiate RealMultiScrewController(..., "
-            "arm=<real_arm>, hardware_confirm_hook=<fn>, dry_run=False) in your hardware SDK 2.0.0 loop."
+            "Pass --dry-run / --preflight for offline checks, or --live --confirm-hardware --arm-backend tianji "
+            "--arm-ip <IP> --hand-transport usb|tcp for real hardware execution."
         )
         return
 
-    report = run_dry_run_benchmark(
+    # Fail-closed live hardware gates
+    if not args.confirm_hardware:
+        raise SystemExit("BLOCKED: --live multi-screw execution strictly requires --confirm-hardware.")
+    if args.arm_backend != "tianji":
+        raise SystemExit("BLOCKED: --live multi-screw execution requires --arm-backend tianji (zero silent mock fallback).")
+    if args.hand_transport == "none":
+        raise SystemExit("BLOCKED: --live multi-screw execution requires --hand-transport usb or --hand-transport tcp.")
+
+    from a32_knob_sim2real.hand_transport import A3HandTransportBridge
+    from a32_knob_sim2real.tianji_arm import TianjiMarvinArmAdapter
+
+    target = resolve_multi_screw_bundle_dir(
         args.bundle,
         hand_side=args.hand_side,
         obs_modality=args.obs_modality,
-        n_screws=args.n_screws,
+        require_hardware_calibrated=(args.obs_modality == MODALITY_WITH_TACTILE and not args.allow_uncalibrated_tactile),
     )
-    print(json.dumps(report, indent=2))
+    cfg = json.loads((target / "deploy_config.json").read_text())
+    n_sc = int(args.n_screws)
+    cells = DEFAULT_4_SCREW_CELLS[:n_sc] if n_sc <= len(DEFAULT_4_SCREW_CELLS) else ALL_20_SCREW_CELLS[:n_sc]
+    waypoints = build_board_waypoints(cells)
+
+    arm = TianjiMarvinArmAdapter(
+        ip=args.arm_ip,
+        hand_side=args.hand_side,
+        hand_model=str(cfg["hand_model"]),
+        sdk_root=args.tianji_sdk_root,
+        board_origin_xyz_m=args.board_origin_xyz,
+        board_rpy_deg=args.board_rpy_deg,
+        nominal_palm_in_knob_xyz_m=cfg.get("hand_position_in_knob_frame_m", [0.0, 0.0, 0.12]),
+        nominal_palm_quat_wxyz=cfg.get("hand_quaternion_wxyz", [1.0, 0.0, 0.0, 0.0]),
+        orient_rpy_deg=args.orient_rpy_deg,
+        vel_ratio=args.arm_vel_ratio,
+        acc_ratio=args.arm_acc_ratio,
+        confirm_hardware=args.confirm_hardware,
+        confirm_right_arm_unverified=args.confirm_right_arm_unverified,
+    )
+    hand_bridge = A3HandTransportBridge(
+        hand_side=args.hand_side,
+        usb_port=args.hand_usb if args.hand_transport == "usb" else None,
+        tcp_host=args.hand_tcp_host if args.hand_transport == "tcp" else None,
+        tcp_port=args.hand_tcp_port,
+        hardware_config_path=args.hand_hardware_config,
+        acknowledge_right_hand_linkage=args.ack_right_hand_linkage,
+    )
+
+    def _live_confirm_hook(wp: ScrewBoardWaypoint) -> bool:
+        return bool(args.confirm_hardware and not arm.estop_latched and not hand_bridge.estop_latched)
+
+    ctrl = RealMultiScrewController(
+        target,
+        hand_side=args.hand_side,
+        obs_modality=args.obs_modality,
+        waypoints=waypoints,
+        arm=arm,
+        hardware_confirm_hook=_live_confirm_hook,
+        dry_run=False,
+        acknowledge_right_hand_linkage=args.ack_right_hand_linkage,
+        allow_uncalibrated_tactile=args.allow_uncalibrated_tactile,
+    )
+
+    with hand_bridge, arm:
+        arm.enter_position_mode()
+        res = run_multi_screw_live_session(ctrl, hand_transport=hand_bridge)
+    print(json.dumps(res, indent=2))
 
 
 if __name__ == "__main__":

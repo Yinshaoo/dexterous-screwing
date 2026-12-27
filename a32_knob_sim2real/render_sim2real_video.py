@@ -174,7 +174,9 @@ def _render_one_frame(task: tuple) -> np.ndarray:
     draw.rectangle([0, 0, W, TOP_H], fill=(16, 22, 32))
     draw.rectangle([0, H - BOT_H, W, H], fill=(16, 22, 32))
 
-    draw.text((14, 6), "A3.2 Sim-to-Real Single-Knob  |  100% Fixed Wrist  |  Pure Proprioception (Zero Privileged Obs)", fill=(242, 246, 252), font=st["font_lg"])
+    mod = str(csum.get("obs_modality") or csum.get("modality") or "no_tactile")
+    mod_hdr = "With Tactile (36D kFunTouchData 0x04)" if mod == "with_tactile" else "Pure Proprioception (Zero Privileged Obs)"
+    draw.text((14, 6), f"A3.2 Sim-to-Real Single-Knob  |  100% Fixed Wrist  |  {mod_hdr}", fill=(242, 246, 252), font=st["font_lg"])
     draw.text((14, 30), clip_badge, fill=(112, 214, 255), font=st["font_sm"])
     draw.text((W - 150, 14), "1.0x Real-Time", fill=(120, 232, 152), font=st["font_md"])
 

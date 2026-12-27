@@ -194,9 +194,11 @@ def _render_one_frame(task: tuple[np.ndarray, dict[str, Any]]) -> np.ndarray:
     )
     phase = tel["phase"]
     p_col = (84, 224, 148) if phase == "SCREWING" else ((92, 198, 255) if phase == "ARM_TRANSIT" else (246, 202, 82))
+    mod = str(s.get("obs_modality") or "no_tactile")
+    mod_sub = "With Tactile (233D, 36D kFunTouchData 0x04)" if mod == "with_tactile" else "Pure Proprioception (197D, 0 Priv Leakage)"
     draw.text(
         (14, 30),
-        f"SDK 2.0.0  |  Pure Proprioception (197D, 0 Priv Leakage)  |  Locked Wrist During Screwing  |  Phase: {phase}",
+        f"SDK 2.0.0  |  {mod_sub}  |  Locked Wrist During Screwing  |  Phase: {phase}",
         fill=p_col,
         font=st["font_sm"],
     )

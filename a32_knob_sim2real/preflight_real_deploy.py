@@ -1,0 +1,292 @@
+"""Pure-CPU Real-Hardware Preflight & Orientation-Check CLI for Tianji MARVIN + A3.2_v1.2 (SDK 2.0.0).
+
+Verifies without touching any hardware or GPUs:
+  1. Bundle integrity (`validate_dual_hand_bundle`, `zero_priv_leakage_diff == 0.0`,
+     `numpy_vs_pytorch_max_err < 1e-6`, canonical `tactile_contract_check`).
+  2. `TIANJI_SDK_ROOT` / `--tianji-sdk-root` presence & OS/arch compatibility (`Linux x86-64`).
+  3. A3.2 SDK 2.0.0 handshake/limits config & right-hand linkage / right-arm caveats.
+  4. Exact flange <-> `A3.2_v1.2` `palm_link` SE(3) round-trip + user `--orient-rpy-deg` preview.
+  5. Optional dry-run rollout check for single-screw and/or 20-screw multi-screw policies.
+
+Example:
+    python3 -m a32_knob_sim2real.preflight_real_deploy \
+        --bundle <dual_or_side_bundle> --hand-side left --task single_screw --run-dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+
+from a32_knob_sim2real.deploy_real_hand import (
+    Sim2RealKnobController,
+    resolve_side_bundle_dir,
+    run_sdk2_dry_run,
+)
+from a32_knob_sim2real.hand_transport import load_hardware_channel_overlay
+from a32_knob_sim2real.sdk_v2 import (
+    A3_HAND_MODEL_V12,
+    A3_SDK_VERSION,
+    RIGHT_HAND_SDK2_LINKAGE_NOTE,
+    VALID_HAND_SIDES,
+    validate_dual_hand_bundle,
+)
+from a32_knob_sim2real.tactile_proxy import (
+    MODALITY_WITH_TACTILE,
+    TACTILE_CALIBRATION_NOTE,
+    VALID_MODALITIES,
+)
+from a32_knob_sim2real.tianji_arm import (
+    MOUNT_CALIBRATION_PROVENANCE,
+    compute_board_hole_palm_se3,
+    flange_pose_to_palm_pose,
+    get_flange_from_palm_transform,
+    palm_pose_to_flange_pose,
+    probe_tianji_sdk_environment,
+    rotation_error_deg,
+    se3_to_xyz_rpy,
+)
+
+
+def run_preflight_checks(
+    bundle_path: Path | str,
+    *,
+    hand_side: str = "left",
+    obs_modality: str | None = None,
+    task: str = "single_screw",
+    tianji_sdk_root: Path | str | None = None,
+    hand_hardware_config: Path | str | None = None,
+    board_origin_xyz_m: Sequence[float] = (0.58, 0.0, 0.0),
+    board_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
+    orient_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
+    run_dry_run: bool = False,
+    n_screws: int = 20,
+) -> dict[str, Any]:
+    """Execute pure-CPU preflight audit and return structured JSON-serializable report."""
+    if hand_side not in VALID_HAND_SIDES:
+        raise ValueError(f"Invalid hand_side={hand_side!r}; expected {VALID_HAND_SIDES}")
+    if task not in ("single_screw", "multi_screw"):
+        raise ValueError(f"Invalid task={task!r}; expected 'single_screw' or 'multi_screw'")
+
+    bpath = Path(bundle_path)
+    report: dict[str, Any] = {
+        "task": task,
+        "hand_side": hand_side,
+        "sdk_version_required": A3_SDK_VERSION,
+        "bundle_input": str(bpath),
+        "checks": {},
+        "warnings": [],
+        "blocking_issues": [],
+    }
+
+    # 1. Bundle integrity check
+    dual_manifest_ok = False
+    if (bpath / "dual_hand_manifest.json").is_file():
+        validate_dual_hand_bundle(bpath, require_both_ready=False, expected_obs_modality=obs_modality)
+        dual_manifest_ok = True
+
+    side_dir = resolve_side_bundle_dir(bpath, hand_side=hand_side, expected_obs_modality=obs_modality)
+    cfg = json.loads((side_dir / "deploy_config.json").read_text())
+    exp_path = side_dir / "export_manifest.json"
+    if not exp_path.is_file():
+        report["blocking_issues"].append(f"Missing export_manifest.json in {side_dir}")
+        exp: dict[str, Any] = {}
+    else:
+        exp = json.loads(exp_path.read_text())
+
+    leak = exp.get("zero_priv_leakage_diff")
+    parity = exp.get("numpy_vs_pytorch_max_err")
+    leak_ok = isinstance(leak, (int, float)) and not isinstance(leak, bool) and float(leak) == 0.0
+    parity_ok = isinstance(parity, (int, float)) and not isinstance(parity, bool) and 0.0 <= float(parity) < 1e-6
+    if not leak_ok:
+        report["blocking_issues"].append(f"zero_priv_leakage_diff={leak!r} (must be 0.0)")
+    if not parity_ok:
+        report["blocking_issues"].append(f"numpy_vs_pytorch_max_err={parity!r} (must be < 1e-6)")
+
+    resolved_mod = str(cfg.get("obs_modality") or cfg.get("modality") or "no_tactile")
+    if obs_modality is not None and resolved_mod != obs_modality:
+        report["blocking_issues"].append(f"Bundle modality {resolved_mod!r} != requested {obs_modality!r}")
+
+    ctrl_check = Sim2RealKnobController(
+        side_dir,
+        hand_side=hand_side,
+        obs_modality=resolved_mod,
+        dry_run=True,
+    )
+    report["checks"]["bundle"] = {
+        "resolved_side_dir": str(side_dir),
+        "dual_hand_manifest_validated": dual_manifest_ok,
+        "hand_model": ctrl_check.hand_model,
+        "hand_side": ctrl_check.hand_side,
+        "obs_modality": ctrl_check.obs_modality,
+        "sdk_version": ctrl_check.sdk_version,
+        "policy_obs_dim": int(ctrl_check.actor.policy_obs_dim),
+        "zero_priv_leakage_diff": leak,
+        "numpy_vs_pytorch_max_err": parity,
+        "calibrated_for_hardware": bool(cfg.get("calibrated_for_hardware", False)),
+        "passed": bool(leak_ok and parity_ok and ctrl_check.hand_model == A3_HAND_MODEL_V12),
+    }
+    if ctrl_check.hand_model != A3_HAND_MODEL_V12:
+        report["blocking_issues"].append(f"Bundle hand_model={ctrl_check.hand_model!r} != {A3_HAND_MODEL_V12!r}")
+
+    if resolved_mod == MODALITY_WITH_TACTILE and not bool(cfg.get("calibrated_for_hardware", False)):
+        report["warnings"].append("with_tactile bundle is uncalibrated for physical hardware: " + TACTILE_CALIBRATION_NOTE)
+    if hand_side == "right":
+        report["warnings"].append("Right-hand SDK 2.0.0 linkage caveat: " + RIGHT_HAND_SDK2_LINKAGE_NOTE)
+        report["warnings"].append("Right-arm Tianji caveat: " + MOUNT_CALIBRATION_PROVENANCE["right"]["note"])
+    else:
+        report["warnings"].append("Left-arm mount calibration caveat: " + MOUNT_CALIBRATION_PROVENANCE["left"]["note"])
+
+    # 2. Tianji SDK & OS/arch probe
+    sdk_probe = probe_tianji_sdk_environment(tianji_sdk_root)
+    report["checks"]["tianji_sdk"] = sdk_probe
+    if not sdk_probe["ready_for_live_sdk"]:
+        report["warnings"].append("Tianji live SDK not ready on this host: " + "; ".join(sdk_probe["issues"]))
+
+    # 3. Optional A3.2 hardware config overlay check
+    if hand_hardware_config is not None:
+        overlay = load_hardware_channel_overlay(hand_hardware_config)
+        report["checks"]["hand_hardware_config"] = {
+            "path": str(Path(hand_hardware_config).resolve()),
+            "hand_side": overlay.hand_side,
+            "calibration_confirmed": overlay.calibration_confirmed,
+            "matches_bundle_side": overlay.hand_side == hand_side,
+        }
+        if overlay.hand_side != hand_side:
+            report["blocking_issues"].append(
+                f"a32_hardware.json side {overlay.hand_side!r} != requested hand_side {hand_side!r}"
+            )
+
+    # 4. Flange <-> A3.2_v1.2 palm_link SE(3) round-trip & orientation preview
+    T_fp = get_flange_from_palm_transform(hand_side, hand_model=ctrl_check.hand_model)
+    nom_pos = cfg.get("hand_position_in_knob_frame_m", [0.0, 0.0, 0.12])
+    nom_quat = cfg.get("hand_quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
+    T_palm = compute_board_hole_palm_se3(
+        board_origin_xyz_m=board_origin_xyz_m,
+        board_rpy_deg=board_rpy_deg,
+        hole_xy_m=(0.0, 0.0),
+        z_lift_m=0.0,
+        nominal_palm_in_knob_xyz_m=nom_pos,
+        nominal_palm_quat_wxyz=nom_quat,
+        orient_rpy_deg=orient_rpy_deg,
+    )
+    T_flange = palm_pose_to_flange_pose(T_palm, hand_side, hand_model=ctrl_check.hand_model)
+    T_palm_rt = flange_pose_to_palm_pose(T_flange, hand_side, hand_model=ctrl_check.hand_model)
+    rt_pos_err_m = float(np.linalg.norm(T_palm_rt[:3, 3] - T_palm[:3, 3]))
+    rt_rot_err_deg = rotation_error_deg(T_palm_rt[:3, :3], T_palm[:3, :3])
+    fp_xyz, fp_rpy = se3_to_xyz_rpy(T_fp)
+    fl_xyz, fl_rpy = se3_to_xyz_rpy(T_flange)
+    pl_xyz, pl_rpy = se3_to_xyz_rpy(T_palm)
+    transform_ok = rt_pos_err_m < 1e-12 and rt_rot_err_deg < 1e-9
+    report["checks"]["flange_to_palm_transform"] = {
+        "T_flange_from_palm_xyz_mm": np.round(fp_xyz * 1000.0, 4).tolist(),
+        "T_flange_from_palm_rpy_deg": np.round(np.rad2deg(fp_rpy), 4).tolist(),
+        "preview_palm_xyz_m": np.round(pl_xyz, 5).tolist(),
+        "preview_palm_rpy_deg": np.round(np.rad2deg(pl_rpy), 3).tolist(),
+        "preview_flange_xyz_m": np.round(fl_xyz, 5).tolist(),
+        "preview_flange_rpy_deg": np.round(np.rad2deg(fl_rpy), 3).tolist(),
+        "roundtrip_pos_err_m": rt_pos_err_m,
+        "roundtrip_rot_err_deg": rt_rot_err_deg,
+        "passed": transform_ok,
+        "provenance": MOUNT_CALIBRATION_PROVENANCE[hand_side],
+    }
+    if not transform_ok:
+        report["blocking_issues"].append("Flange <-> palm SE(3) round-trip precision check failed")
+
+    # 5. Optional offline dry-run rollout check
+    if run_dry_run:
+        if task == "single_screw":
+            dr = run_sdk2_dry_run(
+                side_dir,
+                hand_side=hand_side,
+                obs_modality=resolved_mod,
+                seconds=4.0,
+                require_v12=True,
+            )
+            report["checks"]["dry_run"] = dr
+        else:
+            from a32_multi_knob.deploy_real_multi_screw import (
+                adapt_single_screw_bundle,
+                run_dry_run_benchmark,
+            )
+            import tempfile
+
+            if "modality_metadata" not in cfg or cfg.get("task") != "a32_v12_sequential_multi_screw":
+                with tempfile.TemporaryDirectory(prefix="preflight_multi_") as td:
+                    adapted = adapt_single_screw_bundle(
+                        side_dir,
+                        Path(td) / "adapted",
+                        hand_side=hand_side,
+                        obs_modality=resolved_mod,
+                    )
+                    dr = run_dry_run_benchmark(
+                        adapted,
+                        hand_side=hand_side,
+                        obs_modality=resolved_mod,
+                        n_screws=n_screws,
+                    )
+            else:
+                dr = run_dry_run_benchmark(
+                    side_dir,
+                    hand_side=hand_side,
+                    obs_modality=resolved_mod,
+                    n_screws=n_screws,
+                )
+            report["checks"]["dry_run"] = {
+                "screws_completed": dr["screws_completed"],
+                "latency_mean_ms": dr["latency_mean_ms"],
+                "latency_p95_ms": dr["latency_p95_ms"],
+                "sdk2_strict_clamping_verified": dr["sdk2_strict_clamping_verified"],
+            }
+
+    report["preflight_passed"] = len(report["blocking_issues"]) == 0
+    return report
+
+
+def _parse_vec3(text: str) -> tuple[float, float, float]:
+    parts = [float(x.strip()) for x in text.split(",")]
+    if len(parts) != 3 or not all(math.isfinite(v) for v in parts):
+        raise argparse.ArgumentTypeError(f"Expected 3 finite comma-separated numbers, got {text!r}")
+    return (parts[0], parts[1], parts[2])
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description="Pure-CPU Tianji MARVIN + A3.2_v1.2 (SDK 2.0.0) preflight & orientation check.")
+    p.add_argument("--bundle", type=Path, required=True, help="Dual-hand bundle root or side bundle dir.")
+    p.add_argument("--hand-side", choices=VALID_HAND_SIDES, default="left")
+    p.add_argument("--obs-modality", choices=VALID_MODALITIES, default=None)
+    p.add_argument("--task", choices=("single_screw", "multi_screw"), default="single_screw")
+    p.add_argument("--tianji-sdk-root", type=Path, default=None, help="Path to local AGIMani/a3.2-tianji-arm-hand-control clone.")
+    p.add_argument("--hand-hardware-config", type=Path, default=None, help="Optional a32_hardware.json path.")
+    p.add_argument("--board-origin-xyz", type=_parse_vec3, default=(0.58, 0.0, 0.0), help="Board origin x,y,z (m) in arm base.")
+    p.add_argument("--board-rpy-deg", type=_parse_vec3, default=(0.0, 0.0, 0.0), help="Board roll,pitch,yaw (deg) in arm base.")
+    p.add_argument("--orient-rpy-deg", type=_parse_vec3, default=(0.0, 0.0, 0.0), help="Extra palm roll,pitch,yaw adjustment (deg).")
+    p.add_argument("--run-dry-run", action="store_true", help="Also execute offline 50 Hz SDK 2.0.0 dry-run check.")
+    p.add_argument("--n-screws", type=int, default=20, help="Number of screws for multi_screw dry-run check.")
+    args = p.parse_args(argv)
+
+    rep = run_preflight_checks(
+        args.bundle,
+        hand_side=args.hand_side,
+        obs_modality=args.obs_modality,
+        task=args.task,
+        tianji_sdk_root=args.tianji_sdk_root,
+        hand_hardware_config=args.hand_hardware_config,
+        board_origin_xyz_m=args.board_origin_xyz,
+        board_rpy_deg=args.board_rpy_deg,
+        orient_rpy_deg=args.orient_rpy_deg,
+        run_dry_run=args.run_dry_run,
+        n_screws=args.n_screws,
+    )
+    print(json.dumps(rep, indent=2))
+    if not rep["preflight_passed"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

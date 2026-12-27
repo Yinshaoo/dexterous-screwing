@@ -1,0 +1,120 @@
+# Tianji MARVIN M6-S + A3.2_v1.2 (SDK 2.0.0) Real-Hardware Deployment Guide
+
+This guide documents the end-to-end real-hardware integration, physical mounting geometry, orientation-adjustment workflow, preflight validation, and physical-site Go/No-Go checklist for deploying `dexterous-screwing` `A3.2_v1.2` + `SDK 2.0.0` policies on a **Tianji MARVIN M6-S-CCS-696-V4.0** 7-DoF arm equipped with an **A3.2** 20-DoF dexterous hand.
+
+---
+
+## 1. Upstream SDK & Architecture Boundary
+
+- **Zero Binary Vendoring in Git**: Do NOT copy upstream `.so` binaries (`libMarvinSDK.so`, `libKine.so`) or `.stl` CAD meshes into `dexterous-screwing`.
+- **Tianji MARVIN Control & Kinematics SDK**: Clone `AGIMani/a3.2-tianji-arm-hand-control` locally on the Linux x86-64 robot PC and point `TIANJI_SDK_ROOT` (or `--tianji-sdk-root`) at that directory.
+  - Native MARVIN libraries (`tianji_sdk/libMarvinSDK.so`, `tianji_sdk/libKine.so`) require **Linux x86-64** and 64-bit Python `>= 3.10`.
+  - Control SDK units: joint positions in **degrees** (`q_deg[7]`), Cartesian poses in **millimeters** + degrees.
+  - `ccs_m6_40.MvKDCfg` enforces joint limits `J1 ±170°`, `J2 ±120°`, `J3 ±170°`, `J4 [-145°, +60°]`, `J5 ±170°`, `J6 ±60°`, `J7 ±90°` and Pilot-CCS **J6–J7 wrist coupling** (`|J7| <= 110.5° - 1.025 * |J6|`).
+- **A3.2 Hand SDK 2.0.0 Wire Bridge** ([`a32_knob_sim2real/hand_transport.py`](../a32_knob_sim2real/hand_transport.py)):
+  - Pure-Python `AA 55` + CRC-16 Modbus transport over USB CDC (`/dev/ttyACM*`, 115200 baud, H7 VID:PID `0483:5740`) or Ethernet TCP (`port 5001`, `TCP_NODELAY`).
+  - Mandatory FUN `0x01` (`kFunHostInfo`) handshake requiring `proto_major == 1` and `app_major == 1` (rejects legacy H723 firmware) and checking H7 Flash `hand_side` (`1=right`, `2=left`) against the loaded bundle (fails closed on chirality mismatch).
+  - Enforces strict SDK 2.0.0 rotary caps (`ThumbRoll [0, 119.75°]`, `ThumbFlex [0, 99.69°]`, 4-finger yaw `±20.0°`) before packing FUN `0x20` (`kFunHandPosBatch`).
+  - Decodes canonical `kFunTouchData (0x04)` (`Single` `0x20/0x21/0x22` & `Multi` `0x25`, mapping `0xFFFF -> NaN`) into 6-slot `TouchSlotReading`s for `with_tactile` policies; strictly separated from motor IQ feedforward (`setTouchIqFeed` / CAN `0x212`).
+
+---
+
+## 2. Exact Flange ↔ `A3.2_v1.2` `palm_link` Transform & Verified Tabletop Board Pose
+
+### Physical Mounting Chain
+1. **Tianji `link7` → SDK Flange** (`mount_evidence.json` from `AGIMani/robot-sim-platform`):
+   - `xyz = [0.000, -95.000, 0.000] mm`, `R ≈ [[0, -1, 0], [0, 0, -1], [1, 0, 0]]`.
+2. **Legacy `1204` `base_link` → Official `A3.2_v1.2` `palm_link`** (exact URDF MCP-carrier delta, `0.0°` rotation):
+   - Left : `[+13.5252, +4.0102, -3.9990] mm` (equivalently `1204` is `[-13.5252, -4.0102, +3.9990] mm` in `v1.2` `palm_link`).
+   - Right: `[+13.5252, -4.0102, -3.9990] mm`.
+3. **Composed `T_sdk_flange_from_v12_palm = T_sdk_flange_from_1204_base @ T_1204_base_from_v12_palm`**:
+   - **Left**:  `xyz = [-0.8179, +0.0190, +22.1383] mm`, `rpy = [-0.0133°, +0.5565°, -0.1136°]`.
+   - **Right**: `xyz = [-0.8179, -0.0190, +22.1383] mm`, `rpy = [+0.0133°, +0.5565°, +0.1136°]`.
+   - Note: `mount_evidence.json` clocking is model-registered to historical inferred flange clocking (right is a simulation mirror); verify physically before energizing live screwing.
+
+### Verified Tabletop Workbench Geometry (20/20 Hole Reachability, Both Arms)
+Verified in [`a32_knob_sim2real/tianji_sim_scene.py`](../a32_knob_sim2real/tianji_sim_scene.py) across all 20 birch-board holes (`x ∈ [-84, +84] mm`, `y ∈ [-124, +124] mm`) at both screwing height (`z = 0`) and `+45 mm` transit clearance (`40` poses per arm):
+- **Birch Board Origin in Tianji Arm Base Frame**: `board_origin_xyz = [+0.580, 0.000, 0.000] m`, `board_rpy_deg = [0.0, 0.0, 0.0] deg` (flat on the same workbench plane as the Tianji base, symmetric for BOTH Left and Right arms).
+- **Verified IK Accuracy & Margins**: `< 0.04 mm` position error, `< 0.005°` orientation error, `>= 17.6°` joint-limit margin on all 7 joints, Pilot-CCS J6–J7 coupling satisfied, `0.000 N` arm/adapter/board/neighbor collision across all `20/20` holes.
+
+---
+
+## 3. Pure-CPU Preflight & Orientation Adjustment CLI
+
+### Step 1: Offline Preflight (Zero Hardware, Zero GPU)
+```bash
+export TIANJI_SDK_ROOT=/path/to/a3.2-tianji-arm-hand-control
+
+# Single-screw preflight + dry-run
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle <dual_or_side_bundle> \
+  --hand-side left \
+  --task single_screw \
+  --board-origin-xyz 0.58,0.0,0.0 \
+  --orient-rpy-deg 0.0,0.0,0.0 \
+  --run-dry-run
+
+# Multi-screw 20-knob preflight + dry-run
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle <dual_or_side_bundle> \
+  --hand-side left \
+  --task multi_screw \
+  --n-screws 20 \
+  --run-dry-run
+```
+
+### Step 2: Safe Wrist Orientation Alignment (`--align-only` & `--nudge-rpy-deg`)
+Always verify wrist alignment and flange clocking with fingers wide open **before** enabling screwing:
+```bash
+python3 -m a32_knob_sim2real.deploy_real_hand \
+  --bundle <dual_or_side_bundle> \
+  --hand-side left \
+  --arm-backend tianji \
+  --arm-ip <MARVIN_CONTROLLER_IP> \
+  --tianji-sdk-root "$TIANJI_SDK_ROOT" \
+  --hand-transport usb \
+  --hand-usb /dev/ttyACM0 \
+  --target-screw-xyz 0.58,0.0,0.0 \
+  --orient-rpy-deg 0.0,0.0,0.0 \
+  --nudge-rpy-deg 0.0,0.0,0.0 \
+  --align-only \
+  --confirm-hardware
+```
+
+### Step 3: Live Single-Screw & Multi-Screw Execution
+- **Single-screw (left, `no_tactile`)**: remove `--align-only` from the command above once physical alignment is verified. Keep `--arm-backend none` for fixed-mount bench tests.
+- **Multi-screw 4×5 sequential board**:
+```bash
+python3 -m a32_multi_knob.deploy_real_multi_screw \
+  --bundle <multi_or_adapted_bundle> \
+  --hand-side left \
+  --obs-modality no_tactile \
+  --n-screws 20 \
+  --arm-backend tianji \
+  --arm-ip <MARVIN_CONTROLLER_IP> \
+  --tianji-sdk-root "$TIANJI_SDK_ROOT" \
+  --board-origin-xyz 0.58,0.0,0.0 \
+  --board-rpy-deg 0.0,0.0,0.0 \
+  --arm-vel-ratio 15 \
+  --arm-acc-ratio 15 \
+  --hand-transport usb \
+  --hand-usb /dev/ttyACM0 \
+  --live \
+  --confirm-hardware
+```
+- **Right-hand / Right-arm extra fail-closed gates**: live right-side runs additionally require BOTH `--ack-right-hand-linkage` (SDK 2.0.0 linear linkage caveat) AND `--confirm-right-arm-unverified` (Tianji Arm B unverified mount/control caveat).
+
+---
+
+## 4. Physical-Site Go/No-Go Safety Checklist
+
+Before energizing motors on the physical robot PC, verify EVERY item below:
+1. **Linux x86-64 Host & Permissions**: Confirm `uname -m == x86_64`, user is in `dialout` group (`sudo usermod -aG dialout "$USER"` + relogin) for `/dev/ttyACM*`, and network ping/TCP port `5001` (hand) + MARVIN controller IP are reachable.
+2. **Physical E-Stop in Hand**: Hardware MARVIN E-stop button and A3.2 24 V supply kill switch within immediate operator reach; test software E-stop (`FUN 0x21` broadcast off + MARVIN `state=0`) before moving near the board.
+3. **Flange ↔ `A3.2_v1.2` Physical Measurement**: Measure actual flange clocking and Z-height (`~22.1 mm` adapter thickness) with `--align-only` at `+45 mm` air clearance above a dummy knob before lowering to `z = 0`.
+4. **3-Point Birch Board Calibration**: Teach the actual tabletop `(board_origin_xyz, board_rpy_deg)` using at least 3 corner holes (`(0,0)`, `(3,0)`, `(0,4)`) rather than assuming ideal `[0.58, 0, 0]`.
+5. **A3.2 Firmware & Slot Map**: Verify FUN `0x01` reports `proto_major=1, app_major=1`, confirm H7 `hand_side` matches bundle, and check whether your hand requires the `a32_hardware.json` feedback-sign / swing-offset overlay or native SDK 2.0.0 stroke mapping.
+6. **Right Hand & Right Arm Caveats (NO-GO Until Physically Verified)**:
+   - Upstream `AGIMani/a3.2-tianji-arm-hand-control` only field-tested **Arm A (left arm)** and **left hand**.
+   - Right-arm adapter transform is a simulation mirror; right-hand SDK 2.0.0 linear linkage uses left-hand parameters. Verify right-hand slot/linkage calibration and Arm B FK/IK in free air before touching any board.
+7. **Tactile Calibration (`with_tactile` only)**: Start real-robot commissioning with **`no_tactile` (197D pure proprioception)** first! Only switch to `with_tactile` after confirming physical `kFunTouchData (0x04)` skin arrays are installed, calibrated per-slot in Newtons, and zeroed via 3.0 s `zeroTouch()` baseline subtraction.
