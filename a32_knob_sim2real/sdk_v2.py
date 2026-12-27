@@ -287,18 +287,33 @@ def angles_deg_to_actuator_20(angle_deg_20: np.ndarray) -> np.ndarray:
     return out
 
 
-def actuator_to_angles_deg_20(actuator_20: np.ndarray) -> np.ndarray:
-    """Exact Python mirror of `a3::actuatorToAnglesDeg` (SDK 2.0.0 `src/Stroke.cpp`)."""
+def actuator_to_angles_deg_20(
+    actuator_20: np.ndarray,
+    *,
+    clamp_feedback_jitter: bool = False,
+    linear_jitter_tol_mm: float = 0.5,
+    rotary_jitter_tol_deg: float = 2.0,
+) -> np.ndarray:
+    """Exact Python mirror of `a3::actuatorToAnglesDeg` (SDK 2.0.0 `src/Stroke.cpp`).
+
+    When `clamp_feedback_jitter=True` (intended strictly for physical hardware encoder feedback,
+    NEVER for outgoing commands), tolerates small physical homing/sensor jitter within
+    `[-linear_jitter_tol_mm, hi_mm + linear_jitter_tol_mm]` and `+/-rotary_jitter_tol_deg` by
+    clamping cleanly to valid joint bounds while still raising `SDK2LimitViolationError` on
+    NaN/Inf or gross out-of-range faults.
+    """
     act = np.asarray(actuator_20, dtype=np.float64).reshape(20)
     if not np.isfinite(act).all():
         raise SDK2LimitViolationError("Non-finite actuator feedback in actuator_to_angles_deg_20")
+    lin_tol = float(linear_jitter_tol_mm) if clamp_feedback_jitter else 1e-5
+    rot_tol_rad = math.radians(float(rotary_jitter_tol_deg)) if clamp_feedback_jitter else 1e-6
     out = np.empty(20, dtype=np.float64)
     for i, (is_lin, lo, hi, _, link_id) in enumerate(_SDK2_JOINT_SPECS):
         if is_lin:
-            out[i] = _stroke_mm_to_deg_scalar(link_id, float(act[i]))
+            out[i] = _stroke_mm_to_deg_scalar(link_id, float(act[i]), tol_mm=lin_tol)
         else:
             rad = math.radians(float(act[i]))
-            if rad < lo - 1e-6 or rad > hi + 1e-6:
+            if rad < lo - rot_tol_rad or rad > hi + rot_tol_rad:
                 raise SDK2LimitViolationError(f"Rotary feedback joint {i} ({act[i]} deg) out of bounds")
             out[i] = math.degrees(min(hi, max(lo, rad)))
     return out

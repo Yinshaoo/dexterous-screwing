@@ -296,8 +296,9 @@ def _append_tianji_arm_and_adapter(
                 if kind == "visual":
                     attrs.update(contype="0", conaffinity="0", group="1", rgba="0.93 0.90 0.84 1")
                 else:
-                    # Arm links collide with board (4), neighbors (8), active knob (2), and hand (1)
-                    attrs.update(contype="16", conaffinity="15", group="3", friction="0.6 0.005 0.0001")
+                    # Arm links collide with hand(1), active knob(2), board(4), neighbors(8), and non-adjacent arm links(16)
+                    # (adjacent parent-child links are excluded explicitly via <exclude>)
+                    attrs.update(contype="16", conaffinity="31", group="3", friction="0.6 0.005 0.0001")
                 ET.SubElement(body, "geom", name=m_name, mesh=m_name, type="mesh", **attrs)
 
         if lname == f"{side}_link7":
@@ -343,6 +344,9 @@ def _append_tianji_arm_and_adapter(
     ET.SubElement(flange_body, "inertial", pos="0 0 0.011", mass="0.18", diaginertia="0.00015 0.00015 0.00015")
     ET.SubElement(contact, "exclude", body1=f"{side}_link7", body2=flange_name)
     ET.SubElement(contact, "exclude", body1=f"{side}_link6", body2=flange_name)
+    # Pilot-CCS universal wrist: link6 and link7 share the exact same zero-offset joint center
+    # (pos=[0,0,0] on link5); wrist self-interference is enforced via the CCS J6-J7 BD coupling curve.
+    ET.SubElement(contact, "exclude", body1=f"{side}_link5", body2=f"{side}_link7")
 
     # 6-piece real A3.2 Tianji adapter STLs from `robot-sim-platform/assets/embodiments/tianji_a32/mount/`
     mount_dir = tianji_asset_root / "embodiments" / "tianji_a32" / "mount"

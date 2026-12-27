@@ -35,8 +35,10 @@ from a32_knob_sim2real.deploy_real_hand import (
     run_single_screw_live_session,
 )
 from a32_knob_sim2real.hand_transport import (
+    A3_FUN_HAND_POS_BATCH,
     A3_FUN_HAND_TELEM,
     A3_FUN_HOST_INFO,
+    A3_FUN_SOFT_POWER,
     A3_FUN_TOUCH_DATA,
     A3_MIT_GEAR_RATIO,
     A3_MIT_POS_COUNTS,
@@ -46,6 +48,8 @@ from a32_knob_sim2real.hand_transport import (
     A3HandTransportBridge,
     A3TransportError,
     FrameDecoder,
+    load_hardware_channel_overlay,
+    open_hand_and_verify,
     pack_aa55,
     parse_host_info_reply,
     parse_touch_data_payload,
@@ -85,6 +89,7 @@ from a32_knob_sim2real.tianji_arm import (
     plan_quintic_joint_trajectory_deg,
     pose_xyz_rpy_to_se3,
     probe_tianji_sdk_environment,
+    require_bundle_hand_pose,
     rotation_error_deg,
     se3_inverse,
     se3_m_to_mm,
@@ -201,11 +206,17 @@ def _encode_telem_payload(
     tick_ms: int = 100,
     self_iq_counts: float = 100.0,
     mit_iq_a: float = 0.2,
+    self_online_mask: int = (1 << 18) - 1,
+    mit_fault: int = 0,
+    linear_offset_mm: float = 0.0,
 ) -> bytes:
     q_deg32 = rad_to_sdk2_deg(np.deg2rad(q20_deg), strict=True)
     act20 = angles_deg_to_actuator_20(q_deg32.astype(np.float64))
     self_pos, mit_pos = actuator_to_hand_slots(act20)
-    hdr = struct.pack("<HBBII", 1, 0x03, 0, tick_ms, (1 << 18) - 1)
+    if linear_offset_mm != 0.0:
+        self_pos = self_pos.copy()
+        self_pos[0] += float(linear_offset_mm)  # slot 0 is a linear actuator (thumb_flex/index_dip etc.)
+    hdr = struct.pack("<HBBII", 1, 0x03, 0, tick_ms, int(self_online_mask))
     parts = [hdr]
     for slot in range(18):
         parts.append(struct.pack("<5fhh", 0.0, float(self_pos[slot]), float(self_iq_counts), 0.0, float(self_pos[slot]), 0, 2800))
@@ -213,17 +224,25 @@ def _encode_telem_payload(
         pos_u32 = int(round(mit_pos[idx] * A3_MIT_GEAR_RATIO / 360.0 * A3_MIT_POS_COUNTS)) + 0x80000000
         vel_u16 = 32768
         iq_u16 = int(round(mit_iq_a * 4096.0 / 11.0)) + 32768
-        parts.append(struct.pack("<BBIHHHIBBBB", 5 if idx == 0 else 9, 5, pos_u32, vel_u16, iq_u16, 240, 0, 1, 1, 1, 1))
+        parts.append(struct.pack("<BBIHHHIBBBB", 5 if idx == 0 else 9, 5, pos_u32, vel_u16, iq_u16, 240, int(mit_fault), 1, 1, 1, 1))
     return b"".join(parts)
 
 
-def _encode_touch_single_payload(slot: int, cmd: int, rows: int, cols: int, values: list[int]) -> bytes:
+def _encode_touch_single_payload(
+    slot: int,
+    cmd: int,
+    rows: int,
+    cols: int,
+    values: list[int],
+    tangential_xy: list[tuple[int, int]] | None = None,
+) -> bytes:
     stride = 6 if cmd == A3_TOUCH_CMD_COMBINED else 2
     body = bytearray(struct.pack("<4BBBH", 0, 0, 0, 0, rows, cols, 1))
-    for v in values:
+    for idx, v in enumerate(values):
         body.extend(struct.pack("<H", v))
         if stride == 6:
-            body.extend(b"\x00\x00\x00\x00")
+            fx, fy = tangential_xy[idx] if tangential_xy is not None else (0, 0)
+            body.extend(struct.pack("<hh", int(fx), int(fy)))
     return struct.pack("<BBBBH", slot, 0, cmd, 0, len(body)) + bytes(body)
 
 
@@ -240,6 +259,12 @@ class _MockA3WireStream:
         freeze_after_batches: int | None = None,
         inject_overcurrent_after: int | None = None,
         emit_touch: bool = False,
+        self_online_mask: int = (1 << 18) - 1,
+        mit_fault: int = 0,
+        linear_offset_mm: float = 0.0,
+        jam_hand: bool = False,
+        stop_telemetry_after: int | None = None,
+        interrupt_on_batch: int | None = None,
     ):
         self.q_deg = np.asarray(q20_init_deg, dtype=np.float64).copy()
         self.hand_side_code = int(hand_side_code)
@@ -248,20 +273,43 @@ class _MockA3WireStream:
         self.freeze_after_batches = freeze_after_batches
         self.inject_overcurrent_after = inject_overcurrent_after
         self.emit_touch = emit_touch
+        self.self_online_mask = int(self_online_mask)
+        self.mit_fault = int(mit_fault)
+        self.linear_offset_mm = float(linear_offset_mm)
+        self.jam_hand = bool(jam_hand)
+        self.stop_telemetry_after = stop_telemetry_after
+        self.interrupt_on_batch = interrupt_on_batch
         self.rx_queue: deque[bytes] = deque()
         self.tx_funs: list[int] = []
         self.batch_count = 0
         self.tick_ms = 10
         self.estop_seen = False
+        self.enable_self_seen = False
+        self.soft_power_off_seen = False
+        self.last_batch_vals: tuple[float, ...] | None = None
         self.closed = False
         self._dec = FrameDecoder()
 
     def _enqueue_telem(self) -> None:
+        if self.stop_telemetry_after is not None and self.batch_count >= self.stop_telemetry_after:
+            return
         self.tick_ms += 20
         iq_counts = 100.0
         if self.inject_overcurrent_after is not None and self.batch_count >= self.inject_overcurrent_after:
             iq_counts = 3000.0  # 3000 * 0.001374 = 4.12 A > 1.80 A
-        self.rx_queue.append(pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(self.q_deg, tick_ms=self.tick_ms, self_iq_counts=iq_counts)))
+        self.rx_queue.append(
+            pack_aa55(
+                A3_FUN_HAND_TELEM,
+                _encode_telem_payload(
+                    self.q_deg,
+                    tick_ms=self.tick_ms,
+                    self_iq_counts=iq_counts,
+                    self_online_mask=self.self_online_mask,
+                    mit_fault=self.mit_fault,
+                    linear_offset_mm=self.linear_offset_mm,
+                ),
+            )
+        )
         if self.emit_touch:
             for sl in range(6):
                 vals = [500, 0xFFFF, 600, 550] if sl < 3 else [0, 0, 0, 0]
@@ -274,10 +322,13 @@ class _MockA3WireStream:
                 reply = bytes([self.proto_major, 0, self.app_major, 2, 0, 0, self.hand_side_code, 0])
                 self.rx_queue.append(pack_aa55(A3_FUN_HOST_INFO, reply))
                 self._enqueue_telem()
-            elif fun == 0x20:
+            elif fun == A3_FUN_HAND_POS_BATCH:
                 self.batch_count += 1
-                if self.freeze_after_batches is None or self.batch_count < self.freeze_after_batches:
-                    vals = struct.unpack_from("<B24f", payload, 0)[1:]
+                vals = struct.unpack_from("<B24f", payload, 0)[1:]
+                self.last_batch_vals = vals
+                if self.interrupt_on_batch is not None and self.batch_count == self.interrupt_on_batch:
+                    raise KeyboardInterrupt("Simulated SIGINT during 50 Hz batch send")
+                if not self.jam_hand and (self.freeze_after_batches is None or self.batch_count < self.freeze_after_batches):
                     from a32_knob_sim2real.sdk_v2 import _SDK2_JOINT_SPECS, actuator_to_angles_deg_20
 
                     self_cmd = np.array(vals[:18], dtype=np.float64)
@@ -285,12 +336,17 @@ class _MockA3WireStream:
                     act20 = np.zeros(20, dtype=np.float64)
                     for i, (_, _, _, dest, _) in enumerate(_SDK2_JOINT_SPECS):
                         act20[i] = mit_cmd[1] if dest == -2 else (mit_cmd[0] if dest == -1 else self_cmd[dest])
-                    q_cmd_deg = actuator_to_angles_deg_20(act20)
+                    q_cmd_deg = actuator_to_angles_deg_20(act20, clamp_feedback_jitter=True)
                     self.q_deg = 0.25 * self.q_deg + 0.75 * q_cmd_deg
                 self._enqueue_telem()
             elif fun == 0x21:
                 if payload[0] == 0xFF and payload[1] == 0xFF and payload[2] == 2:
                     self.estop_seen = True
+                elif payload[0] == 0xFF and payload[1] == 0xFF and payload[2] == 1:
+                    self.enable_self_seen = True
+            elif fun == A3_FUN_SOFT_POWER:
+                if len(payload) >= 1 and payload[0] == 0:
+                    self.soft_power_off_seen = True
 
     def read_available(self, max_bytes: int, timeout_s: float) -> bytes:
         if not self.rx_queue:
@@ -307,7 +363,13 @@ class _MockA3WireStream:
 class _MockMarvinRobot:
     """In-memory mock of `tianji_sdk.fx_robot.Marvin_Robot` (supports Arm A & Arm B)."""
 
-    def __init__(self, q_init_deg: Sequence[float] = (0.0, 25.0, 0.0, -90.0, 0.0, 10.0, 0.0), *, fault_on_send: int | None = None):
+    def __init__(
+        self,
+        q_init_deg: Sequence[float] = (0.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0),
+        *,
+        fault_on_send: int | None = None,
+        fail_subscribe: bool = False,
+    ):
         self.q_deg = [list(q_init_deg), list(q_init_deg)]
         self.state = [0, 0]
         self.err = [0, 0]
@@ -315,6 +377,7 @@ class _MockMarvinRobot:
         self.released = False
         self.sent_cmds: list[tuple[str, list[float]]] = []
         self.fault_on_send = fault_on_send
+        self.fail_subscribe = fail_subscribe
         self._pending_state: tuple[int, int] | None = None
         self._pending_q: tuple[int, list[float]] | None = None
 
@@ -366,6 +429,8 @@ class _MockMarvinRobot:
         return 0 if self.send_cmd() else -1
 
     def subscribe(self, dcss: Any) -> dict[str, Any]:
+        if self.fail_subscribe:
+            return {}
         return {
             "states": [{"cur_state": self.state[i], "err_code": self.err[i]} for i in range(2)],
             "outputs": [{"fb_joint_pos": list(self.q_deg[i]), "fb_joint_vel": [0.0] * 7} for i in range(2)],
@@ -570,7 +635,9 @@ class TestEndToEndMockedTianjiDeployers(unittest.TestCase):
 
             with hand, arm:
                 arm.enter_position_mode()
-                # 1. Align-only + orientation nudge mode
+                # 1. Align-only + orientation nudge mode (override bundle nominal pose so mock IK stays near anchor)
+                ctrl.cfg["hand_position_in_knob_frame_m"] = [-0.05, 0.0, 0.18]
+                ctrl.cfg["hand_quaternion_wxyz"] = [1.0, 0.0, 0.0, 0.0]
                 res_align = run_single_screw_live_session(
                     ctrl,
                     hand_transport=hand,
@@ -688,6 +755,414 @@ class TestEndToEndMockedTianjiDeployers(unittest.TestCase):
             self.assertTrue(rep["checks"]["bundle"]["passed"])
             self.assertTrue(rep["checks"]["flange_to_palm_transform"]["passed"])
             self.assertTrue(any("Right-arm" in w for w in rep["warnings"]))
+
+
+class TestBlindReviewP0P1Regressions(unittest.TestCase):
+    """Explicit regression suite verifying every P0 (1..6), P1 (1..6), and P2 fix."""
+
+    def test_p0_1_keyboard_interrupt_estops_hand_and_arm_and_context_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = _make_synthetic_bundle(Path(td) / "s_left", hand_side="left", task="single")
+            ctrl = Sim2RealKnobController(bdir, hand_side="left", dry_run=False)
+            ctrl.cfg["hand_position_in_knob_frame_m"] = [-0.05, 0.0, 0.18]
+            ctrl.cfg["hand_quaternion_wxyz"] = [1.0, 0.0, 0.0, 0.0]
+            q_init_deg = rad_to_sdk2_deg(ctrl.q_start20, strict=True).astype(np.float64)
+
+            # Single-screw KeyboardInterrupt during 50 Hz loop MUST E-stop BOTH hand and arm
+            robot = _MockMarvinRobot()
+            arm = TianjiMarvinArmAdapter(
+                ip="127.0.0.1",
+                hand_side="left",
+                board_origin_xyz_m=(0.50, 0.0, 0.02),
+                nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
+                nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+                max_step_deg=5.0,
+                confirm_hardware=True,
+                robot_factory=lambda: (robot, None),
+                kine_factory=lambda idx, _: _MockMarvinKine(idx),
+                sleep_fn=lambda _: None,
+            )
+            stream = _MockA3WireStream(q_init_deg, hand_side_code=2, interrupt_on_batch=4)
+            hand = A3HandTransportBridge(hand_side="left", stream=stream)
+            with hand, arm:
+                hand.enable_all_self_motors()
+                self.assertTrue(stream.enable_self_seen)
+                arm.enter_position_mode()
+                with self.assertRaises(KeyboardInterrupt):
+                    run_single_screw_live_session(
+                        ctrl,
+                        hand_transport=hand,
+                        arm=arm,
+                        target_screw_xyz_m=(0.50, 0.0, 0.02),
+                        seconds=2.0,
+                        sleep_fn=lambda _: None,
+                    )
+                self.assertTrue(hand.estop_latched)
+                self.assertTrue(stream.estop_seen)
+                self.assertTrue(arm.estop_latched)
+                # P1-1: verify MIT zero-vel / zero-iq hold frame was sent during estop
+                self.assertIsNotNone(stream.last_batch_vals)
+                assert stream.last_batch_vals is not None
+                self.assertEqual(stream.last_batch_vals[20:24], (0.0, 0.0, 0.0, 0.0))
+
+            # Multi-screw KeyboardInterrupt MUST E-stop BOTH hand and arm
+            bdir_m = _make_synthetic_bundle(Path(td) / "m_left", hand_side="left", task="multi")
+            robot_m = _MockMarvinRobot()
+            arm_m = TianjiMarvinArmAdapter(
+                ip="127.0.0.1",
+                hand_side="left",
+                board_origin_xyz_m=(0.50, 0.0, 0.02),
+                nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
+                nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+                max_step_deg=5.0,
+                confirm_hardware=True,
+                robot_factory=lambda: (robot_m, None),
+                kine_factory=lambda idx, _: _MockMarvinKine(idx),
+                sleep_fn=lambda _: None,
+            )
+            ctrl_m = RealMultiScrewController(
+                bdir_m,
+                hand_side="left",
+                obs_modality=MODALITY_NO_TACTILE,
+                waypoints=build_board_waypoints(DEFAULT_4_SCREW_CELLS[:2]),
+                arm=arm_m,
+                hardware_confirm_hook=lambda wp: True,
+                dry_run=False,
+            )
+            stream_m = _MockA3WireStream(q_init_deg, hand_side_code=2, interrupt_on_batch=4)
+            hand_m = A3HandTransportBridge(hand_side="left", stream=stream_m)
+            with hand_m, arm_m:
+                arm_m.enter_position_mode()
+                with self.assertRaises(KeyboardInterrupt):
+                    run_multi_screw_live_session(ctrl_m, hand_transport=hand_m, sleep_fn=lambda _: None)
+                self.assertTrue(hand_m.estop_latched)
+                self.assertTrue(stream_m.estop_seen)
+                self.assertTrue(arm_m.estop_latched)
+
+            # Context exit while motors are enabled MUST trigger E-stop before closing stream
+            stream_ctx = _MockA3WireStream(q_init_deg, hand_side_code=2)
+            with A3HandTransportBridge(hand_side="left", stream=stream_ctx) as hand_ctx:
+                hand_ctx.enable_all_self_motors()
+                self.assertFalse(stream_ctx.estop_seen)
+            self.assertTrue(stream_ctx.estop_seen)
+            self.assertTrue(stream_ctx.closed)
+
+    def test_p0_2_open_hand_verification_blocks_jammed_hand_and_tick_cap_never_blind_retracts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = _make_synthetic_bundle(Path(td) / "s_jam", hand_side="left", task="single")
+            ctrl = Sim2RealKnobController(bdir, hand_side="left", dry_run=False)
+            ctrl.cfg["hand_position_in_knob_frame_m"] = [-0.05, 0.0, 0.18]
+            ctrl.cfg["hand_quaternion_wxyz"] = [1.0, 0.0, 0.0, 0.0]
+            # Start closed (25 deg away from open) and jammed -> open_hand_and_verify MUST fail & block arm motion!
+            q_closed = rad_to_sdk2_deg(ctrl.q_start20, strict=True).astype(np.float64) + 25.0
+            q_closed[[5, 9, 13, 17]] = 0.0
+            q_closed = np.clip(q_closed, 0.0, 80.0)
+            stream_jam = _MockA3WireStream(q_closed, hand_side_code=2, jam_hand=True)
+            robot = _MockMarvinRobot()
+            arm = TianjiMarvinArmAdapter(
+                ip="127.0.0.1",
+                hand_side="left",
+                board_origin_xyz_m=(0.50, 0.0, 0.02),
+                nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
+                nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+                confirm_hardware=True,
+                robot_factory=lambda: (robot, None),
+                kine_factory=lambda idx, _: _MockMarvinKine(idx),
+                sleep_fn=lambda _: None,
+            )
+            hand = A3HandTransportBridge(hand_side="left", stream=stream_jam)
+            with hand, arm:
+                arm.enter_position_mode()
+                cmds_before = len(robot.sent_cmds)
+                with self.assertRaises(A3TransportError):
+                    run_single_screw_live_session(
+                        ctrl,
+                        hand_transport=hand,
+                        arm=arm,
+                        target_screw_xyz_m=(0.50, 0.0, 0.02),
+                        open_verify_timeout_s=0.08,
+                        sleep_fn=lambda _: None,
+                    )
+                self.assertEqual(len(robot.sent_cmds), cmds_before)  # arm NEVER moved!
+                self.assertTrue(hand.estop_latched)
+                self.assertTrue(arm.estop_latched)
+
+            # Multi-screw tick cap hit while SCREWING MUST abort & E-stop WITHOUT calling retract_safe!
+            bdir_m = _make_synthetic_bundle(Path(td) / "m_cap", hand_side="left", task="multi")
+            robot_m = _MockMarvinRobot()
+            retract_called = {"count": 0}
+
+            class _SpyArm(TianjiMarvinArmAdapter):
+                def retract_safe(self, **kwargs):
+                    retract_called["count"] += 1
+                    return super().retract_safe(**kwargs)
+
+            arm_m = _SpyArm(
+                ip="127.0.0.1",
+                hand_side="left",
+                board_origin_xyz_m=(0.50, 0.0, 0.02),
+                nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
+                nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+                max_step_deg=5.0,
+                confirm_hardware=True,
+                robot_factory=lambda: (robot_m, None),
+                kine_factory=lambda idx, _: _MockMarvinKine(idx),
+                sleep_fn=lambda _: None,
+            )
+            ctrl_m = RealMultiScrewController(
+                bdir_m,
+                hand_side="left",
+                obs_modality=MODALITY_NO_TACTILE,
+                waypoints=build_board_waypoints(DEFAULT_4_SCREW_CELLS[:2]),
+                arm=arm_m,
+                hardware_confirm_hook=lambda wp: True,
+                dry_run=False,
+                max_screw_time_s=5.0,
+            )
+            q_open = rad_to_sdk2_deg(ctrl_m.q_start20, strict=True).astype(np.float64)
+            hand_m = A3HandTransportBridge(hand_side="left", stream=_MockA3WireStream(q_open, hand_side_code=2))
+            with hand_m, arm_m:
+                arm_m.enter_position_mode()
+                with self.assertRaises(SafetyAbortError):
+                    run_multi_screw_live_session(ctrl_m, hand_transport=hand_m, max_total_ticks=15, sleep_fn=lambda _: None)
+                self.assertEqual(retract_called["count"], 0)
+                self.assertTrue(hand_m.estop_latched)
+                self.assertTrue(arm_m.estop_latched)
+
+    def test_p0_3_fail_closed_on_missing_bundle_hand_pose(self) -> None:
+        with self.assertRaises(ValueError):
+            require_bundle_hand_pose({})
+        with self.assertRaises(ValueError):
+            require_bundle_hand_pose({"hand_position_in_knob_frame_m": [0.0, 0.0, 0.12]})
+        with tempfile.TemporaryDirectory() as td:
+            bdir = _make_synthetic_bundle(Path(td) / "no_pose", hand_side="left", task="single")
+            cfg_p = bdir / "deploy_config.json"
+            cfg = json.loads(cfg_p.read_text())
+            del cfg["hand_position_in_knob_frame_m"]
+            cfg_p.write_text(json.dumps(cfg))
+            rep = run_preflight_checks(bdir, hand_side="left", task="single_screw", run_dry_run=False)
+            self.assertFalse(rep["preflight_passed"])
+            self.assertFalse(rep["checks"]["flange_to_palm_transform"]["passed"])
+            self.assertTrue(any("hand_position_in_knob_frame_m" in s for s in rep["blocking_issues"]))
+
+            ctrl = Sim2RealKnobController(bdir, hand_side="left", dry_run=False)
+            q_open = rad_to_sdk2_deg(ctrl.q_start20, strict=True).astype(np.float64)
+            hand = A3HandTransportBridge(hand_side="left", stream=_MockA3WireStream(q_open, hand_side_code=2))
+            arm = TianjiMarvinArmAdapter(
+                ip="127.0.0.1",
+                hand_side="left",
+                confirm_hardware=True,
+                robot_factory=lambda: (_MockMarvinRobot(), None),
+                kine_factory=lambda idx, _: _MockMarvinKine(idx),
+                sleep_fn=lambda _: None,
+            )
+            with hand, arm:
+                with self.assertRaises(ValueError):
+                    run_single_screw_live_session(ctrl, hand_transport=hand, arm=arm, sleep_fn=lambda _: None)
+
+    def test_p0_4_jitter_tolerance_gross_fault_staleness_motor_fault_and_zero_dir(self) -> None:
+        q0 = np.zeros(20, dtype=np.float64)
+        # 1. Sub-mm (-0.25 mm) physical linear homing jitter decodes cleanly!
+        s_jitter = _MockA3WireStream(q0, hand_side_code=2, linear_offset_mm=-0.25)
+        with A3HandTransportBridge(hand_side="left", stream=s_jitter) as br:
+            q_meas, _, _ = br.read_joint_state_sdk2_deg()
+            self.assertTrue(np.isfinite(q_meas).all())
+
+        # 2. Gross out-of-range linear fault (-5.0 mm) MUST trigger E-stop and fail closed!
+        s_gross = _MockA3WireStream(q0, hand_side_code=2, linear_offset_mm=-5.0)
+        with A3HandTransportBridge(hand_side="left", stream=s_gross) as br:
+            with self.assertRaises(A3TransportError):
+                br.read_joint_state_sdk2_deg()
+            self.assertTrue(br.estop_latched)
+
+        # 3. Offline required self motor MUST trigger E-stop!
+        s_offline = _MockA3WireStream(q0, hand_side_code=2, self_online_mask=((1 << 18) - 1) ^ (1 << 3))
+        with A3HandTransportBridge(hand_side="left", stream=s_offline) as br:
+            with self.assertRaises(A3TransportError):
+                br.read_joint_state_sdk2_deg()
+            self.assertTrue(br.estop_latched)
+
+        # 4. Active MIT motor fault MUST trigger E-stop!
+        s_mit_fault = _MockA3WireStream(q0, hand_side_code=2, mit_fault=0x04)
+        with A3HandTransportBridge(hand_side="left", stream=s_mit_fault) as br:
+            with self.assertRaises(A3TransportError):
+                br.read_joint_state_sdk2_deg()
+            self.assertTrue(br.estop_latched)
+
+        # 5. Stale telemetry watchdog MUST trigger E-stop!
+        s_stale = _MockA3WireStream(q0, hand_side_code=2)
+        with A3HandTransportBridge(hand_side="left", stream=s_stale, max_telem_stale_s=0.05) as br:
+            br.last_telem_monotonic -= 0.50
+            with self.assertRaises(A3TransportError):
+                br.read_joint_state_sdk2_deg()
+            self.assertTrue(br.estop_latched)
+
+        # 6. Zero self_direction in a32_hardware.json overlay MUST fail closed (no ZeroDivisionError)!
+        with tempfile.TemporaryDirectory() as td:
+            p_cfg = Path(td) / "bad_dir.json"
+            p_cfg.write_text(json.dumps({
+                "hand_side": "left",
+                "calibration_confirmed": True,
+                "channels": [{"channel": "self", "index": 0, "limits": [0.0, 20.0], "direction": 0.0, "feedback_direction": 1.0}],
+            }))
+            with self.assertRaises(A3TransportError):
+                load_hardware_channel_overlay(p_cfg)
+
+    def test_p0_5_unset_and_unknown_hand_side_fail_closed(self) -> None:
+        q0 = np.zeros(20, dtype=np.float64)
+        # Unset (0) MUST fail closed by default
+        with self.assertRaises(A3TransportError):
+            A3HandTransportBridge(hand_side="left", stream=_MockA3WireStream(q0, hand_side_code=0)).connect()
+        # Unset (0) succeeds ONLY with explicit allow_unset_hand_side=True
+        with A3HandTransportBridge(hand_side="left", stream=_MockA3WireStream(q0, hand_side_code=0), allow_unset_hand_side=True) as br:
+            self.assertEqual(br.firmware["hand_side"], "unset")
+        # Unknown (99) ALWAYS fails closed even with allow_unset_hand_side=True
+        with self.assertRaises(A3TransportError):
+            A3HandTransportBridge(hand_side="left", stream=_MockA3WireStream(q0, hand_side_code=99), allow_unset_hand_side=True).connect()
+
+    def test_p0_6_fk_lift_discretized_glide_and_branch_flip_guard(self) -> None:
+        # Start away from screw #0 at lower Z so FK-anchored lift must lift at actual current XY first!
+        q_start = (-15.0, -20.0, -105.0, -45.0, 0.0, 0.0, 0.0)
+        robot = _MockMarvinRobot(q_init_deg=q_start)
+        arm = TianjiMarvinArmAdapter(
+            ip="127.0.0.1",
+            hand_side="left",
+            board_origin_xyz_m=(0.50, 0.0, 0.02),
+            nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
+            nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+            max_step_deg=5.0,
+            max_vel_deg_s=60.0,
+            max_acc_deg_s2=180.0,
+            max_glide_step_m=0.025,
+            confirm_hardware=True,
+            robot_factory=lambda: (robot, None),
+            kine_factory=lambda idx, _: _MockMarvinKine(idx),
+            sleep_fn=lambda _: None,
+        )
+        with arm:
+            arm.enter_position_mode()
+            # Move across a long distance (~160 mm) -> glide MUST discretize into multiple waypoints
+            wp_far = build_board_waypoints([(3, 4)])[0]
+            rec = arm.move_to_waypoint(wp_far, hand_verified_open=True)
+            stage_map = {s["stage"]: s for s in rec["stages"]}
+            self.assertGreaterEqual(stage_map["glide"]["waypoints"], 5)
+            # Lift waypoint must preserve actual starting XY (NOT hardcoded 0,0)
+            lift_xy = stage_map["lift"]["waypoint_details"][-1]["board_palm_xyz_m"][:2]
+            T_board_start = se3_inverse(pose_xyz_rpy_to_se3(arm.board_origin_xyz_m, [0.0, 0.0, 0.0])) @ arm.fk_palm_se3_m(q_start)
+            np.testing.assert_allclose(lift_xy, T_board_start[:2, 3], atol=1e-4)
+
+            # IK branch-flip guard: target requiring > max_ik_jump_deg MUST raise TianjiSafetyAbortError
+            T_far = arm.fk_flange_se3_m(robot.q_deg[0])
+            T_far[0, 3] += 0.16  # ~53 deg J1 jump in mock kine > 20 deg cap
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm.solve_ik_for_flange_se3_m(T_far, robot.q_deg[0], max_jump_deg=20.0)
+
+    def test_p1_2_p1_3_p1_4_p1_5_p1_6_robustness_fixes(self) -> None:
+        # P1-3: out-of-bounds orient_rpy_deg and non-positive retract lift_z_m fail closed
+        with self.assertRaises(TianjiSafetyAbortError):
+            TianjiMarvinArmAdapter(ip="127.0.0.1", hand_side="left", orient_rpy_deg=(0.0, 25.0, 0.0), confirm_hardware=True)
+
+        # P1-5: connect() MUST call release_robot() if read_state() fails
+        robot_fail = _MockMarvinRobot(fail_subscribe=True)
+        arm_fail = TianjiMarvinArmAdapter(
+            ip="127.0.0.1",
+            hand_side="left",
+            confirm_hardware=True,
+            robot_factory=lambda: (robot_fail, None),
+            kine_factory=lambda idx, _: _MockMarvinKine(idx),
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(TianjiSafetyAbortError):
+            arm_fail.connect()
+        self.assertTrue(robot_fail.released)
+
+        # P1-2 & P1-3: failed IK keeps arm LOCKED, bad trajectory rejected before step 0, retract_safe(<=0) rejected
+        robot_ok = _MockMarvinRobot()
+        arm_ok = TianjiMarvinArmAdapter(
+            ip="127.0.0.1",
+            hand_side="left",
+            max_step_deg=0.05,  # intentionally tiny to test pre-validation before sending step 0
+            max_vel_deg_s=100.0,
+            max_acc_deg_s2=400.0,
+            confirm_hardware=True,
+            robot_factory=lambda: (robot_ok, None),
+            kine_factory=lambda idx, _: _MockMarvinKine(idx),
+            sleep_fn=lambda _: None,
+        )
+        with arm_ok:
+            arm_ok.enter_position_mode()
+            arm_ok.lock_for_tightening()
+            cmds_before = len(robot_ok.sent_cmds)
+            # Failed IK (out of reach) MUST leave arm_ok.is_locked() == True
+            T_oob = pose_xyz_rpy_to_se3([2.0, 0.0, 0.2], [0.0, 0.0, 0.0])
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm_ok.align_palm_pose(T_oob, hand_verified_open=True, lock_after=True)
+            self.assertTrue(arm_ok.is_locked())
+            self.assertEqual(len(robot_ok.sent_cmds), cmds_before)
+            # Trajectory violating max_step_deg MUST fail pre-validation with ZERO frames sent
+            T_near = arm_ok.fk_palm_se3_m(robot_ok.q_deg[0])
+            T_near[0, 3] += 0.03
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm_ok.align_palm_pose(T_near, hand_verified_open=True)
+            self.assertEqual(len(robot_ok.sent_cmds), cmds_before)
+            self.assertTrue(arm_ok.is_locked())
+            # retract_safe with lift_z_m <= 0 MUST fail closed
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm_ok.retract_safe(lift_z_m=0.0, hand_verified_open=True)
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm_ok.retract_safe(lift_z_m=-0.02, hand_verified_open=True)
+
+        # P1-4: Combined (0x22, stride 6) decodes full <Hhh resultant AND zero_touch() subtracts baseline
+        payload_comb = _encode_touch_single_payload(
+            0,
+            A3_TOUCH_CMD_COMBINED,
+            1,
+            2,
+            [300, 0xFFFF],
+            tangential_xy=[(400, 0), (100, 100)],
+        )
+        parsed = parse_touch_data_payload(payload_comb)
+        self.assertIsNotNone(parsed)
+        slot_idx, reading = parsed
+        self.assertEqual(slot_idx, 0)
+        self.assertEqual(reading.mode, TOUCH_MODE_COMBINED)
+        self.assertAlmostEqual(float(reading.vals[0, 0]), 500.0, places=5)  # hypot(300, 400, 0) = 500
+        self.assertTrue(np.isnan(reading.vals[0, 1]))
+
+        q0 = np.zeros(20, dtype=np.float64)
+        s_touch = _MockA3WireStream(q0, hand_side_code=2, emit_touch=True)
+        with A3HandTransportBridge(hand_side="left", stream=s_touch) as br:
+            br.zero_touch(window_s=0.05)
+            slots_zeroed = br.get_touch_slots()
+            # Raw max on slots 0..2 was 600, so after zero_touch() all values <= 600 subtract to 0.0 (NaN preserved)
+            self.assertAlmostEqual(float(np.nanmax(slots_zeroed[0].vals)), 0.0, places=6)
+            self.assertTrue(np.isnan(slots_zeroed[0].vals[0, 1]))
+
+        # P1-6: load_hardware_channel_overlay fails closed on calibration_confirmed=False unless opted in
+        with tempfile.TemporaryDirectory() as td:
+            p_unconf = Path(td) / "unconf.json"
+            p_unconf.write_text(json.dumps({"hand_side": "left", "calibration_confirmed": False}))
+            with self.assertRaises(A3TransportError):
+                load_hardware_channel_overlay(p_unconf)
+            ov = load_hardware_channel_overlay(p_unconf, allow_unconfirmed_overlay=True)
+            self.assertFalse(ov.calibration_confirmed)
+
+        # P2-3: multi-screw CLI rejects invalid --n-screws in --live mode
+        from a32_multi_knob.deploy_real_multi_screw import main as multi_main
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir_m = _make_synthetic_bundle(Path(td) / "m_cli", hand_side="left", task="multi")
+            with self.assertRaises(SystemExit) as cm:
+                multi_main([
+                    "--bundle", str(bdir_m),
+                    "--hand-side", "left",
+                    "--obs-modality", MODALITY_NO_TACTILE,
+                    "--live", "--confirm-hardware",
+                    "--arm-backend", "tianji", "--arm-ip", "127.0.0.1",
+                    "--hand-transport", "usb", "--hand-usb", "/dev/ttyACM0",
+                    "--n-screws", "25",
+                ])
+            self.assertIn("n-screws", str(cm.exception))
 
 
 if __name__ == "__main__":

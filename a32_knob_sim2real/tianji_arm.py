@@ -46,7 +46,7 @@ from pathlib import Path
 import platform
 import sys
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -83,6 +83,9 @@ DEFAULT_SAFE_ACC_DEG_S2 = 60.0
 DEFAULT_MAX_STEP_DEG = 2.0
 DEFAULT_MAX_REACH_M = 0.696
 DEFAULT_CONTROL_HZ = 50.0
+DEFAULT_MAX_ORIENT_RPY_DEG = 15.0
+DEFAULT_MAX_IK_JUMP_DEG = 45.0
+DEFAULT_MAX_GLIDE_STEP_M = 0.025
 
 
 # ==============================================================================
@@ -266,6 +269,77 @@ def rotation_error_deg(R_a: np.ndarray, R_b: np.ndarray) -> float:
     dR = np.asarray(R_a, dtype=np.float64).T @ np.asarray(R_b, dtype=np.float64)
     tr = max(-1.0, min(1.0, 0.5 * (float(np.trace(dR)) - 1.0)))
     return math.degrees(math.acos(tr))
+
+
+def _interp_rotmat(R0: np.ndarray, R1: np.ndarray, alpha: float) -> np.ndarray:
+    """Pure-NumPy geodesic SO(3) interpolation from R0 to R1 at alpha in [0, 1]."""
+    a = max(0.0, min(1.0, float(alpha)))
+    R0m = np.asarray(R0, dtype=np.float64).reshape(3, 3)
+    R1m = np.asarray(R1, dtype=np.float64).reshape(3, 3)
+    if a <= 0.0:
+        return R0m.copy()
+    if a >= 1.0:
+        return R1m.copy()
+    dR = R0m.T @ R1m
+    tr = max(-1.0, min(1.0, 0.5 * (float(np.trace(dR)) - 1.0)))
+    theta = math.acos(tr)
+    if theta < 1e-10:
+        return R0m.copy()
+    if abs(math.pi - theta) > 1e-5:
+        s = 2.0 * math.sin(theta)
+        axis = np.array([
+            float(dR[2, 1] - dR[1, 2]) / s,
+            float(dR[0, 2] - dR[2, 0]) / s,
+            float(dR[1, 0] - dR[0, 1]) / s,
+        ], dtype=np.float64)
+    else:
+        # 180-degree fallback: extract unit eigenvector for eigenvalue +1 of symmetric (dR + I) / 2
+        sym = 0.5 * (dR + np.eye(3, dtype=np.float64))
+        col_norms = np.linalg.norm(sym, axis=0)
+        axis = sym[:, int(np.argmax(col_norms))]
+    nrm = float(np.linalg.norm(axis))
+    if nrm < 1e-12:
+        return R0m.copy()
+    axis = axis / nrm
+    ang = a * theta
+    K = np.array([
+        [0.0, -axis[2], axis[1]],
+        [axis[2], 0.0, -axis[0]],
+        [-axis[1], axis[0], 0.0],
+    ], dtype=np.float64)
+    R_step = np.eye(3, dtype=np.float64) + math.sin(ang) * K + (1.0 - math.cos(ang)) * (K @ K)
+    return R0m @ R_step
+
+
+def require_bundle_hand_pose(
+    cfg: Mapping[str, Any],
+    *,
+    context: str = "",
+) -> tuple[list[float], list[float]]:
+    """Fail closed unless deploy_config.json specifies valid nominal palm pos/quat in knob frame."""
+    prefix = f"[{context}] " if context else ""
+    missing = [k for k in ("hand_position_in_knob_frame_m", "hand_quaternion_wxyz") if k not in cfg or cfg[k] is None]
+    if missing:
+        raise ValueError(
+            f"{prefix}Bundle deploy_config.json is missing required nominal palm pose key(s): {missing}. "
+            "Refusing to fall back to hardcoded [0, 0, 0.12] / [1, 0, 0, 0] for real-arm alignment."
+        )
+    raw_pos = cfg["hand_position_in_knob_frame_m"]
+    raw_quat = cfg["hand_quaternion_wxyz"]
+    if not isinstance(raw_pos, (list, tuple, np.ndarray)) or len(raw_pos) != 3:
+        raise ValueError(f"{prefix}Invalid hand_position_in_knob_frame_m={raw_pos!r}; expected 3 floats")
+    if not isinstance(raw_quat, (list, tuple, np.ndarray)) or len(raw_quat) != 4:
+        raise ValueError(f"{prefix}Invalid hand_quaternion_wxyz={raw_quat!r}; expected 4 floats")
+    if any(isinstance(v, (bool, np.bool_)) for v in raw_pos) or any(isinstance(v, (bool, np.bool_)) for v in raw_quat):
+        raise ValueError(f"{prefix}Boolean value found in hand_position_in_knob_frame_m / hand_quaternion_wxyz")
+    pos = [float(v) for v in raw_pos]
+    quat = [float(v) for v in raw_quat]
+    if not all(math.isfinite(v) for v in pos) or not all(math.isfinite(v) for v in quat):
+        raise ValueError(f"{prefix}Non-finite value in hand_position_in_knob_frame_m / hand_quaternion_wxyz")
+    q_norm = math.sqrt(sum(v * v for v in quat))
+    if not (math.isfinite(q_norm) and q_norm > 1e-6):
+        raise ValueError(f"{prefix}Degenerate hand_quaternion_wxyz={quat!r} (norm={q_norm})")
+    return pos, quat
 
 
 def get_flange_from_palm_transform(
@@ -557,6 +631,9 @@ class TianjiMarvinArmAdapter:
         nominal_palm_in_knob_xyz_m: Sequence[float] = (0.0, 0.0, 0.12),
         nominal_palm_quat_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
         orient_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
+        max_orient_rpy_deg: float = DEFAULT_MAX_ORIENT_RPY_DEG,
+        max_ik_jump_deg: float = DEFAULT_MAX_IK_JUMP_DEG,
+        max_glide_step_m: float = DEFAULT_MAX_GLIDE_STEP_M,
         vel_ratio: int = 20,
         acc_ratio: int = 20,
         max_vel_deg_s: float = DEFAULT_SAFE_VEL_DEG_S,
@@ -591,6 +668,12 @@ class TianjiMarvinArmAdapter:
             raise ValueError(f"max_vel_deg_s={max_vel_deg_s} outside (0, 180]")
         if max_step_deg <= 0.0 or max_step_deg > 10.0:
             raise ValueError(f"max_step_deg={max_step_deg} outside (0, 10]")
+        if not math.isfinite(float(max_orient_rpy_deg)) or float(max_orient_rpy_deg) <= 0.0 or float(max_orient_rpy_deg) > 45.0:
+            raise ValueError(f"max_orient_rpy_deg={max_orient_rpy_deg} outside (0, 45]")
+        if not math.isfinite(float(max_ik_jump_deg)) or float(max_ik_jump_deg) <= 0.0 or float(max_ik_jump_deg) > 120.0:
+            raise ValueError(f"max_ik_jump_deg={max_ik_jump_deg} outside (0, 120]")
+        if not math.isfinite(float(max_glide_step_m)) or float(max_glide_step_m) <= 0.0 or float(max_glide_step_m) > 0.10:
+            raise ValueError(f"max_glide_step_m={max_glide_step_m} outside (0, 0.10]")
 
         self.ip = str(ip)
         self.hand_side = hand_side
@@ -599,11 +682,15 @@ class TianjiMarvinArmAdapter:
         self.arm_index = 0 if hand_side == "left" else 1
         self.sdk_root = resolve_tianji_sdk_root(sdk_root)
 
+        self.max_orient_rpy_deg = float(max_orient_rpy_deg)
+        self.max_ik_jump_deg = float(max_ik_jump_deg)
+        self.max_glide_step_m = float(max_glide_step_m)
+
         self.board_origin_xyz_m = np.asarray(board_origin_xyz_m, dtype=np.float64).reshape(3).copy()
         self.board_rpy_deg = np.asarray(board_rpy_deg, dtype=np.float64).reshape(3).copy()
         self.nominal_palm_in_knob_xyz_m = np.asarray(nominal_palm_in_knob_xyz_m, dtype=np.float64).reshape(3).copy()
         self.nominal_palm_quat_wxyz = np.asarray(nominal_palm_quat_wxyz, dtype=np.float64).reshape(4).copy()
-        self.orient_rpy_deg = np.asarray(orient_rpy_deg, dtype=np.float64).reshape(3).copy()
+        self.orient_rpy_deg = self._validate_orient_rpy_deg(orient_rpy_deg)
         self.T_flange_from_palm = get_flange_from_palm_transform(hand_side, hand_model=hand_model)
         self.mount_provenance = dict(MOUNT_CALIBRATION_PROVENANCE[hand_side])
 
@@ -631,6 +718,14 @@ class TianjiMarvinArmAdapter:
         self._last_q_deg: np.ndarray | None = None
         self._current_board_xyz_m = np.array([0.0, 0.0, 0.045], dtype=np.float64)
         self.transit_history: list[dict[str, Any]] = []
+
+    def _validate_orient_rpy_deg(self, orient_rpy_deg: Sequence[float] | np.ndarray) -> np.ndarray:
+        arr = np.asarray(orient_rpy_deg, dtype=np.float64).reshape(3).copy()
+        if not np.isfinite(arr).all() or float(np.max(np.abs(arr))) > self.max_orient_rpy_deg + 1e-9:
+            raise TianjiSafetyAbortError(
+                f"orient_rpy_deg={arr.tolist()} deg exceeds safe orientation cap +/-{self.max_orient_rpy_deg:.1f} deg"
+            )
+        return arr
 
     def _assert_not_estopped(self) -> None:
         if self.estop_latched:
@@ -690,15 +785,35 @@ class TianjiMarvinArmAdapter:
         if not self._robot.connect(self.ip):
             raise TianjiSafetyAbortError(f"MARVIN controller connection failed: {self.ip}")
 
-        ver = self._robot.get_param("int", "VERSION")
-        if not ver or int(ver[0]) != 0 or int(ver[1]) // 1000 != int(self._robot.SDK_version()) // 1000:
-            self._robot.release_robot()
-            raise TianjiSafetyAbortError(f"MARVIN protocol version mismatch: ctrl={ver}, sdk={self._robot.SDK_version()}")
+        try:
+            ver = self._robot.get_param("int", "VERSION")
+            if not ver or int(ver[0]) != 0 or int(ver[1]) // 1000 != int(self._robot.SDK_version()) // 1000:
+                raise TianjiSafetyAbortError(
+                    f"MARVIN protocol version mismatch: ctrl={ver}, sdk={self._robot.SDK_version()}"
+                )
 
-        self.connected = True
-        state = self.read_state()
-        self._last_q_deg = np.asarray(state["q_deg"], dtype=np.float64).copy()
-        return state
+            self.connected = True
+            state = self.read_state()
+            self._last_q_deg = np.asarray(state["q_deg"], dtype=np.float64).copy()
+            # Sync board-relative position estimate from actual measured FK when kinematics are available
+            if self._kine is not None:
+                try:
+                    T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
+                    T_board_palm = se3_inverse(T_base_board) @ self.fk_palm_se3_m(self._last_q_deg)
+                    self._current_board_xyz_m = (
+                        T_board_palm[:3, 3] - self.nominal_palm_in_knob_xyz_m
+                    ).astype(np.float64)
+                except Exception:
+                    pass
+            return state
+        except BaseException:
+            self.connected = False
+            self._locked = False
+            try:
+                self._robot.release_robot()
+            except Exception:
+                pass
+            raise
 
     def close(self) -> None:
         """Stop arm safely and release native SDK resources."""
@@ -720,7 +835,9 @@ class TianjiMarvinArmAdapter:
         self.connect()
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, exc_type: Any = None, exc_val: Any = None, exc_tb: Any = None) -> None:
+        if exc_type is not None:
+            self.trigger_estop(f"context_exit:{getattr(exc_type, '__name__', exc_type)}")
         self.close()
 
     def read_state(self) -> dict[str, Any]:
@@ -817,8 +934,9 @@ class TianjiMarvinArmAdapter:
         *,
         pos_tol_mm: float = 0.5,
         rot_tol_deg: float = 0.25,
+        max_jump_deg: float | None = None,
     ) -> np.ndarray:
-        """Solve MARVIN 7-DoF IK for a target SDK flange pose (m) and strictly verify limits & FK parity."""
+        """Solve MARVIN 7-DoF IK for a target SDK flange pose (m) and strictly verify limits, FK parity & branch continuity."""
         self._assert_not_estopped()
         T_m = np.asarray(T_base_flange_m, dtype=np.float64).reshape(4, 4)
         self.workspace_bounds.check_flange_xyz(T_m[:3, 3])
@@ -851,7 +969,34 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError(
                 f"MARVIN IK/FK parity failed: pos_err={pos_err_mm:.3f} mm, rot_err={rot_err_deg:.3f} deg"
             )
+
+        eff_max_jump = self.max_ik_jump_deg if max_jump_deg is None else float(max_jump_deg)
+        if not math.isfinite(eff_max_jump) or eff_max_jump <= 0.0:
+            raise ValueError(f"Invalid max_jump_deg={eff_max_jump!r}")
+        jump_deg = float(np.max(np.abs(solved - ref)))
+        if jump_deg > eff_max_jump + 1e-6:
+            raise TianjiSafetyAbortError(
+                f"MARVIN IK branch-flip guard tripped: max|q_solved - q_ref|={jump_deg:.2f} deg > {eff_max_jump:.2f} deg"
+            )
         return solved
+
+    def _validate_trajectory_deg(self, q0: np.ndarray, traj: np.ndarray) -> None:
+        """Pre-validate ENTIRE trajectory against joint limits, J6-J7 coupling, and max_step_deg before sending step 0."""
+        prev = np.asarray(q0, dtype=np.float64).reshape(7)
+        v0 = check_tianji_joint_limits_deg(prev, check_coupling=True)
+        if v0:
+            raise TianjiSafetyAbortError("Trajectory start violates MARVIN limits: " + "; ".join(v0))
+        for idx, q_pt in enumerate(traj):
+            q = np.asarray(q_pt, dtype=np.float64).reshape(7)
+            violations = check_tianji_joint_limits_deg(q, check_coupling=True)
+            if violations:
+                raise TianjiSafetyAbortError(f"Trajectory step {idx} limit/coupling violation: " + "; ".join(violations))
+            step_max = float(np.max(np.abs(q - prev)))
+            if step_max > self.max_step_deg + 1e-6:
+                raise TianjiSafetyAbortError(
+                    f"Trajectory step {idx} delta {step_max:.3f} deg exceeds max_step_deg={self.max_step_deg:.3f} deg"
+                )
+            prev = q
 
     def _send_joint_target_deg(self, q7_deg: np.ndarray) -> None:
         self._assert_not_estopped()
@@ -877,8 +1022,31 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError("MARVIN send_cmd failed")
         self._last_q_deg = q.copy()
 
+    def _execute_validated_traj_deg(self, q0: np.ndarray, traj: np.ndarray) -> dict[str, Any]:
+        """Execute a pre-validated joint trajectory while polling controller faults & pacing with monotonic deadlines."""
+        self._assert_not_estopped()
+        if self._locked:
+            raise TianjiSafetyAbortError("ARM LOCKED: refused trajectory execution while wrist is locked!")
+        self._validate_trajectory_deg(q0, traj)
+        next_tick = time.monotonic()
+        for q_pt in traj:
+            self._assert_not_estopped()
+            self.read_state()
+            self._send_joint_target_deg(q_pt)
+            if self.dt > 0.0:
+                next_tick += self.dt
+                rem = next_tick - time.monotonic()
+                if rem > 0.0:
+                    self._sleep(rem)
+        return {
+            "steps": int(len(traj)),
+            "duration_s": round(len(traj) * self.dt, 3),
+            "q_start_deg": np.round(q0, 3).tolist(),
+            "q_goal_deg": np.round(traj[-1], 3).tolist(),
+        }
+
     def move_joints_quintic_deg(self, q_goal_deg: Sequence[float] | np.ndarray) -> dict[str, Any]:
-        """Execute a smooth, velocity/step-bounded quintic joint motion to `q_goal_deg`."""
+        """Execute a smooth, pre-validated, velocity/step-bounded quintic joint motion to `q_goal_deg`."""
         self._assert_not_estopped()
         if self._locked:
             raise TianjiSafetyAbortError("ARM LOCKED: call unlock_for_transit() only after verifying hand is open!")
@@ -892,16 +1060,7 @@ class TianjiMarvinArmAdapter:
             max_vel_deg_s=self.max_vel_deg_s,
             max_acc_deg_s2=self.max_acc_deg_s2,
         )
-        for q_pt in traj:
-            self._send_joint_target_deg(q_pt)
-            if self.dt > 0.0:
-                self._sleep(self.dt)
-        return {
-            "steps": int(len(traj)),
-            "duration_s": round(len(traj) * self.dt, 3),
-            "q_start_deg": np.round(q0, 3).tolist(),
-            "q_goal_deg": np.round(q1, 3).tolist(),
-        }
+        return self._execute_validated_traj_deg(q0, traj)
 
     def align_palm_pose(
         self,
@@ -910,24 +1069,37 @@ class TianjiMarvinArmAdapter:
         hand_verified_open: bool,
         orient_rpy_deg: Sequence[float] | None = None,
         lock_after: bool = True,
+        max_ik_jump_deg: float | None = None,
     ) -> dict[str, Any]:
-        """Move Tianji 7-DoF arm to place A3.2 `palm_link` at `T_base_palm_m` (+ optional RPY tweak)."""
+        """Move Tianji 7-DoF arm to place A3.2 `palm_link` at `T_base_palm_m` (+ optional bounded RPY tweak)."""
         self._assert_not_estopped()
         if not hand_verified_open:
             raise TianjiSafetyAbortError("ARM INTERLOCK: hand must be verified open before aligning wrist pose!")
-        self._locked = False
         T_palm = np.asarray(T_base_palm_m, dtype=np.float64).reshape(4, 4)
         if orient_rpy_deg is not None:
-            T_palm = apply_palm_orientation_adjustment(T_palm, orient_rpy_deg)
+            valid_rpy = self._validate_orient_rpy_deg(orient_rpy_deg)
+            T_palm = apply_palm_orientation_adjustment(T_palm, valid_rpy)
         T_flange = palm_pose_to_flange_pose(
             T_palm,
             self.hand_side,
             hand_model=self.hand_model,
             T_flange_from_palm=self.T_flange_from_palm,
         )
+        # Solve IK and pre-validate the ENTIRE trajectory BEFORE unlocking the arm!
         st = self.read_state()
-        q_target = self.solve_ik_for_flange_se3_m(T_flange, st["q_deg"])
-        move_rec = self.move_joints_quintic_deg(q_target)
+        q0 = np.asarray(st["q_deg"], dtype=np.float64).reshape(7)
+        q_target = self.solve_ik_for_flange_se3_m(T_flange, q0, max_jump_deg=max_ik_jump_deg)
+        traj = plan_quintic_joint_trajectory_deg(
+            q0,
+            q_target,
+            dt=self.dt,
+            max_vel_deg_s=self.max_vel_deg_s,
+            max_acc_deg_s2=self.max_acc_deg_s2,
+        )
+        self._validate_trajectory_deg(q0, traj)
+
+        self._locked = False
+        move_rec = self._execute_validated_traj_deg(q0, traj)
         if lock_after:
             self._locked = True
         flange_xyz, flange_rpy = se3_to_xyz_rpy(T_flange)
@@ -947,13 +1119,14 @@ class TianjiMarvinArmAdapter:
         delta_rpy_deg: Sequence[float] | np.ndarray,
         *,
         hand_verified_open: bool,
-        max_nudge_deg: float = 15.0,
+        max_nudge_deg: float = DEFAULT_MAX_ORIENT_RPY_DEG,
     ) -> dict[str, Any]:
         """Safely nudge A3.2 `palm_link` orientation in place by bounded local `(droll, dpitch, dyaw)` deg."""
         delta = np.asarray(delta_rpy_deg, dtype=np.float64).reshape(3)
-        if not np.isfinite(delta).all() or float(np.max(np.abs(delta))) > float(max_nudge_deg):
+        cap = min(float(max_nudge_deg), self.max_orient_rpy_deg)
+        if not np.isfinite(delta).all() or float(np.max(np.abs(delta))) > cap + 1e-9:
             raise TianjiSafetyAbortError(
-                f"Orientation nudge {delta.tolist()} deg exceeds safe per-step nudge cap +/-{max_nudge_deg:.1f} deg"
+                f"Orientation nudge {delta.tolist()} deg exceeds safe per-step nudge cap +/-{cap:.1f} deg"
             )
         st = self.read_state()
         T_palm_now = self.fk_palm_se3_m(st["q_deg"])
@@ -970,11 +1143,12 @@ class TianjiMarvinArmAdapter:
         lift_z_m: float = 0.045,
         hand_verified_open: bool = True,
     ) -> dict[str, Any]:
-        """Lift palm straight up in arm base Z by `lift_z_m` after verifying hand is open."""
+        """Lift palm straight up in arm base Z by strictly positive `lift_z_m` after verifying hand is open."""
         self._assert_not_estopped()
         if not hand_verified_open:
             raise TianjiSafetyAbortError("ARM INTERLOCK: refused retract while hand is not verified open!")
-        self._locked = False
+        if isinstance(lift_z_m, (bool, np.bool_)) or not math.isfinite(float(lift_z_m)) or float(lift_z_m) <= 0.0:
+            raise TianjiSafetyAbortError(f"ARM INTERLOCK: retract_safe requires strictly positive lift_z_m > 0, got {lift_z_m!r}")
         st = self.read_state()
         T_palm_now = self.fk_palm_se3_m(st["q_deg"])
         T_retract = T_palm_now.copy()
@@ -995,6 +1169,77 @@ class TianjiMarvinArmAdapter:
         self._assert_not_estopped()
         self._locked = True
 
+    def _plan_cartesian_stage(
+        self,
+        stage_name: str,
+        T_base_board: np.ndarray,
+        T_board_start: np.ndarray,
+        T_board_goal: np.ndarray,
+        q_start: np.ndarray,
+        *,
+        min_board_z_m: float | None,
+        max_jump_deg: float,
+    ) -> tuple[list[np.ndarray], np.ndarray, list[dict[str, Any]]]:
+        """Discretize a board-frame Cartesian motion into clearance-checked waypoints & pre-validated joint trajectories."""
+        p0 = T_board_start[:3, 3]
+        p1 = T_board_goal[:3, 3]
+        R0 = T_board_start[:3, :3]
+        R1 = T_board_goal[:3, :3]
+        dist_m = float(np.linalg.norm(p1 - p0))
+        ang_deg = rotation_error_deg(R0, R1)
+        n_pos = max(1, int(math.ceil(dist_m / self.max_glide_step_m)))
+        n_rot = max(1, int(math.ceil(ang_deg / 5.0)))
+        n_seg = max(n_pos, n_rot)
+
+        T_board_from_base = se3_inverse(T_base_board)
+        trajs: list[np.ndarray] = []
+        wp_meta: list[dict[str, Any]] = []
+        q_prev = np.asarray(q_start, dtype=np.float64).reshape(7).copy()
+
+        for k in range(1, n_seg + 1):
+            alpha = float(k) / float(n_seg)
+            p_k = (1.0 - alpha) * p0 + alpha * p1
+            if min_board_z_m is not None and float(p_k[2]) < float(min_board_z_m) - 1e-4:
+                raise TianjiSafetyAbortError(
+                    f"Stage {stage_name} waypoint {k}/{n_seg} board Z={p_k[2]:.4f} m below clearance {min_board_z_m:.4f} m"
+                )
+            T_board_k = np.eye(4, dtype=np.float64)
+            T_board_k[:3, :3] = _interp_rotmat(R0, R1, alpha)
+            T_board_k[:3, 3] = p_k
+            T_palm_k = T_base_board @ T_board_k
+            T_flange_k = palm_pose_to_flange_pose(
+                T_palm_k,
+                self.hand_side,
+                hand_model=self.hand_model,
+                T_flange_from_palm=self.T_flange_from_palm,
+            )
+            q_k = self.solve_ik_for_flange_se3_m(T_flange_k, q_prev, max_jump_deg=max_jump_deg)
+            # Independently verify FK board Z clearance at solved joint angles
+            if min_board_z_m is not None:
+                T_board_fk = T_board_from_base @ self.fk_palm_se3_m(q_k)
+                if float(T_board_fk[2, 3]) < float(min_board_z_m) - 1e-3:
+                    raise TianjiSafetyAbortError(
+                        f"Stage {stage_name} FK clearance violation at waypoint {k}/{n_seg}: "
+                        f"z={T_board_fk[2, 3]:.4f} m < {min_board_z_m:.4f} m"
+                    )
+            seg_traj = plan_quintic_joint_trajectory_deg(
+                q_prev,
+                q_k,
+                dt=self.dt,
+                max_vel_deg_s=self.max_vel_deg_s,
+                max_acc_deg_s2=self.max_acc_deg_s2,
+                min_duration_s=0.06 if n_seg > 1 else 0.16,
+            )
+            self._validate_trajectory_deg(q_prev, seg_traj)
+            trajs.append(seg_traj)
+            wp_meta.append({
+                "waypoint": k,
+                "board_palm_xyz_m": np.round(p_k, 5).tolist(),
+                "steps": int(len(seg_traj)),
+            })
+            q_prev = q_k
+        return trajs, q_prev, wp_meta
+
     def move_to_waypoint(
         self,
         waypoint: Any,
@@ -1002,7 +1247,7 @@ class TianjiMarvinArmAdapter:
         hand_verified_open: bool,
         confirm_hook: Callable[[Any], bool] | None = None,
     ) -> dict[str, Any]:
-        """Lift -> XY glide -> lower to `waypoint` on calibrated 4x5 board frame, then rigidly lock wrist."""
+        """FK-anchored vertical lift -> discretized Cartesian Z-clearance glide -> vertical lower, then lock wrist."""
         self._assert_not_estopped()
         if not hand_verified_open:
             raise TianjiSafetyAbortError(
@@ -1013,31 +1258,99 @@ class TianjiMarvinArmAdapter:
                 f"ARM CONFIRM HOOK REJECTED Tianji transit to screw #{waypoint.screw_index} ({waypoint.col}, {waypoint.row})"
             )
 
-        self._locked = False
         lift_z = float(getattr(waypoint, "clearance_z_m", 0.045))
+        if not math.isfinite(lift_z) or lift_z <= 0.0:
+            raise TianjiSafetyAbortError(f"ARM INTERLOCK: invalid transit clearance_z_m={lift_z!r}")
         tx, ty = float(waypoint.xy_m[0]), float(waypoint.xy_m[1])
-        cx, cy = float(self._current_board_xyz_m[0]), float(self._current_board_xyz_m[1])
 
-        stages = [
-            ("lift", (cx, cy), lift_z),
-            ("glide", (tx, ty), lift_z),
-            ("lower", (tx, ty), 0.0),
-        ]
-        stage_records = []
+        st = self.read_state()
+        q_cur = np.asarray(st["q_deg"], dtype=np.float64).reshape(7)
+        T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
+        T_board_from_base = se3_inverse(T_base_board)
+
+        # Derive ACTUAL current palm pose from measured joint FK (never hardcoded [0, 0, 0.045])
+        T_palm_now = self.fk_palm_se3_m(q_cur)
+        T_board_now = T_board_from_base @ T_palm_now
+
+        T_palm_target_clear = compute_board_hole_palm_se3(
+            board_origin_xyz_m=self.board_origin_xyz_m,
+            board_rpy_deg=self.board_rpy_deg,
+            hole_xy_m=(tx, ty),
+            z_lift_m=lift_z,
+            nominal_palm_in_knob_xyz_m=self.nominal_palm_in_knob_xyz_m,
+            nominal_palm_quat_wxyz=self.nominal_palm_quat_wxyz,
+            orient_rpy_deg=self.orient_rpy_deg,
+        )
+        T_palm_target_screw = compute_board_hole_palm_se3(
+            board_origin_xyz_m=self.board_origin_xyz_m,
+            board_rpy_deg=self.board_rpy_deg,
+            hole_xy_m=(tx, ty),
+            z_lift_m=0.0,
+            nominal_palm_in_knob_xyz_m=self.nominal_palm_in_knob_xyz_m,
+            nominal_palm_quat_wxyz=self.nominal_palm_quat_wxyz,
+            orient_rpy_deg=self.orient_rpy_deg,
+        )
+        T_board_target_clear = T_board_from_base @ T_palm_target_clear
+        T_board_target_screw = T_board_from_base @ T_palm_target_screw
+
+        # Stage 1 ("lift"): lift straight up in board +Z from actual measured FK XY/orientation
+        z_clear_board = max(float(T_board_now[2, 3]), float(T_board_target_clear[2, 3]))
+        T_board_lifted = T_board_now.copy()
+        T_board_lifted[2, 3] = z_clear_board
+
+        # Pre-plan & pre-validate ALL 3 stages (lift, discretized Cartesian glide, lower) BEFORE unlocking!
+        glide_jump_cap = min(self.max_ik_jump_deg, 30.0)
+        lift_trajs, q_after_lift, lift_wps = self._plan_cartesian_stage(
+            "lift",
+            T_base_board,
+            T_board_now,
+            T_board_lifted,
+            q_cur,
+            min_board_z_m=None,
+            max_jump_deg=glide_jump_cap,
+        )
+        glide_trajs, q_after_glide, glide_wps = self._plan_cartesian_stage(
+            "glide",
+            T_base_board,
+            T_board_lifted,
+            T_board_target_clear,
+            q_after_lift,
+            min_board_z_m=float(T_board_target_clear[2, 3]),
+            max_jump_deg=glide_jump_cap,
+        )
+        lower_trajs, _, lower_wps = self._plan_cartesian_stage(
+            "lower",
+            T_base_board,
+            T_board_target_clear,
+            T_board_target_screw,
+            q_after_glide,
+            min_board_z_m=None,
+            max_jump_deg=glide_jump_cap,
+        )
+
+        # Execute all pre-validated segments cleanly
+        self._locked = False
+        stage_records: list[dict[str, Any]] = []
         total_steps = 0
-        for name, xy, z_off in stages:
-            T_palm = compute_board_hole_palm_se3(
-                board_origin_xyz_m=self.board_origin_xyz_m,
-                board_rpy_deg=self.board_rpy_deg,
-                hole_xy_m=xy,
-                z_lift_m=z_off,
-                nominal_palm_in_knob_xyz_m=self.nominal_palm_in_knob_xyz_m,
-                nominal_palm_quat_wxyz=self.nominal_palm_quat_wxyz,
-                orient_rpy_deg=self.orient_rpy_deg,
-            )
-            rec = self.align_palm_pose(T_palm, hand_verified_open=True, lock_after=False)
-            stage_records.append({"stage": name, **rec})
-            total_steps += int(rec["steps"])
+        q_exec = q_cur.copy()
+        for stage_name, seg_list, wp_info in (
+            ("lift", lift_trajs, lift_wps),
+            ("glide", glide_trajs, glide_wps),
+            ("lower", lower_trajs, lower_wps),
+        ):
+            stage_steps = 0
+            for seg_traj in seg_list:
+                rec = self._execute_validated_traj_deg(q_exec, seg_traj)
+                q_exec = np.asarray(rec["q_goal_deg"], dtype=np.float64)
+                stage_steps += int(rec["steps"])
+            stage_records.append({
+                "stage": stage_name,
+                "waypoints": len(wp_info),
+                "steps": stage_steps,
+                "duration_s": round(stage_steps * self.dt, 3),
+                "waypoint_details": wp_info,
+            })
+            total_steps += stage_steps
 
         self._current_board_xyz_m = np.array([tx, ty, 0.0], dtype=np.float64)
         self._locked = True

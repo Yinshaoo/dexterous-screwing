@@ -645,6 +645,17 @@ def run_tianji_demo(
     mean_p90 = float(np.mean([r["p90_f_n"] for r in knob_reports]))
     tot_turns = float(sum(r["turns"] for r in knob_reports))
 
+    exp_manifest_path = side_bundle / "export_manifest.json"
+    if not exp_manifest_path.is_file():
+        raise FileNotFoundError(f"Missing export_manifest.json in {side_bundle}")
+    exp_manifest = json.loads(exp_manifest_path.read_text())
+    raw_leak = exp_manifest.get("zero_priv_leakage_diff")
+    if isinstance(raw_leak, bool) or not isinstance(raw_leak, (int, float)) or not math.isfinite(float(raw_leak)):
+        raise ValueError(f"Invalid zero_priv_leakage_diff={raw_leak!r} in {exp_manifest_path}")
+    audited_leak = float(raw_leak)
+    if audited_leak != 0.0:
+        raise ValueError(f"Non-zero privileged leakage {audited_leak} in {exp_manifest_path}")
+
     summary = {
         "mode": mode,
         "hand_model": A3_HAND_MODEL_V12,
@@ -667,7 +678,7 @@ def run_tianji_demo(
         "max_wrist_drift_deg": round(max_wrist_drift_deg_all, 3),
         "sdk2_rotary_violations": sdk2_violations,
         "tianji_limit_violations": tianji_limit_violations,
-        "zero_priv_leakage_diff": 0.0,
+        "zero_priv_leakage_diff": audited_leak,
         "board_in_tianji_base_xyz_m": scene_meta["board_in_tianji_base_xyz_m"],
         "board_in_tianji_base_rpy_deg": scene_meta["board_in_tianji_base_rpy_deg"],
         "wall_time_s": round(time.perf_counter() - t_wall0, 2),

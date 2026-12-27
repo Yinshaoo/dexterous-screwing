@@ -70,6 +70,8 @@ A3_FUN_HAND_SIDE = 0x10
 A3_FUN_HAND_POS_BATCH = 0x20
 A3_FUN_SELF_PWR = 0x21
 A3_FUN_SELF_HOMING = 0x22
+A3_FUN_SOFT_POWER = 0x2D
+A3_SOFT_POWER_OFF = 1
 
 A3_TOUCH_CMD_ADC = 0x20
 A3_TOUCH_CMD_FORCE = 0x21
@@ -253,13 +255,32 @@ def parse_hand_telemetry(payload: bytes) -> dict[str, Any]:
 
 
 def _decode_taxel_matrix(raw: bytes, n_taxels: int, stride: int) -> np.ndarray:
+    """Decode `n_taxels` taxel entries from FUN 0x04 payload.
+
+    - `stride == 2` (`Adc`/`Force`): 1x uint16 LE (`0xFFFF` -> `NaN`).
+    - `stride == 6` (`Combined`: normal + 2 tangential axes): 3x 16-bit words (`Fn:u16, Fx:i16, Fy:i16`)
+      per taxel; all 6 bytes are unpacked and verified (never dropping bytes 2..5). `Fn == 0xFFFF` -> `NaN`,
+      otherwise returns resultant `sqrt(Fn^2 + Fx^2 + Fy^2)` (equals `Fn` when tangential axes are 0).
+    """
     vals = np.full(n_taxels, np.nan, dtype=np.float64)
-    avail = len(raw) // stride if stride > 0 else 0
+    if stride <= 0 or n_taxels <= 0:
+        return vals
+    avail = len(raw) // stride
     count = min(n_taxels, avail)
-    for i in range(count):
-        v = struct.unpack_from("<H", raw, i * stride)[0]
-        if v != A3_INVALID_U16:
-            vals[i] = float(v)
+    if stride == 6:
+        for i in range(count):
+            fn_u16, fx_i16, fy_i16 = struct.unpack_from("<Hhh", raw, i * 6)
+            if fn_u16 == A3_INVALID_U16:
+                continue
+            fn = float(fn_u16)
+            fx = 0.0 if fx_i16 == -32768 else float(fx_i16)
+            fy = 0.0 if fy_i16 == -32768 else float(fy_i16)
+            vals[i] = math.hypot(fn, math.hypot(fx, fy))
+    else:
+        for i in range(count):
+            v = struct.unpack_from("<H", raw, i * stride)[0]
+            if v != A3_INVALID_U16:
+                vals[i] = float(v)
     return vals
 
 
@@ -432,9 +453,19 @@ class HardwareChannelOverlay:
     calibration_confirmed: bool
 
 
-def load_hardware_channel_overlay(config_json: Path | str) -> HardwareChannelOverlay:
-    """Load `a3-cpp-sdk/config/a32_hardware.json` calibration map."""
+def load_hardware_channel_overlay(
+    config_json: Path | str,
+    *,
+    allow_unconfirmed_overlay: bool = False,
+) -> HardwareChannelOverlay:
+    """Load `a3-cpp-sdk/config/a32_hardware.json` calibration map (fails closed unless confirmed)."""
     raw = json.loads(Path(config_json).read_text())
+    cal_confirmed = raw.get("calibration_confirmed") is True
+    if not cal_confirmed and not allow_unconfirmed_overlay:
+        raise A3TransportError(
+            f"Hardware channel overlay {config_json} has calibration_confirmed={raw.get('calibration_confirmed')!r}; "
+            "confirm physical slot calibration or pass allow_unconfirmed_overlay=True explicitly."
+        )
     limits: list[tuple[float, float]] = [(0.0, 20.0)] * 18
     offset = np.zeros(18, dtype=np.float64)
     direction = np.ones(18, dtype=np.float64)
@@ -442,18 +473,26 @@ def load_hardware_channel_overlay(config_json: Path | str) -> HardwareChannelOve
     for ch in raw.get("channels", []):
         if ch.get("channel") == "self":
             idx = int(ch["index"])
+            if not (0 <= idx < 18):
+                raise A3TransportError(f"Invalid self channel index {idx} in {config_json}")
             lo, hi = float(ch["limits"][0]), float(ch["limits"][1])
+            d_val = float(ch.get("direction", 1.0))
+            fb_val = float(ch.get("feedback_direction", 1.0))
+            if not (math.isfinite(d_val) and abs(d_val) > 1e-9):
+                raise A3TransportError(f"Invalid zero/non-finite direction={d_val!r} for self slot {idx} in {config_json}")
+            if not (math.isfinite(fb_val) and abs(fb_val) > 1e-9):
+                raise A3TransportError(f"Invalid zero/non-finite feedback_direction={fb_val!r} for self slot {idx} in {config_json}")
             limits[idx] = (lo, hi)
             offset[idx] = float(ch.get("offset", 0.0))
-            direction[idx] = float(ch.get("direction", 1.0))
-            fb_dir[idx] = float(ch.get("feedback_direction", 1.0))
+            direction[idx] = d_val
+            fb_dir[idx] = fb_val
     return HardwareChannelOverlay(
         self_limits=tuple(limits),
         self_offset=offset,
         self_direction=direction,
         self_fb_direction=fb_dir,
         hand_side=str(raw.get("hand_side", "left")),
-        calibration_confirmed=bool(raw.get("calibration_confirmed", False)),
+        calibration_confirmed=cal_confirmed,
     )
 
 
@@ -468,7 +507,11 @@ class A3HandTransportBridge:
         tcp_host: str | None = None,
         tcp_port: int = A3_DEFAULT_TCP_PORT,
         timeout_s: float = 2.0,
+        max_telem_stale_s: float = 0.5,
+        required_self_mask: int = (1 << 18) - 1,
         hardware_config_path: Path | str | None = None,
+        allow_unconfirmed_overlay: bool = False,
+        allow_unset_hand_side: bool = False,
         acknowledge_right_hand_linkage: bool = False,
         stream: ByteStream | None = None,
     ):
@@ -489,10 +532,18 @@ class A3HandTransportBridge:
         self.tcp_host = tcp_host
         self.tcp_port = int(tcp_port)
         self.timeout_s = float(timeout_s)
+        self.max_telem_stale_s = float(max_telem_stale_s)
+        self.required_self_mask = int(required_self_mask)
+        self.allow_unset_hand_side = bool(allow_unset_hand_side)
         self._injected_stream = stream
         self._stream: ByteStream | None = None
         self.overlay: HardwareChannelOverlay | None = (
-            load_hardware_channel_overlay(hardware_config_path) if hardware_config_path is not None else None
+            load_hardware_channel_overlay(
+                hardware_config_path,
+                allow_unconfirmed_overlay=allow_unconfirmed_overlay,
+            )
+            if hardware_config_path is not None
+            else None
         )
         if self.overlay is not None and self.overlay.hand_side != hand_side:
             raise A3TransportError(
@@ -502,13 +553,17 @@ class A3HandTransportBridge:
         self.decoder = FrameDecoder()
         self.firmware: dict[str, Any] | None = None
         self.latest_telem: dict[str, Any] | None = None
+        self.last_telem_monotonic: float | None = None
+        self._last_telem_tick_ms: int | None = None
         self.touch_slots: list[TouchSlotReading] = [
             TouchSlotReading(rows=0, cols=0, mode=TOUCH_MODE_FORCE, valid=False, vals=np.zeros((0,), dtype=np.float64), slot_index=i)
             for i in range(TOUCH_SLOT_COUNT)
         ]
         self.touch_zero_baseline_6 = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
+        self._touch_zero_active = False
         self.sequence = 0
         self.connected = False
+        self._motors_enabled = False
         self.estop_latched = False
         self.estop_reason = ""
 
@@ -532,7 +587,17 @@ class A3HandTransportBridge:
                     "Timed out waiting for A3 FUN 0x01 firmware handshake (require proto_major=1, app_major=1)."
                 )
             fw_side = self.firmware["hand_side"]
-            if fw_side in VALID_HAND_SIDES and fw_side != self.hand_side:
+            if fw_side == "unknown" or fw_side not in ("unset", "left", "right"):
+                raise A3TransportError(
+                    f"UNKNOWN HAND SIDE CODE ({self.firmware['hand_side_code']}): refusing to connect."
+                )
+            if fw_side == "unset":
+                if not self.allow_unset_hand_side:
+                    raise A3TransportError(
+                        "Connected H7 firmware reports hand_side='unset' (code 0). "
+                        "Verify physical chirality and pass allow_unset_hand_side=True / --allow-unset-hand-side to opt in."
+                    )
+            elif fw_side != self.hand_side:
                 raise A3TransportError(
                     f"CHIRALITY MISMATCH: Connected H7 hand reports hand_side={fw_side!r}, "
                     f"but policy bundle requires hand_side={self.hand_side!r}!"
@@ -550,12 +615,16 @@ class A3HandTransportBridge:
             finally:
                 self._stream = None
         self.connected = False
+        self._motors_enabled = False
 
     def __enter__(self) -> A3HandTransportBridge:
         self.connect()
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._stream is not None and not self.estop_latched and (exc_type is not None or self._motors_enabled):
+            reason = f"exit_exception:{exc_type.__name__}" if exc_type is not None else "context_exit_disable_motors"
+            self.estop(reason)
         self.close()
 
     def poll(self, timeout_s: float = 0.01) -> int:
@@ -570,7 +639,12 @@ class A3HandTransportBridge:
             if fun == A3_FUN_HOST_INFO:
                 self.firmware = parse_host_info_reply(payload)
             elif fun == A3_FUN_HAND_TELEM:
-                self.latest_telem = parse_hand_telemetry(payload)
+                parsed_telem = parse_hand_telemetry(payload)
+                tick_ms = parsed_telem["tick_ms"]
+                if self._last_telem_tick_ms is None or tick_ms != self._last_telem_tick_ms:
+                    self._last_telem_tick_ms = tick_ms
+                    self.last_telem_monotonic = time.monotonic()
+                self.latest_telem = parsed_telem
             elif fun == A3_FUN_TOUCH_DATA:
                 parsed = parse_touch_data_payload(payload)
                 if parsed is not None:
@@ -578,20 +652,72 @@ class A3HandTransportBridge:
                     self.touch_slots[slot_i] = reading
         return len(frames)
 
-    def read_joint_state_sdk2_deg(self, *, timeout_s: float | None = None) -> tuple[np.ndarray, np.ndarray, list[TouchSlotReading]]:
-        """Read latest 20D joint angles (SDK 2.0.0 deg), 20D motor currents (A), and 6-slot tactile readings."""
+    def get_touch_slots(self) -> list[TouchSlotReading]:
+        """Return 6-slot tactile readings with host-side `zero_touch()` baseline subtracted (matching `A3HandApi::touch()`)."""
+        if not self._touch_zero_active:
+            return list(self.touch_slots)
+        adjusted: list[TouchSlotReading] = []
+        for i, sl in enumerate(self.touch_slots):
+            if not sl.valid or sl.vals is None:
+                adjusted.append(sl)
+                continue
+            arr = np.asarray(sl.vals, dtype=np.float64)
+            base = float(self.touch_zero_baseline_6[i])
+            sub = np.where(np.isfinite(arr), np.maximum(0.0, arr - base), np.nan)
+            adjusted.append(
+                TouchSlotReading(
+                    rows=sl.rows,
+                    cols=sl.cols,
+                    mode=sl.mode,
+                    valid=sl.valid,
+                    vals=sub,
+                    slot_index=sl.slot_index,
+                    combined_layout=sl.combined_layout,
+                )
+            )
+        return adjusted
+
+    def read_joint_state_sdk2_deg(
+        self,
+        *,
+        timeout_s: float | None = None,
+        max_stale_s: float | None = None,
+        require_online_motors: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, list[TouchSlotReading]]:
+        """Read fresh 20D joint angles (SDK 2.0.0 deg), 20D motor currents (A), and 6-slot tactile readings."""
         if not self.connected:
             raise A3TransportError("A3HandTransportBridge is not connected")
         wait_s = self.timeout_s if timeout_s is None else float(timeout_s)
+        stale_cap = self.max_telem_stale_s if max_stale_s is None else float(max_stale_s)
         deadline = time.monotonic() + wait_s
         while self.latest_telem is None and time.monotonic() < deadline:
             self.poll(timeout_s=0.01)
-        if self.latest_telem is None:
+        if self.latest_telem is None or self.last_telem_monotonic is None:
+            self.estop("hand_telemetry_timeout")
             raise A3TransportError("Timed out waiting for A3 FUN 0x02 hand telemetry")
+
+        age_s = time.monotonic() - self.last_telem_monotonic
+        if age_s > stale_cap:
+            self.estop(f"stale_hand_telemetry({age_s:.3f}s>{stale_cap:.3f}s)")
+            raise A3TransportError(f"Stale A3 hand telemetry: last fresh packet was {age_s:.3f} s ago (limit {stale_cap:.3f} s)")
 
         telem = self.latest_telem
         if len(telem["mit"]) != 2:
+            self.estop("missing_mit_telemetry")
             raise A3TransportError("A3 telemetry missing MIT channels (need 484-byte FUN 0x02 frame)")
+
+        if require_online_motors:
+            missing_self = self.required_self_mask & (~int(telem["online_mask"]))
+            if missing_self != 0:
+                self.estop(f"self_motors_offline(mask=0x{missing_self:05x})")
+                raise A3TransportError(f"Required A3 self motor(s) offline: missing mask 0x{missing_self:05x}")
+            for mit in telem["mit"]:
+                if not mit["online"] or not mit["valid"]:
+                    self.estop(f"mit_{mit['index']}_offline_or_invalid")
+                    raise A3TransportError(f"A3 MIT thumb motor {mit['index']} offline or invalid")
+                if int(mit["fault"]) != 0:
+                    self.estop(f"mit_{mit['index']}_fault(0x{int(mit['fault']):x})")
+                    raise A3TransportError(f"A3 MIT thumb motor {mit['index']} active fault: 0x{int(mit['fault']):x}")
 
         self_pos = np.array([m["pos_act"] for m in telem["self"]], dtype=np.float64)
         if self.overlay is not None:
@@ -614,8 +740,12 @@ class A3HandTransportBridge:
                 act20[i] = self_pos[dest]
                 curr20[i] = float(telem["self"][dest]["iq_amp"])
 
-        q20_deg = actuator_to_angles_deg_20(act20)
-        return q20_deg.astype(np.float64), curr20, list(self.touch_slots)
+        try:
+            q20_deg = actuator_to_angles_deg_20(act20, clamp_feedback_jitter=True)
+        except Exception as exc:
+            self.estop(f"invalid_hand_encoder_feedback:{exc}")
+            raise A3TransportError(f"Invalid A3 encoder feedback: {exc}") from exc
+        return q20_deg.astype(np.float64), curr20, self.get_touch_slots()
 
     def send_joint_angles_deg(self, q20_deg: np.ndarray) -> bytes:
         """Strictly validate SDK 2.0.0 limits and transmit one 108-byte FUN 0x20 command frame."""
@@ -638,26 +768,70 @@ class A3HandTransportBridge:
         wire = pack_hand_pos_batch(self_pos, mit_pos, seq=self.sequence)
         self._stream.write_all(wire)
         self.sequence = (self.sequence + 1) % 256
+        self._motors_enabled = True
         return wire
 
     def enable_all_self_motors(self) -> None:
         if self.estop_latched or not self.connected or self._stream is None:
             raise A3TransportError("Cannot enable motors when disconnected or E-stopped")
         self._stream.write_all(pack_self_power(None, True))
+        self._motors_enabled = True
 
-    def estop(self, reason: str = "manual_estop") -> None:
-        """Immediately broadcast FUN 0x21 driver-off to all self slots and latch software E-stop."""
+    def soft_power_off(self) -> None:
+        """Send SDK 2.0.0 FUN 0x2D soft-power-off to cut 12 V finger/MIT motor bus while keeping USB/ETH alive."""
+        if self._stream is not None:
+            self._stream.write_all(pack_aa55(A3_FUN_SOFT_POWER, bytes([A3_SOFT_POWER_OFF])))
+
+    def estop(self, reason: str = "manual_estop", *, cut_12v_soft_power: bool = False) -> None:
+        """Immediately halt A3.2 hand and latch E-stop.
+
+        SDK 2.0.0 wire stop sequence:
+          1. Broadcast FUN 0x21 driver-off (`bus=0xFF, node=0xFF, cmd=2, drv=3`) to all 18 self motors.
+          2. Send a zero-velocity / zero-current-feedforward hold frame (`FUN 0x20`, `mit_vel=0`,
+             `mit_iq=0`, holding last measured MIT output angles) because FUN 0x21 disables self motors
+             only (there is no separate per-MIT driver-off packet in the A3 protocol).
+          3. Optionally issue FUN 0x2D `kSoftPowerOff` when `cut_12v_soft_power=True` to de-energize the
+             entire 12 V finger + MIT load rail.
+        """
         if not self.estop_latched:
             self.estop_reason = str(reason)
         self.estop_latched = True
+        self._motors_enabled = False
         if self._stream is not None:
             try:
                 self._stream.write_all(pack_self_power(None, False))
             except Exception:
                 pass
+            # Zero MIT velocity & current feedforward at last measured position (never inject 0 deg jump!)
+            try:
+                if self.latest_telem is not None and len(self.latest_telem.get("mit", [])) == 2:
+                    self_hold = np.array([float(m["pos_act"]) for m in self.latest_telem["self"]], dtype=np.float64)
+                    mit_hold = np.array([float(m["pos_out_deg"]) for m in self.latest_telem["mit"]], dtype=np.float64)
+                    if np.isfinite(self_hold).all() and np.isfinite(mit_hold).all():
+                        self._stream.write_all(
+                            pack_hand_pos_batch(
+                                self_hold,
+                                mit_hold,
+                                seq=self.sequence,
+                                mit_vel_out_rpm_2=np.zeros(2, dtype=np.float64),
+                                mit_iq_a_2=np.zeros(2, dtype=np.float64),
+                            )
+                        )
+                        self.sequence = (self.sequence + 1) % 256
+            except Exception:
+                pass
+            if cut_12v_soft_power:
+                try:
+                    self.soft_power_off()
+                except Exception:
+                    pass
 
     def zero_touch(self, *, window_s: float = 3.0) -> np.ndarray:
-        """Host-side 3.0 s max-baseline tactile calibration (`A3HandApi::zeroTouch()` equivalent)."""
+        """Host-side 3.0 s max-baseline tactile calibration (`A3HandApi::zeroTouch()` equivalent).
+
+        Records raw per-slot max baseline across `window_s`; subsequent `get_touch_slots()` /
+        `read_joint_state_sdk2_deg()` calls automatically subtract this baseline and clamp `< 0 -> 0.0`.
+        """
         if not self.connected:
             raise A3TransportError("A3HandTransportBridge is not connected")
         acc = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
@@ -675,4 +849,72 @@ class A3HandTransportBridge:
         if not seen_any:
             raise A3TransportError("zero_touch() collected no valid FUN 0x04 tactile frames in calibration window")
         self.touch_zero_baseline_6 = acc.copy()
+        self._touch_zero_active = True
         return acc
+
+    def zero_touch_baseline_normalized(self, config: Any) -> np.ndarray:
+        """Return `touch_zero_baseline_6` scaled into post-full-scale normalized units for `decode_sdk2_touch_slots`."""
+        scales = np.ones(TOUCH_SLOT_COUNT, dtype=np.float64)
+        for i, sl in enumerate(self.touch_slots):
+            if sl.mode == TOUCH_MODE_ADC:
+                scales[i] = float(config.adc_full_scale)
+            elif sl.mode == TOUCH_MODE_FORCE:
+                scales[i] = float(config.force_full_scale)
+            else:
+                scales[i] = float(config.combined_full_scale)
+        return self.touch_zero_baseline_6 / scales
+
+
+def open_hand_and_verify(
+    hand_transport: Any,
+    q_open_deg: np.ndarray,
+    *,
+    dt: float = 0.02,
+    ramp_s: float = 0.40,
+    tol_deg: float = 5.0,
+    timeout_s: float = 2.0,
+    sleep_fn: Any = time.sleep,
+) -> np.ndarray:
+    """Smoothly ramp the A3.2 hand to `q_open_deg` and verify fresh encoders reached within `tol_deg`.
+
+    Raises `A3TransportError` (and latches `hand_transport.estop`) if encoders fail to verify open
+    within `timeout_s`, preventing any arm motion with jammed or closed fingers!
+    """
+    target_deg = np.asarray(q_open_deg, dtype=np.float64).reshape(20)
+    if not np.isfinite(target_deg).all():
+        raise A3TransportError("Non-finite q_open_deg passed to open_hand_and_verify")
+
+    hand_transport.poll(timeout_s=0.005)
+    q_start_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
+    if float(np.max(np.abs(q_start_deg - target_deg))) <= float(tol_deg):
+        hand_transport.send_joint_angles_deg(target_deg)
+        return q_start_deg
+
+    ramp_steps = max(1, int(round(max(0.0, float(ramp_s)) / float(dt))))
+    max_steps = max(ramp_steps + 5, int(math.ceil(max(float(timeout_s), float(ramp_s) + float(dt)) / float(dt))))
+    next_tick = time.monotonic()
+
+    for step_i in range(max_steps):
+        frac = min(1.0, (step_i + 1) / float(ramp_steps))
+        alpha = 0.5 - 0.5 * math.cos(math.pi * frac)
+        q_cmd = (1.0 - alpha) * q_start_deg + alpha * target_deg
+        hand_transport.send_joint_angles_deg(q_cmd)
+
+        next_tick += float(dt)
+        rem = next_tick - time.monotonic()
+        if rem > 0.0:
+            sleep_fn(rem)
+        else:
+            next_tick = time.monotonic()
+
+        hand_transport.poll(timeout_s=0.005)
+        q_meas_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
+        if step_i + 1 >= ramp_steps and float(np.max(np.abs(q_meas_deg - target_deg))) <= float(tol_deg):
+            return q_meas_deg
+
+    err_deg = float(np.max(np.abs(q_meas_deg - target_deg)))
+    hand_transport.estop(f"hand_open_verification_timeout(err={err_deg:.2f}deg>{tol_deg:.2f}deg)")
+    raise A3TransportError(
+        f"Hand failed encoder-verified open check within {timeout_s:.2f} s "
+        f"(max residual {err_deg:.2f} deg > tol {tol_deg:.2f} deg); arm motion aborted."
+    )

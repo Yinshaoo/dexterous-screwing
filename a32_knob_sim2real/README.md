@@ -46,16 +46,35 @@ Evaluated strictly through the exported zero-dependency `Sim2RealKnobController`
 
 ---
 
-## Real-Hardware Quick Start (50 Hz Pure NumPy)
+## Real-Hardware Quick Start (50 Hz Pure NumPy + Tianji MARVIN M6-S)
 
-Download `a32_knob_sim2real_deploy_bundle_v0.4.0.tar.gz` (`901 KB`) from the GitHub Release and verify offline first:
+For full **Tianji MARVIN M6-S + A3.2_v1.2 (`SDK 2.0.0`)** wiring, flange-to-palm calibration, orientation alignment, and the physical-site Go/No-Go checklist, see **[`docs/tianji-real-hardware-deploy.md`](../docs/tianji-real-hardware-deploy.md)**.
+
+Verify any certified `A3.2_v1.2` dual-hand bundle offline (pure CPU, zero hardware, zero GPU):
 
 ```bash
-tar -xzf a32_knob_sim2real_deploy_bundle_v0.4.0.tar.gz
-python3 -m a32_knob_sim2real.deploy_example \
-  --bundle ./final_deploy_bundle \
-  --dry-run --seconds 10.0
+# Pure-CPU preflight (bundle integrity, zero-leakage/parity, flange<->palm SE(3) & SDK 2.0.0 dry-run)
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle /path/to/dual_deploy_bundle \
+  --hand-side left \
+  --task single_screw \
+  --run-dry-run
+
+# Direct single-knob SDK 2.0.0 dry-run
+python3 -m a32_knob_sim2real.deploy_real_hand \
+  --bundle /path/to/dual_deploy_bundle \
+  --hand-side left \
+  --dry-run --seconds 6.0
+
+# 27-DoF Tianji M6-S + A3.2_v1.2 closed-loop CPU simulation demo & 1.0x video renderer
+python3 -m a32_knob_sim2real.run_tianji_demos \
+  --mode single --hand-side left --obs-modality no_tactile \
+  --bundle /path/to/dual_deploy_bundle --out-dir /tmp/tianji_single_left
+python3 -m a32_knob_sim2real.render_tianji_demo_video \
+  --trace-dir /tmp/tianji_single_left --out-mp4 /tmp/tianji_single_left.mp4
 ```
+
+Legacy `v0.4.0` (`tsensei_v3_2_20d_1204`) bundles can still be checked with `python3 -m a32_knob_sim2real.deploy_example --bundle ./final_deploy_bundle --dry-run --seconds 10.0`.
 
 ### Physical Mounting & Controller Checklist Before Running on Real A3.2 Hand
 1. **Joint order & SDK `2.0.0` units/limits**: Verify all 20 channels match `A32_JOINT_ORDER` (`a3::Joint` 0..19) in `deploy_real_hand.py` (`thumb[0..3], index[4..7], middle[8..11], ring[12..15], little[16..19]`, signs matching `A3.2_v1.2` / `tsensei_v3_2_20d_1204` URDF). For **A3 C++ Control SDK `2.0.0`** (`A3HandApi::setJointAnglesDeg`), use `ctrl.step_sdk2_deg(q_meas_deg, qd_meas_deg_s)` which outputs float32 degrees clamped safely inside SDK `2.0.0` rotary limits (`ThumbRoll ≤ 119.75°`, `ThumbFlex ≤ 99.69°`, 4-finger yaw `±20.0°`); legacy radian callers may still use `ctrl.step(q_meas_rad, qd_meas_rad_s)`.

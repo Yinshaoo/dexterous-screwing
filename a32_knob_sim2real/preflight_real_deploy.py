@@ -48,6 +48,7 @@ from a32_knob_sim2real.tianji_arm import (
     get_flange_from_palm_transform,
     palm_pose_to_flange_pose,
     probe_tianji_sdk_environment,
+    require_bundle_hand_pose,
     rotation_error_deg,
     se3_to_xyz_rpy,
 )
@@ -150,53 +151,69 @@ def run_preflight_checks(
 
     # 3. Optional A3.2 hardware config overlay check
     if hand_hardware_config is not None:
-        overlay = load_hardware_channel_overlay(hand_hardware_config)
-        report["checks"]["hand_hardware_config"] = {
-            "path": str(Path(hand_hardware_config).resolve()),
-            "hand_side": overlay.hand_side,
-            "calibration_confirmed": overlay.calibration_confirmed,
-            "matches_bundle_side": overlay.hand_side == hand_side,
-        }
-        if overlay.hand_side != hand_side:
-            report["blocking_issues"].append(
-                f"a32_hardware.json side {overlay.hand_side!r} != requested hand_side {hand_side!r}"
-            )
+        try:
+            overlay = load_hardware_channel_overlay(hand_hardware_config, allow_unconfirmed_overlay=False)
+            report["checks"]["hand_hardware_config"] = {
+                "path": str(Path(hand_hardware_config).resolve()),
+                "hand_side": overlay.hand_side,
+                "calibration_confirmed": overlay.calibration_confirmed,
+                "matches_bundle_side": overlay.hand_side == hand_side,
+            }
+            if overlay.hand_side != hand_side:
+                report["blocking_issues"].append(
+                    f"a32_hardware.json side {overlay.hand_side!r} != requested hand_side {hand_side!r}"
+                )
+        except Exception as exc:
+            report["checks"]["hand_hardware_config"] = {
+                "path": str(Path(hand_hardware_config).resolve()),
+                "passed": False,
+                "error": str(exc),
+            }
+            report["blocking_issues"].append(f"Invalid/unconfirmed a32_hardware.json overlay: {exc}")
 
-    # 4. Flange <-> A3.2_v1.2 palm_link SE(3) round-trip & orientation preview
+    # 4. Flange <-> A3.2_v1.2 palm_link SE(3) round-trip & orientation preview (fail closed if pose missing!)
     T_fp = get_flange_from_palm_transform(hand_side, hand_model=ctrl_check.hand_model)
-    nom_pos = cfg.get("hand_position_in_knob_frame_m", [0.0, 0.0, 0.12])
-    nom_quat = cfg.get("hand_quaternion_wxyz", [1.0, 0.0, 0.0, 0.0])
-    T_palm = compute_board_hole_palm_se3(
-        board_origin_xyz_m=board_origin_xyz_m,
-        board_rpy_deg=board_rpy_deg,
-        hole_xy_m=(0.0, 0.0),
-        z_lift_m=0.0,
-        nominal_palm_in_knob_xyz_m=nom_pos,
-        nominal_palm_quat_wxyz=nom_quat,
-        orient_rpy_deg=orient_rpy_deg,
-    )
-    T_flange = palm_pose_to_flange_pose(T_palm, hand_side, hand_model=ctrl_check.hand_model)
-    T_palm_rt = flange_pose_to_palm_pose(T_flange, hand_side, hand_model=ctrl_check.hand_model)
-    rt_pos_err_m = float(np.linalg.norm(T_palm_rt[:3, 3] - T_palm[:3, 3]))
-    rt_rot_err_deg = rotation_error_deg(T_palm_rt[:3, :3], T_palm[:3, :3])
-    fp_xyz, fp_rpy = se3_to_xyz_rpy(T_fp)
-    fl_xyz, fl_rpy = se3_to_xyz_rpy(T_flange)
-    pl_xyz, pl_rpy = se3_to_xyz_rpy(T_palm)
-    transform_ok = rt_pos_err_m < 1e-12 and rt_rot_err_deg < 1e-9
-    report["checks"]["flange_to_palm_transform"] = {
-        "T_flange_from_palm_xyz_mm": np.round(fp_xyz * 1000.0, 4).tolist(),
-        "T_flange_from_palm_rpy_deg": np.round(np.rad2deg(fp_rpy), 4).tolist(),
-        "preview_palm_xyz_m": np.round(pl_xyz, 5).tolist(),
-        "preview_palm_rpy_deg": np.round(np.rad2deg(pl_rpy), 3).tolist(),
-        "preview_flange_xyz_m": np.round(fl_xyz, 5).tolist(),
-        "preview_flange_rpy_deg": np.round(np.rad2deg(fl_rpy), 3).tolist(),
-        "roundtrip_pos_err_m": rt_pos_err_m,
-        "roundtrip_rot_err_deg": rt_rot_err_deg,
-        "passed": transform_ok,
-        "provenance": MOUNT_CALIBRATION_PROVENANCE[hand_side],
-    }
-    if not transform_ok:
-        report["blocking_issues"].append("Flange <-> palm SE(3) round-trip precision check failed")
+    try:
+        nom_pos, nom_quat = require_bundle_hand_pose(cfg, context="preflight")
+    except ValueError as exc:
+        report["checks"]["flange_to_palm_transform"] = {
+            "passed": False,
+            "error": str(exc),
+            "provenance": MOUNT_CALIBRATION_PROVENANCE[hand_side],
+        }
+        report["blocking_issues"].append(str(exc))
+    else:
+        T_palm = compute_board_hole_palm_se3(
+            board_origin_xyz_m=board_origin_xyz_m,
+            board_rpy_deg=board_rpy_deg,
+            hole_xy_m=(0.0, 0.0),
+            z_lift_m=0.0,
+            nominal_palm_in_knob_xyz_m=nom_pos,
+            nominal_palm_quat_wxyz=nom_quat,
+            orient_rpy_deg=orient_rpy_deg,
+        )
+        T_flange = palm_pose_to_flange_pose(T_palm, hand_side, hand_model=ctrl_check.hand_model)
+        T_palm_rt = flange_pose_to_palm_pose(T_flange, hand_side, hand_model=ctrl_check.hand_model)
+        rt_pos_err_m = float(np.linalg.norm(T_palm_rt[:3, 3] - T_palm[:3, 3]))
+        rt_rot_err_deg = rotation_error_deg(T_palm_rt[:3, :3], T_palm[:3, :3])
+        fp_xyz, fp_rpy = se3_to_xyz_rpy(T_fp)
+        fl_xyz, fl_rpy = se3_to_xyz_rpy(T_flange)
+        pl_xyz, pl_rpy = se3_to_xyz_rpy(T_palm)
+        transform_ok = rt_pos_err_m < 1e-12 and rt_rot_err_deg < 1e-9
+        report["checks"]["flange_to_palm_transform"] = {
+            "T_flange_from_palm_xyz_mm": np.round(fp_xyz * 1000.0, 4).tolist(),
+            "T_flange_from_palm_rpy_deg": np.round(np.rad2deg(fp_rpy), 4).tolist(),
+            "preview_palm_xyz_m": np.round(pl_xyz, 5).tolist(),
+            "preview_palm_rpy_deg": np.round(np.rad2deg(pl_rpy), 3).tolist(),
+            "preview_flange_xyz_m": np.round(fl_xyz, 5).tolist(),
+            "preview_flange_rpy_deg": np.round(np.rad2deg(fl_rpy), 3).tolist(),
+            "roundtrip_pos_err_m": rt_pos_err_m,
+            "roundtrip_rot_err_deg": rt_rot_err_deg,
+            "passed": transform_ok,
+            "provenance": MOUNT_CALIBRATION_PROVENANCE[hand_side],
+        }
+        if not transform_ok:
+            report["blocking_issues"].append("Flange <-> palm SE(3) round-trip precision check failed")
 
     # 5. Optional offline dry-run rollout check
     if run_dry_run:

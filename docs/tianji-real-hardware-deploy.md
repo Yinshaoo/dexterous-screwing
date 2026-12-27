@@ -13,9 +13,10 @@ This guide documents the end-to-end real-hardware integration, physical mounting
   - `ccs_m6_40.MvKDCfg` enforces joint limits `J1 ±170°`, `J2 ±120°`, `J3 ±170°`, `J4 [-145°, +60°]`, `J5 ±170°`, `J6 ±60°`, `J7 ±90°` and Pilot-CCS **J6–J7 wrist coupling** (`|J7| <= 110.5° - 1.025 * |J6|`).
 - **A3.2 Hand SDK 2.0.0 Wire Bridge** ([`a32_knob_sim2real/hand_transport.py`](../a32_knob_sim2real/hand_transport.py)):
   - Pure-Python `AA 55` + CRC-16 Modbus transport over USB CDC (`/dev/ttyACM*`, 115200 baud, H7 VID:PID `0483:5740`) or Ethernet TCP (`port 5001`, `TCP_NODELAY`).
-  - Mandatory FUN `0x01` (`kFunHostInfo`) handshake requiring `proto_major == 1` and `app_major == 1` (rejects legacy H723 firmware) and checking H7 Flash `hand_side` (`1=right`, `2=left`) against the loaded bundle (fails closed on chirality mismatch).
-  - Enforces strict SDK 2.0.0 rotary caps (`ThumbRoll [0, 119.75°]`, `ThumbFlex [0, 99.69°]`, 4-finger yaw `±20.0°`) before packing FUN `0x20` (`kFunHandPosBatch`).
-  - Decodes canonical `kFunTouchData (0x04)` (`Single` `0x20/0x21/0x22` & `Multi` `0x25`, mapping `0xFFFF -> NaN`) into 6-slot `TouchSlotReading`s for `with_tactile` policies; strictly separated from motor IQ feedforward (`setTouchIqFeed` / CAN `0x212`).
+  - Mandatory FUN `0x01` (`kFunHostInfo`) handshake requiring `proto_major == 1` and `app_major == 1` (rejects legacy H723 firmware) and checking H7 Flash `hand_side` (`1=right`, `2=left`) against the loaded bundle (fails closed on chirality mismatch, `"unknown"`, or `"unset"` unless explicit `--allow-unset-hand-side` is passed).
+  - Enforces strict SDK 2.0.0 rotary caps (`ThumbRoll [0, 119.75°]`, `ThumbFlex [0, 99.69°]`, 4-finger yaw `±20.0°`) before packing FUN `0x20` (`kFunHandPosBatch`), validates `a32_hardware.json` `calibration_confirmed=true` (fail-closed unless `--allow-unconfirmed-overlay`), and monitors telemetry staleness + self/MIT motor online & fault flags.
+  - Hardware E-stop (`estop()`, also triggered automatically on `SIGINT`/`SIGTERM`, exception, or context exit with live motors) broadcasts `FUN 0x21` driver-off for all 18 self motors, commands zero-vel/zero-iq hold at current MIT thumb angles (SDK 2.0.0 exposes no separate MIT driver-off frame; optional `FUN 0x2D` 12 V soft-power cut is available), and commands MARVIN idle (`state=0`).
+  - Decodes canonical `kFunTouchData (0x04)` (`Single` `0x20/0x21/0x22` with full 6-byte `<Hhh` combined Fn/Fx/Fy resultant & `Multi` `0x25`, mapping `0xFFFF -> NaN`) with host-side `zero_touch()` baseline subtraction into 6-slot `TouchSlotReading`s for `with_tactile` policies; strictly separated from motor IQ feedforward (`setTouchIqFeed` / CAN `0x212`).
 
 ---
 
@@ -110,11 +111,12 @@ python3 -m a32_multi_knob.deploy_real_multi_screw \
 
 Before energizing motors on the physical robot PC, verify EVERY item below:
 1. **Linux x86-64 Host & Permissions**: Confirm `uname -m == x86_64`, user is in `dialout` group (`sudo usermod -aG dialout "$USER"` + relogin) for `/dev/ttyACM*`, and network ping/TCP port `5001` (hand) + MARVIN controller IP are reachable.
-2. **Physical E-Stop in Hand**: Hardware MARVIN E-stop button and A3.2 24 V supply kill switch within immediate operator reach; test software E-stop (`FUN 0x21` broadcast off + MARVIN `state=0`) before moving near the board.
-3. **Flange ↔ `A3.2_v1.2` Physical Measurement**: Measure actual flange clocking and Z-height (`~22.1 mm` adapter thickness) with `--align-only` at `+45 mm` air clearance above a dummy knob before lowering to `z = 0`.
-4. **3-Point Birch Board Calibration**: Teach the actual tabletop `(board_origin_xyz, board_rpy_deg)` using at least 3 corner holes (`(0,0)`, `(3,0)`, `(0,4)`) rather than assuming ideal `[0.58, 0, 0]`.
-5. **A3.2 Firmware & Slot Map**: Verify FUN `0x01` reports `proto_major=1, app_major=1`, confirm H7 `hand_side` matches bundle, and check whether your hand requires the `a32_hardware.json` feedback-sign / swing-offset overlay or native SDK 2.0.0 stroke mapping.
-6. **Right Hand & Right Arm Caveats (NO-GO Until Physically Verified)**:
+2. **Physical E-Stop in Hand**: Hardware MARVIN E-stop button and A3.2 24 V supply kill switch within immediate operator reach; test software E-stop (`FUN 0x21` broadcast off + MIT zero-vel/iq hold + MARVIN `state=0`) and `Ctrl+C` (`SIGINT`) / `SIGTERM` before moving near the board.
+3. **Encoder-Verified Open Interlock & FK-Anchored Transit**: Live CLIs enable self motors (`FUN 0x21` mode=1), smoothly ramp fingers open and verify fresh encoder residuals (`open_hand_and_verify`) BEFORE any wrist alignment or retraction, pre-validate full joint trajectories & IK branch continuity, and discretize multi-hole glides into `<= 25 mm` Cartesian Z-clearance waypoints anchored to measured FK.
+4. **Flange ↔ `A3.2_v1.2` Physical Measurement**: Measure actual flange clocking and Z-height (`~22.1 mm` adapter thickness) with `--align-only` at `+45 mm` air clearance above a dummy knob before lowering to `z = 0`.
+5. **3-Point Birch Board Calibration**: Teach the actual tabletop `(board_origin_xyz, board_rpy_deg)` using at least 3 corner holes (`(0,0)`, `(3,0)`, `(0,4)`) rather than assuming ideal `[0.58, 0, 0]`.
+6. **A3.2 Firmware & Slot Map**: Verify FUN `0x01` reports `proto_major=1, app_major=1`, confirm H7 `hand_side` matches bundle (never rely on `--allow-unset-hand-side` without checking Flash), and confirm `calibration_confirmed=true` if passing `a32_hardware.json`.
+7. **Right Hand & Right Arm Caveats (NO-GO Until Physically Verified)**:
    - Upstream `AGIMani/a3.2-tianji-arm-hand-control` only field-tested **Arm A (left arm)** and **left hand**.
    - Right-arm adapter transform is a simulation mirror; right-hand SDK 2.0.0 linear linkage uses left-hand parameters. Verify right-hand slot/linkage calibration and Arm B FK/IK in free air before touching any board.
-7. **Tactile Calibration (`with_tactile` only)**: Start real-robot commissioning with **`no_tactile` (197D pure proprioception)** first! Only switch to `with_tactile` after confirming physical `kFunTouchData (0x04)` skin arrays are installed, calibrated per-slot in Newtons, and zeroed via 3.0 s `zeroTouch()` baseline subtraction.
+8. **Tactile Calibration (`with_tactile` only)**: Start real-robot commissioning with **`no_tactile` (197D pure proprioception)** first! Only switch to `with_tactile` after confirming physical `kFunTouchData (0x04)` skin arrays are installed, calibrated per-slot in Newtons, and zeroed via 3.0 s `zeroTouch()` baseline subtraction.

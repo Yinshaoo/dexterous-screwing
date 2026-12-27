@@ -34,6 +34,8 @@ import json
 import math
 from pathlib import Path
 import shutil
+import signal
+import threading
 import time
 from typing import Any, Callable
 
@@ -1374,25 +1376,55 @@ def _parse_vec3_cli(text: str) -> tuple[float, float, float]:
     return (parts[0], parts[1], parts[2])
 
 
+def _install_sigterm_guard() -> tuple[bool, Any]:
+    """Install a SIGTERM -> KeyboardInterrupt handler on the main thread; return `(installed, prev)`."""
+    if threading.current_thread() is not threading.main_thread():
+        return False, None
+    prev = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt(f"Received signal {signum} (SIGTERM)")
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    return True, prev
+
+
 def run_multi_screw_live_session(
     ctrl: RealMultiScrewController,
     *,
     hand_transport: Any,
     max_total_ticks: int | None = None,
     retract_on_complete: bool = True,
+    open_verify_tol_deg: float = 5.0,
+    open_verify_timeout_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Execute a live sequential multi-screw rollout driving real A3.2 hand + real arm backend."""
+    from a32_knob_sim2real.hand_transport import open_hand_and_verify
+
     if ctrl.dry_run:
         raise SafetyAbortError("run_multi_screw_live_session requires a live controller (dry_run=False)")
-    q_init_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
-    ctrl.reset(sdk2_deg_to_rad(q_init_deg))
     n_wp = len(ctrl.waypoints)
     tick_cap = max_total_ticks if max_total_ticks is not None else max(3000, n_wp * (ctrl.max_screw_steps + 200))
     ticks = 0
     is_tactile = ctrl.obs_modality == MODALITY_WITH_TACTILE
+    q_open_deg = rad_to_sdk2_deg(ctrl.q_start20, strict=True)
 
+    sigterm_installed, prev_sigterm = _install_sigterm_guard()
     try:
+        # Step 1: Smoothly open hand & verify encoders BEFORE any initial arm motion
+        open_hand_and_verify(
+            hand_transport,
+            q_open_deg,
+            dt=ctrl.dt,
+            tol_deg=open_verify_tol_deg,
+            timeout_s=open_verify_timeout_s,
+            sleep_fn=sleep_fn,
+        )
+        q_init_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
+        ctrl.reset(sdk2_deg_to_rad(q_init_deg))
+
+        next_tick = time.monotonic()
         while ctrl.state != SequentialState.COMPLETE and ticks < tick_cap:
             hand_transport.poll(timeout_s=0.005)
             q_meas_deg, curr_a, slots = hand_transport.read_joint_state_sdk2_deg()
@@ -1409,20 +1441,43 @@ def run_multi_screw_live_session(
                 if hasattr(ctrl.arm, "trigger_estop"):
                     ctrl.arm.trigger_estop(ctrl.estop_reason)
                 raise SafetyAbortError(f"Multi-screw E-STOP latched: {ctrl.estop_reason}")
-            sleep_fn(ctrl.dt)
+            next_tick += ctrl.dt
+            rem = next_tick - time.monotonic()
+            if rem > 0.0:
+                sleep_fn(rem)
+
+        if ctrl.state != SequentialState.COMPLETE:
+            raise SafetyAbortError(
+                f"Multi-screw tick cap ({tick_cap}) reached before COMPLETE (final_state={ctrl.state.value}); "
+                "refusing blind arm retract while fingers may still engage knob!"
+            )
+
         if retract_on_complete and hasattr(ctrl.arm, "retract_safe"):
+            # Verify hand encoders are open before final arm retraction
+            open_hand_and_verify(
+                hand_transport,
+                q_open_deg,
+                dt=ctrl.dt,
+                tol_deg=open_verify_tol_deg,
+                timeout_s=open_verify_timeout_s,
+                sleep_fn=sleep_fn,
+            )
             ctrl.arm.retract_safe(lift_z_m=0.045, hand_verified_open=True)
-    except Exception as exc:
+    except BaseException as exc:
+        reason = f"{type(exc).__name__}: {exc}"
         try:
-            hand_transport.estop(str(exc))
+            hand_transport.estop(reason)
         except Exception:
             pass
         if hasattr(ctrl.arm, "trigger_estop"):
             try:
-                ctrl.arm.trigger_estop(str(exc))
+                ctrl.arm.trigger_estop(reason)
             except Exception:
                 pass
         raise
+    finally:
+        if sigterm_installed:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     return {
         "mode": "live_multi_screw",
@@ -1461,6 +1516,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--hand-tcp-host", type=str, default=None, help="A3.2 hand Ethernet TCP host.")
     p.add_argument("--hand-tcp-port", type=int, default=5001)
     p.add_argument("--hand-hardware-config", type=Path, default=None, help="Optional a32_hardware.json overlay.")
+    p.add_argument("--allow-unconfirmed-overlay", action="store_true", help="Explicit opt-in for unconfirmed a32_hardware.json overlay.")
+    p.add_argument("--allow-unset-hand-side", action="store_true", help="Explicit opt-in if H7 Flash hand_side is unset (0).")
     p.add_argument("--confirm-hardware", action="store_true", help="Mandatory safety gate for --live mode.")
     p.add_argument("--ack-right-hand-linkage", action="store_true", help="Acknowledge SDK 2.0.0 right-hand linear linkage caveat.")
     p.add_argument("--confirm-right-arm-unverified", action="store_true", help="Acknowledge unverified Tianji Arm B right-arm control.")
@@ -1523,9 +1580,14 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("BLOCKED: --live multi-screw execution requires --arm-backend tianji (zero silent mock fallback).")
     if args.hand_transport == "none":
         raise SystemExit("BLOCKED: --live multi-screw execution requires --hand-transport usb or --hand-transport tcp.")
+    n_sc = int(args.n_screws)
+    if not (1 <= n_sc <= len(ALL_20_SCREW_CELLS)):
+        raise SystemExit(
+            f"BLOCKED: --n-screws must be in [1, {len(ALL_20_SCREW_CELLS)}], got {n_sc}."
+        )
 
     from a32_knob_sim2real.hand_transport import A3HandTransportBridge
-    from a32_knob_sim2real.tianji_arm import TianjiMarvinArmAdapter
+    from a32_knob_sim2real.tianji_arm import TianjiMarvinArmAdapter, require_bundle_hand_pose
 
     target = resolve_multi_screw_bundle_dir(
         args.bundle,
@@ -1534,7 +1596,7 @@ def main(argv: list[str] | None = None) -> None:
         require_hardware_calibrated=(args.obs_modality == MODALITY_WITH_TACTILE and not args.allow_uncalibrated_tactile),
     )
     cfg = json.loads((target / "deploy_config.json").read_text())
-    n_sc = int(args.n_screws)
+    nom_pos, nom_quat = require_bundle_hand_pose(cfg, context="deploy_real_multi_screw CLI")
     cells = DEFAULT_4_SCREW_CELLS[:n_sc] if n_sc <= len(DEFAULT_4_SCREW_CELLS) else ALL_20_SCREW_CELLS[:n_sc]
     waypoints = build_board_waypoints(cells)
 
@@ -1545,8 +1607,8 @@ def main(argv: list[str] | None = None) -> None:
         sdk_root=args.tianji_sdk_root,
         board_origin_xyz_m=args.board_origin_xyz,
         board_rpy_deg=args.board_rpy_deg,
-        nominal_palm_in_knob_xyz_m=cfg.get("hand_position_in_knob_frame_m", [0.0, 0.0, 0.12]),
-        nominal_palm_quat_wxyz=cfg.get("hand_quaternion_wxyz", [1.0, 0.0, 0.0, 0.0]),
+        nominal_palm_in_knob_xyz_m=nom_pos,
+        nominal_palm_quat_wxyz=nom_quat,
         orient_rpy_deg=args.orient_rpy_deg,
         vel_ratio=args.arm_vel_ratio,
         acc_ratio=args.arm_acc_ratio,
@@ -1559,6 +1621,8 @@ def main(argv: list[str] | None = None) -> None:
         tcp_host=args.hand_tcp_host if args.hand_transport == "tcp" else None,
         tcp_port=args.hand_tcp_port,
         hardware_config_path=args.hand_hardware_config,
+        allow_unconfirmed_overlay=args.allow_unconfirmed_overlay,
+        allow_unset_hand_side=args.allow_unset_hand_side,
         acknowledge_right_hand_linkage=args.ack_right_hand_linkage,
     )
 
@@ -1578,8 +1642,14 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     with hand_bridge, arm:
-        arm.enter_position_mode()
-        res = run_multi_screw_live_session(ctrl, hand_transport=hand_bridge)
+        try:
+            hand_bridge.enable_all_self_motors()
+            arm.enter_position_mode()
+            res = run_multi_screw_live_session(ctrl, hand_transport=hand_bridge)
+        except BaseException as exc:
+            hand_bridge.estop(f"cli_abort:{type(exc).__name__}:{exc}")
+            arm.trigger_estop(f"cli_abort:{type(exc).__name__}:{exc}")
+            raise
     print(json.dumps(res, indent=2))
 
 

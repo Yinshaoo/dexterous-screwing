@@ -12,7 +12,7 @@
 
 *Pure finger-contact manipulation — zero tool/knob actuators, zero external torque injection, zero weld constraints, and strictly `0.0°` wrist yaw.*
 
-[Watch Full-HD 1.0x MP4 & Deploy Bundle (`v0.4.0`)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.4.0) · [Sim-to-Real Deploy Guide](a32_knob_sim2real/README.md) · [Benchmark Summary](#benchmark-summary) · [Quick Start](#quick-start) · [Repo Map](docs/repo-map.md) · [Dev Workflow](docs/development-workflow.md)
+[Watch Full-HD 1.0x MP4 & Deploy Bundle (`v0.4.0`)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.4.0) · [Sim-to-Real Deploy Guide](a32_knob_sim2real/README.md) · [Tianji MARVIN Real-Hardware Guide](docs/tianji-real-hardware-deploy.md) · [Benchmark Summary](#benchmark-summary) · [Quick Start](#quick-start) · [Repo Map](docs/repo-map.md) · [Dev Workflow](docs/development-workflow.md)
 
 </div>
 
@@ -135,18 +135,20 @@ flowchart LR
 
 ```text
 dexterous-screwing/
-├── a32_knob_sim2real/      # Hardware-ready fixed-wrist pure-proprioception <=4N single-knob Asymmetric PPO + zero-dep NumPy SDK
-├── a32_multi_knob/         # 4x5 (20-knob) 3-finger cooperative residual PPO, all-20 sequential demo & streaming renderer
+├── a32_knob_sim2real/      # Hardware-ready fixed-wrist <=4N single-knob PPO, A3.2 SDK 2.0.0 bridge, Tianji MARVIN arm adapter & 27-DoF demos
+├── a32_multi_knob/         # 4x5 (20-knob) 3-finger cooperative residual PPO, all-20 sequential demo, live Tianji deployer & renderer
 ├── a32_knob_board/         # Single 25 mm 6-lobe star knob high-speed 12D PPO & dual-view renderer
 ├── a32_ph2_screwdriver/    # Free 6-DoF PH2 screwdriver 55-cycle reference, 132D residual PPO & comparison renderer
-├── docs/                   # Experiment reports, repo-map, dev workflow & compact README preview media
+├── docs/                   # Experiment reports, real-hardware deploy guide, repo-map, dev workflow & preview media
+│   ├── tianji-real-hardware-deploy.md  # Tianji MARVIN M6-S + A3.2_v1.2 (SDK 2.0.0) wiring, preflight & go/no-go guide
 │   ├── repo-map.md         # Single-page index of packages, entrypoints & platform dependency pin
 │   ├── development-workflow.md  # Context management, artifact hygiene & dual-track async review rules
 │   └── media/              # Auto-playing inline GIF teasers & final-state showcase image
 ├── scripts/
 │   └── repo_guard.py       # Public-safe hygiene check (secrets, forbidden files, links & syntax)
 ├── tests/
-│   └── test_v12_sdk200_dual_hand.py  # CPU tests for A3.2_v1.2 symmetry, SDK 2.0.0 & chirality guard
+│   ├── test_v12_sdk200_dual_hand.py  # CPU tests for A3.2_v1.2 symmetry, SDK 2.0.0 & chirality guard
+│   └── test_tianji_arm_adapter.py    # CPU tests for Tianji MARVIN adapter, A3.2 wire bridge & real deployers
 ├── pyproject.toml
 └── README.md
 ```
@@ -161,8 +163,14 @@ Physics workers run in an isolated **Python 3.12 + Newton 1.9 + MuJoCo 4.1** env
 ### Running Any Demo Pipeline (via Slurm)
 
 ```bash
-# 0. Sim-to-Real Fixed-Wrist Pure-Proprioception <=4N Single Knob (real-hand SDK dry-run or full Slurm pipeline)
-python -m a32_knob_sim2real.deploy_example --bundle /path/to/final_deploy_bundle --dry-run --seconds 10.0
+# 0. Tianji MARVIN M6-S + A3.2_v1.2 (SDK 2.0.0) Pure-CPU Preflight, Dry-Run & 27-DoF Simulation Demos
+#    See docs/tianji-real-hardware-deploy.md for live hardware setup & physical-site Go/No-Go checklist.
+python3 -m a32_knob_sim2real.preflight_real_deploy --bundle /path/to/dual_deploy_bundle --hand-side left --task single_screw --run-dry-run
+python3 -m a32_knob_sim2real.deploy_real_hand --bundle /path/to/dual_deploy_bundle --hand-side left --dry-run --seconds 6.0
+python3 -m a32_multi_knob.deploy_real_multi_screw --bundle /path/to/dual_deploy_bundle --hand-side left --obs-modality no_tactile --preflight --run-dry-run
+python3 -m a32_knob_sim2real.run_tianji_demos --mode single --hand-side left --obs-modality no_tactile --bundle /path/to/dual_deploy_bundle --out-dir /tmp/tianji_demo
+
+# 0b. Sim-to-Real Single-Knob Training Pipeline (Slurm)
 sbatch a32_knob_sim2real/run_build_verify.sbatch
 sbatch a32_knob_sim2real/run_smoke_gpu.sbatch
 sbatch a32_knob_sim2real/run_train_gpu.sbatch

@@ -324,6 +324,10 @@ def export_multi_screw_deploy_bundle(
         "urdf_upper_20": urdf_hi.tolist(),
         "policy_lower_12": lower12.tolist(),
         "policy_upper_12": upper12.tolist(),
+        "hand_position_in_knob_frame_m": list(
+            scene_meta.get("hand_position_in_knob_frame_m", scene_meta["hand_position_m"])
+        ),
+        "hand_quaternion_wxyz": list(scene_meta["hand_quaternion_wxyz"]),
     }
     if hand_side == "right":
         deploy_cfg["right_hand_linkage_note"] = RIGHT_HAND_SDK2_LINKAGE_NOTE
