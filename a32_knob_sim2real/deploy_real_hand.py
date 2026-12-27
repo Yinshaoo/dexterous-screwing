@@ -803,7 +803,8 @@ def run_single_screw_live_session(
 
     sigterm_installed, prev_sigterm = _install_sigterm_guard()
     try:
-        # Step 1: Read initial hand state and smoothly open + verify encoders BEFORE any arm motion
+        # Step 1: Drain any queued telemetry, read initial hand state, and smoothly open + verify encoders BEFORE arm motion
+        hand_transport.poll(timeout_s=0.02)
         q_meas_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
         ctrl.reset_sdk2_deg(q_meas_deg)
         q_open_deg = ctrl.safe_release_target_sdk2_deg()
@@ -829,6 +830,7 @@ def run_single_screw_live_session(
                 orient_rpy_deg=orient_rpy_deg,
             )
             align_rec = arm.align_palm_pose(T_palm, hand_verified_open=True, lock_after=True)
+            hand_transport.poll(timeout_s=0.02)
             if nudge_rpy_deg is not None and any(abs(float(v)) > 1e-6 for v in nudge_rpy_deg):
                 open_hand_and_verify(
                     hand_transport,
@@ -840,6 +842,7 @@ def run_single_screw_live_session(
                     sleep_fn=sleep_fn,
                 )
                 nudge_rec = arm.nudge_palm_rpy_deg(nudge_rpy_deg, hand_verified_open=True)
+                hand_transport.poll(timeout_s=0.02)
             if align_only:
                 return {
                     "mode": "align_only",
@@ -853,7 +856,8 @@ def run_single_screw_live_session(
                 }
             arm.lock_for_tightening()
 
-        # Re-anchor controller from freshly verified open encoders right before screwing
+        # Drain post-alignment telemetry and re-anchor controller from freshly verified open encoders
+        hand_transport.poll(timeout_s=0.02)
         q_meas_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
         ctrl.reset_sdk2_deg(q_meas_deg)
 
@@ -1067,6 +1071,7 @@ def main(argv: list[str] | None = None) -> None:
                 try:
                     hand_bridge.enable_all_self_motors()
                     arm_adapter.enter_position_mode()
+                    hand_bridge.poll(timeout_s=0.02)
                     res = run_single_screw_live_session(
                         ctrl,
                         hand_transport=hand_bridge,

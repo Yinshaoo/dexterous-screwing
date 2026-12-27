@@ -388,10 +388,10 @@ class _TcpByteStream:
         self._sock.sendall(data)
 
     def read_available(self, max_bytes: int, timeout_s: float) -> bytes:
-        self._sock.settimeout(max(0.001, float(timeout_s)))
+        self._sock.settimeout(max(0.0, float(timeout_s)))
         try:
             chunk = self._sock.recv(max_bytes)
-        except socket.timeout:
+        except (socket.timeout, BlockingIOError):
             return b""
         if not chunk:
             raise A3TransportError("A3 TCP peer disconnected")
@@ -426,9 +426,13 @@ class _UsbCdcByteStream:
             raise A3TransportError(f"Short USB serial write ({n}/{len(data)} bytes)")
 
     def read_available(self, max_bytes: int, timeout_s: float) -> bytes:
-        self._ser.timeout = max(0.001, float(timeout_s))
-        waiting = getattr(self._ser, "in_waiting", 0)
-        return bytes(self._ser.read(max(1, min(max(waiting, 1), max_bytes))))
+        t = max(0.0, float(timeout_s))
+        waiting = int(getattr(self._ser, "in_waiting", 0) or 0)
+        if t == 0.0 and waiting <= 0:
+            return b""
+        self._ser.timeout = t
+        n_req = min(waiting, max_bytes) if waiting > 0 else 1
+        return bytes(self._ser.read(max(1, n_req)))
 
     def close(self) -> None:
         try:
@@ -627,13 +631,7 @@ class A3HandTransportBridge:
             self.estop(reason)
         self.close()
 
-    def poll(self, timeout_s: float = 0.01) -> int:
-        """Read available bytes and decode FUN 0x01, 0x02, and 0x04 frames. Returns frame count."""
-        if self._stream is None:
-            raise A3TransportError("A3HandTransportBridge is closed")
-        chunk = self._stream.read_available(8192, timeout_s)
-        if not chunk:
-            return 0
+    def _consume_chunk(self, chunk: bytes) -> int:
         frames = self.decoder.feed(chunk)
         for fun, payload in frames:
             if fun == A3_FUN_HOST_INFO:
@@ -651,6 +649,21 @@ class A3HandTransportBridge:
                     slot_i, reading = parsed
                     self.touch_slots[slot_i] = reading
         return len(frames)
+
+    def poll(self, timeout_s: float = 0.01, *, max_drain_chunks: int = 32) -> int:
+        """Read & drain available buffered bytes (up to `max_drain_chunks * 8 KB`) and decode frames."""
+        if self._stream is None:
+            raise A3TransportError("A3HandTransportBridge is closed")
+        chunk = self._stream.read_available(8192, timeout_s)
+        if not chunk:
+            return 0
+        total_frames = self._consume_chunk(chunk)
+        for _ in range(max(0, int(max_drain_chunks) - 1)):
+            more = self._stream.read_available(8192, 0.0)
+            if not more:
+                break
+            total_frames += self._consume_chunk(more)
+        return total_frames
 
     def get_touch_slots(self) -> list[TouchSlotReading]:
         """Return 6-slot tactile readings with host-side `zero_touch()` baseline subtracted (matching `A3HandApi::touch()`)."""
@@ -689,9 +702,28 @@ class A3HandTransportBridge:
             raise A3TransportError("A3HandTransportBridge is not connected")
         wait_s = self.timeout_s if timeout_s is None else float(timeout_s)
         stale_cap = self.max_telem_stale_s if max_stale_s is None else float(max_stale_s)
-        deadline = time.monotonic() + wait_s
-        while self.latest_telem is None and time.monotonic() < deadline:
-            self.poll(timeout_s=0.01)
+        now = time.monotonic()
+        need_fresh = (
+            self.latest_telem is None
+            or self.last_telem_monotonic is None
+            or (now - self.last_telem_monotonic) > stale_cap
+        )
+        if need_fresh:
+            # Actively poll & drain buffered frames so multi-second arm moves never false-trip staleness,
+            # while truly dead or frozen H7 streams still trip `stale_hand_telemetry` within the wait window.
+            poll_window = wait_s if self.latest_telem is None else min(wait_s, max(0.05, stale_cap))
+            deadline = now + poll_window
+            while True:
+                self.poll(timeout_s=0.01)
+                now = time.monotonic()
+                if (
+                    self.latest_telem is not None
+                    and self.last_telem_monotonic is not None
+                    and (now - self.last_telem_monotonic) <= stale_cap
+                ):
+                    break
+                if now >= deadline:
+                    break
         if self.latest_telem is None or self.last_telem_monotonic is None:
             self.estop("hand_telemetry_timeout")
             raise A3TransportError("Timed out waiting for A3 FUN 0x02 hand telemetry")

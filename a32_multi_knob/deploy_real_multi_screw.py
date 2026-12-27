@@ -1412,7 +1412,8 @@ def run_multi_screw_live_session(
 
     sigterm_installed, prev_sigterm = _install_sigterm_guard()
     try:
-        # Step 1: Smoothly open hand & verify encoders BEFORE any initial arm motion
+        # Step 1: Drain queued telemetry, smoothly open hand & verify encoders BEFORE any initial arm motion
+        hand_transport.poll(timeout_s=0.02)
         open_hand_and_verify(
             hand_transport,
             q_open_deg,
@@ -1441,10 +1442,18 @@ def run_multi_screw_live_session(
                 if hasattr(ctrl.arm, "trigger_estop"):
                     ctrl.arm.trigger_estop(ctrl.estop_reason)
                 raise SafetyAbortError(f"Multi-screw E-STOP latched: {ctrl.estop_reason}")
-            next_tick += ctrl.dt
-            rem = next_tick - time.monotonic()
-            if rem > 0.0:
-                sleep_fn(rem)
+            if tel.get("arm_transit") is not None:
+                # Drain telemetry accumulated during multi-second arm transit and re-anchor 50 Hz deadline
+                hand_transport.poll(timeout_s=0.02)
+                next_tick = time.monotonic()
+            else:
+                next_tick += ctrl.dt
+                now_mono = time.monotonic()
+                rem = next_tick - now_mono
+                if rem > 0.0:
+                    sleep_fn(rem)
+                elif rem < -ctrl.dt:
+                    next_tick = now_mono
 
         if ctrl.state != SequentialState.COMPLETE:
             raise SafetyAbortError(
@@ -1645,6 +1654,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             hand_bridge.enable_all_self_motors()
             arm.enter_position_mode()
+            hand_bridge.poll(timeout_s=0.02)
             res = run_multi_screw_live_session(ctrl, hand_transport=hand_bridge)
         except BaseException as exc:
             hand_bridge.estop(f"cli_abort:{type(exc).__name__}:{exc}")

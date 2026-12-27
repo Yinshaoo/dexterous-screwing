@@ -86,6 +86,7 @@ DEFAULT_CONTROL_HZ = 50.0
 DEFAULT_MAX_ORIENT_RPY_DEG = 15.0
 DEFAULT_MAX_IK_JUMP_DEG = 45.0
 DEFAULT_MAX_GLIDE_STEP_M = 0.025
+DEFAULT_MAX_FOLLOWING_ERR_DEG = 5.0
 
 
 # ==============================================================================
@@ -639,6 +640,7 @@ class TianjiMarvinArmAdapter:
         max_vel_deg_s: float = DEFAULT_SAFE_VEL_DEG_S,
         max_acc_deg_s2: float = DEFAULT_SAFE_ACC_DEG_S2,
         max_step_deg: float = DEFAULT_MAX_STEP_DEG,
+        max_following_err_deg: float = DEFAULT_MAX_FOLLOWING_ERR_DEG,
         control_hz: float = DEFAULT_CONTROL_HZ,
         workspace_bounds: TianjiWorkspaceBounds | None = None,
         confirm_hardware: bool = False,
@@ -668,6 +670,8 @@ class TianjiMarvinArmAdapter:
             raise ValueError(f"max_vel_deg_s={max_vel_deg_s} outside (0, 180]")
         if max_step_deg <= 0.0 or max_step_deg > 10.0:
             raise ValueError(f"max_step_deg={max_step_deg} outside (0, 10]")
+        if not math.isfinite(float(max_following_err_deg)) or float(max_following_err_deg) <= 0.0 or float(max_following_err_deg) > 30.0:
+            raise ValueError(f"max_following_err_deg={max_following_err_deg} outside (0, 30]")
         if not math.isfinite(float(max_orient_rpy_deg)) or float(max_orient_rpy_deg) <= 0.0 or float(max_orient_rpy_deg) > 45.0:
             raise ValueError(f"max_orient_rpy_deg={max_orient_rpy_deg} outside (0, 45]")
         if not math.isfinite(float(max_ik_jump_deg)) or float(max_ik_jump_deg) <= 0.0 or float(max_ik_jump_deg) > 120.0:
@@ -699,6 +703,7 @@ class TianjiMarvinArmAdapter:
         self.max_vel_deg_s = float(max_vel_deg_s)
         self.max_acc_deg_s2 = float(max_acc_deg_s2)
         self.max_step_deg = float(max_step_deg)
+        self.max_following_err_deg = float(max_following_err_deg)
         self.dt = 1.0 / float(control_hz)
         self.workspace_bounds = workspace_bounds or TianjiWorkspaceBounds()
         self._sleep = sleep_fn
@@ -716,6 +721,7 @@ class TianjiMarvinArmAdapter:
         self.estop_latched = False
         self.estop_reason = ""
         self._last_q_deg: np.ndarray | None = None
+        self._last_cmd_q_deg: np.ndarray | None = None
         self._current_board_xyz_m = np.array([0.0, 0.0, 0.045], dtype=np.float64)
         self.transit_history: list[dict[str, Any]] = []
 
@@ -795,6 +801,7 @@ class TianjiMarvinArmAdapter:
             self.connected = True
             state = self.read_state()
             self._last_q_deg = np.asarray(state["q_deg"], dtype=np.float64).copy()
+            self._last_cmd_q_deg = self._last_q_deg.copy()
             # Sync board-relative position estimate from actual measured FK when kinematics are available
             if self._kine is not None:
                 try:
@@ -908,6 +915,7 @@ class TianjiMarvinArmAdapter:
         if int(resp) < 0:
             self.trigger_estop(f"marvin_enter_position_mode_rejected:{resp}")
             raise TianjiSafetyAbortError(f"MARVIN enter position mode rejected (resp={resp})")
+        self._last_cmd_q_deg = np.asarray(q, dtype=np.float64).reshape(7).copy()
 
     def fk_flange_se3_m(self, q7_deg: Sequence[float] | np.ndarray) -> np.ndarray:
         """Compute SDK flange 4x4 SE(3) pose in meters from 7 joint angles in degrees."""
@@ -1007,11 +1015,20 @@ class TianjiMarvinArmAdapter:
         if violations:
             self.trigger_estop("joint_limit_violation:" + ";".join(violations))
             raise TianjiSafetyAbortError("Joint limit violation: " + "; ".join(violations))
-        if self._last_q_deg is not None:
-            step_max = float(np.max(np.abs(q - self._last_q_deg)))
+        if self._last_cmd_q_deg is not None:
+            step_max = float(np.max(np.abs(q - self._last_cmd_q_deg)))
             if step_max > self.max_step_deg + 1e-6:
                 self.trigger_estop(f"max_step_exceeded:{step_max:.3f}deg>{self.max_step_deg:.3f}deg")
                 raise TianjiSafetyAbortError(f"Arm step {step_max:.3f} deg exceeds safe cap {self.max_step_deg:.3f} deg")
+        if self._last_q_deg is not None:
+            follow_err = float(np.max(np.abs(q - self._last_q_deg)))
+            if follow_err > self.max_following_err_deg + 1e-6:
+                self.trigger_estop(
+                    f"max_following_err_exceeded:{follow_err:.3f}deg>{self.max_following_err_deg:.3f}deg"
+                )
+                raise TianjiSafetyAbortError(
+                    f"Arm following error {follow_err:.3f} deg exceeds safe cap {self.max_following_err_deg:.3f} deg"
+                )
 
         if (
             not self._robot.clear_set()
@@ -1020,7 +1037,7 @@ class TianjiMarvinArmAdapter:
         ):
             self.trigger_estop("marvin_send_joint_cmd_failed")
             raise TianjiSafetyAbortError("MARVIN send_cmd failed")
-        self._last_q_deg = q.copy()
+        self._last_cmd_q_deg = q.copy()
 
     def _execute_validated_traj_deg(self, q0: np.ndarray, traj: np.ndarray) -> dict[str, Any]:
         """Execute a pre-validated joint trajectory while polling controller faults & pacing with monotonic deadlines."""
@@ -1028,6 +1045,7 @@ class TianjiMarvinArmAdapter:
         if self._locked:
             raise TianjiSafetyAbortError("ARM LOCKED: refused trajectory execution while wrist is locked!")
         self._validate_trajectory_deg(q0, traj)
+        self._last_cmd_q_deg = np.asarray(q0, dtype=np.float64).reshape(7).copy()
         next_tick = time.monotonic()
         for q_pt in traj:
             self._assert_not_estopped()

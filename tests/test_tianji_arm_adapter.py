@@ -1164,6 +1164,157 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
                 ])
             self.assertIn("n-screws", str(cm.exception))
 
+    def test_p0_r1_post_arm_move_live_telemetry_refresh_and_dead_stream_abort(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = _make_synthetic_bundle(Path(td) / "s_p0r1", hand_side="left", task="single")
+            ctrl = Sim2RealKnobController(bdir, hand_side="left", dry_run=False)
+            ctrl.cfg["hand_position_in_knob_frame_m"] = [-0.05, 0.0, 0.18]
+            ctrl.cfg["hand_quaternion_wxyz"] = [1.0, 0.0, 0.0, 0.0]
+            q_open = rad_to_sdk2_deg(ctrl.q_start20, strict=True).astype(np.float64)
+
+            # Subtest A: Live-streaming H7 + arm move slower than max_telem_stale_s (0.09s > 0.05s) MUST NOT false E-stop!
+            class _LiveStreamingH7(_MockA3WireStream):
+                def read_available(self, max_bytes: int, timeout_s: float) -> bytes:
+                    # Simulate real H7 streaming 100 Hz telemetry autonomously when host polls after a blocking arm move
+                    if not self.rx_queue and timeout_s > 0.0:
+                        self._enqueue_telem()
+                    return super().read_available(max_bytes, timeout_s)
+
+            class _SlowAlignArm(TianjiMarvinArmAdapter):
+                def align_palm_pose(self, *args, **kwargs):
+                    time.sleep(0.09)  # intentionally > max_telem_stale_s=0.05s
+                    return super().align_palm_pose(*args, **kwargs)
+
+            stream_live = _LiveStreamingH7(q_open, hand_side_code=2)
+            hand_live = A3HandTransportBridge(hand_side="left", stream=stream_live, max_telem_stale_s=0.05)
+            arm_slow = _SlowAlignArm(
+                ip="127.0.0.1",
+                hand_side="left",
+                board_origin_xyz_m=(0.50, 0.0, 0.02),
+                nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
+                nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
+                max_step_deg=5.0,
+                confirm_hardware=True,
+                robot_factory=lambda: (_MockMarvinRobot(), None),
+                kine_factory=lambda idx, _: _MockMarvinKine(idx),
+                sleep_fn=lambda _: None,
+            )
+            with hand_live, arm_slow:
+                arm_slow.enter_position_mode()
+                res = run_single_screw_live_session(
+                    ctrl,
+                    hand_transport=hand_live,
+                    arm=arm_slow,
+                    target_screw_xyz_m=(0.50, 0.0, 0.02),
+                    seconds=0.20,
+                    sleep_fn=lambda _: None,
+                )
+                self.assertEqual(res["mode"], "live_single_screw")
+                self.assertFalse(hand_live.estop_latched)
+                self.assertFalse(arm_slow.estop_latched)
+
+            # Subtest B: Truly dead OR frozen-tick H7 stream MUST still trigger stale_hand_telemetry E-stop!
+            class _FrozenTickH7(_MockA3WireStream):
+                def read_available(self, max_bytes: int, timeout_s: float) -> bytes:
+                    if not self.rx_queue and timeout_s > 0.0:
+                        # Repeat identical tick_ms (frozen firmware telemetry loop)
+                        self.rx_queue.append(
+                            pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(self.q_deg, tick_ms=self.tick_ms))
+                        )
+                    return super().read_available(max_bytes, timeout_s)
+
+            hand_frozen = A3HandTransportBridge(hand_side="left", stream=_FrozenTickH7(q_open, hand_side_code=2), max_telem_stale_s=0.05)
+            with hand_frozen:
+                time.sleep(0.08)
+                with self.assertRaises(A3TransportError):
+                    hand_frozen.read_joint_state_sdk2_deg()
+                self.assertTrue(hand_frozen.estop_latched)
+                self.assertIn("stale_hand_telemetry", hand_frozen.estop_reason)
+
+            # Subtest C: Multi-chunk RX buffer drain (> 40 KB / > 80 frames across 5+ chunks) lands on newest frame in 1 poll()
+            stream_buf = _MockA3WireStream(q_open, hand_side_code=2)
+            with A3HandTransportBridge(hand_side="left", stream=stream_buf) as br:
+                for i in range(90):
+                    stream_buf.tick_ms = 1000 + i * 20
+                    q_i = q_open.copy()
+                    q_i[0] = min(100.0, float(q_open[0]) + 0.1 * i)
+                    stream_buf.rx_queue.append(
+                        pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q_i, tick_ms=stream_buf.tick_ms))
+                    )
+                expected_last_tick = stream_buf.tick_ms
+                n_frames = br.poll(timeout_s=0.01)
+                self.assertEqual(n_frames, 90)
+                self.assertEqual(len(stream_buf.rx_queue), 0)
+                self.assertIsNotNone(br.latest_telem)
+                self.assertEqual(br.latest_telem["tick_ms"], expected_last_tick)
+
+    def test_n1_servo_lag_tolerance_and_following_error_cap(self) -> None:
+        # Subtest A: Small realistic servo lag (1.2 deg > max_step_deg=0.8 deg, < max_following_err_deg=4.0 deg) succeeds!
+        class _LaggingMarvinRobot(_MockMarvinRobot):
+            def __init__(self, *, lag_alpha: float = 0.5, freeze_feedback: bool = False):
+                super().__init__()
+                self._lag_alpha = float(lag_alpha)
+                self._freeze_feedback = bool(freeze_feedback)
+
+            def send_cmd(self) -> bool:
+                if self._pending_state is not None:
+                    idx, st = self._pending_state
+                    self.state[idx] = st
+                if self._pending_q is not None:
+                    idx, q = self._pending_q
+                    if not self._freeze_feedback:
+                        cur = np.asarray(self.q_deg[idx], dtype=np.float64)
+                        tgt = np.asarray(q, dtype=np.float64)
+                        self.q_deg[idx] = (cur + self._lag_alpha * (tgt - cur)).tolist()
+                    self.sent_cmds.append(("A" if idx == 0 else "B", list(q)))
+                return True
+
+        robot_lag = _LaggingMarvinRobot(lag_alpha=0.35, freeze_feedback=False)
+        arm_lag = TianjiMarvinArmAdapter(
+            ip="127.0.0.1",
+            hand_side="left",
+            max_step_deg=0.8,
+            max_following_err_deg=4.0,
+            max_vel_deg_s=30.0,
+            max_acc_deg_s2=100.0,
+            confirm_hardware=True,
+            robot_factory=lambda: (robot_lag, None),
+            kine_factory=lambda idx, _: _MockMarvinKine(idx),
+            sleep_fn=lambda _: None,
+        )
+        with arm_lag:
+            arm_lag.enter_position_mode()
+            T_tgt = arm_lag.fk_palm_se3_m(robot_lag.q_deg[0])
+            T_tgt[0, 3] += 0.03  # 10 deg J1 move in mock kine with 0.35 lag -> ~1.5 deg lag > 0.8 deg max_step_deg
+            rec = arm_lag.align_palm_pose(T_tgt, hand_verified_open=True, lock_after=True)
+            self.assertGreater(rec["steps"], 10)
+            self.assertFalse(arm_lag.estop_latched)
+
+        # Subtest B: Stalled arm whose following error exceeds max_following_err_deg MUST latch E-stop!
+        robot_stall = _LaggingMarvinRobot(freeze_feedback=True)
+        arm_stall = TianjiMarvinArmAdapter(
+            ip="127.0.0.1",
+            hand_side="left",
+            max_step_deg=1.0,
+            max_following_err_deg=2.5,
+            max_vel_deg_s=30.0,
+            max_acc_deg_s2=100.0,
+            confirm_hardware=True,
+            robot_factory=lambda: (robot_stall, None),
+            kine_factory=lambda idx, _: _MockMarvinKine(idx),
+            sleep_fn=lambda _: None,
+        )
+        with arm_stall:
+            arm_stall.enter_position_mode()
+            T_tgt2 = arm_stall.fk_palm_se3_m(robot_stall.q_deg[0])
+            T_tgt2[0, 3] += 0.03  # 10 deg move while feedback frozen -> exceeds 2.5 deg following error!
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm_stall.align_palm_pose(T_tgt2, hand_verified_open=True, lock_after=True)
+            self.assertTrue(arm_stall.estop_latched)
+            self.assertIn("max_following_err_exceeded", arm_stall.estop_reason)
+
 
 if __name__ == "__main__":
     unittest.main()
