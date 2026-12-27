@@ -632,6 +632,8 @@ class TestEndToEndMockedTianjiDeployers(unittest.TestCase):
                 ip="127.0.0.1",
                 hand_side="left",
                 board_origin_xyz_m=(0.50, 0.0, 0.02),
+                board_rpy_deg=(0.0, 0.0, 0.0),
+                allow_nonstandard_board_orientation=True,
                 nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
                 nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
                 max_step_deg=5.0,
@@ -683,6 +685,8 @@ class TestEndToEndMockedTianjiDeployers(unittest.TestCase):
                 ip="127.0.0.1",
                 hand_side="left",
                 board_origin_xyz_m=(0.50, 0.0, 0.02),
+                board_rpy_deg=(0.0, 0.0, 0.0),
+                allow_nonstandard_board_orientation=True,
                 nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
                 nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
                 max_step_deg=5.0,
@@ -716,6 +720,8 @@ class TestEndToEndMockedTianjiDeployers(unittest.TestCase):
                 ip="127.0.0.1",
                 hand_side="left",
                 board_origin_xyz_m=(0.50, 0.0, 0.02),
+                board_rpy_deg=(0.0, 0.0, 0.0),
+                allow_nonstandard_board_orientation=True,
                 nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
                 nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
                 max_step_deg=5.0,
@@ -784,6 +790,8 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
                 ip="127.0.0.1",
                 hand_side="left",
                 board_origin_xyz_m=(0.50, 0.0, 0.02),
+                board_rpy_deg=(0.0, 0.0, 0.0),
+                allow_nonstandard_board_orientation=True,
                 nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
                 nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
                 max_step_deg=5.0,
@@ -822,6 +830,8 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
                 ip="127.0.0.1",
                 hand_side="left",
                 board_origin_xyz_m=(0.50, 0.0, 0.02),
+                board_rpy_deg=(0.0, 0.0, 0.0),
+                allow_nonstandard_board_orientation=True,
                 nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
                 nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
                 max_step_deg=5.0,
@@ -873,6 +883,8 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
                 ip="127.0.0.1",
                 hand_side="left",
                 board_origin_xyz_m=(0.50, 0.0, 0.02),
+                board_rpy_deg=(0.0, 0.0, 0.0),
+                allow_nonstandard_board_orientation=True,
                 nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
                 nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
                 confirm_hardware=True,
@@ -911,6 +923,8 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
                 ip="127.0.0.1",
                 hand_side="left",
                 board_origin_xyz_m=(0.50, 0.0, 0.02),
+                board_rpy_deg=(0.0, 0.0, 0.0),
+                allow_nonstandard_board_orientation=True,
                 nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
                 nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
                 max_step_deg=5.0,
@@ -1038,6 +1052,8 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
             ip="127.0.0.1",
             hand_side="left",
             board_origin_xyz_m=(0.50, 0.0, 0.02),
+            board_rpy_deg=(0.0, 0.0, 0.0),
+            allow_nonstandard_board_orientation=True,
             nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
             nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
             max_step_deg=5.0,
@@ -1203,6 +1219,8 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
                 ip="127.0.0.1",
                 hand_side="left",
                 board_origin_xyz_m=(0.50, 0.0, 0.02),
+                board_rpy_deg=(0.0, 0.0, 0.0),
+                allow_nonstandard_board_orientation=True,
                 nominal_palm_in_knob_xyz_m=(-0.05, 0.0, 0.18),
                 nominal_palm_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
                 max_step_deg=5.0,
@@ -1477,6 +1495,239 @@ class TestColumnSideMountAndCoordinateConsistency(unittest.TestCase):
                 base_bid = m.body(f"{side}_base_link").id
                 expected_pos = [-0.047, -0.577, 1.230] if side == "left" else [+0.053, -0.577, 1.230]
                 np.testing.assert_allclose(d.xpos[base_bid], expected_pos, atol=1e-5)
+
+    def test_blind_p0_1_calibrate_board_from_3_points_rejects_inverted_collinear_and_bad_edges(self) -> None:
+        """P0-1: swapped (p00, p04, p30), collinear, too-close, non-orthogonal, or wrong-scale corners MUST raise ValueError."""
+        for side in ("left", "right"):
+            _, _, T_gt = compute_board_in_arm_base_from_world(side)
+            p00 = (T_gt @ np.array([-0.084, -0.124, 0.0, 1.0]))[:3]
+            p30 = (T_gt @ np.array([+0.084, -0.124, 0.0, 1.0]))[:3]
+            p04 = (T_gt @ np.array([-0.084, +0.124, 0.0, 1.0]))[:3]
+
+            # Valid corner order with explicit hand_side passes cleanly
+            _, _, T_ok = calibrate_board_from_3_points(p00, p30, p04, hand_side=side)
+            np.testing.assert_allclose(T_ok, T_gt, atol=1e-12)
+
+            # Swapped (p00, p04, p30) produces downward world normal [0, 0, -1] -> MUST raise ValueError!
+            with self.assertRaises(ValueError) as cm_swap:
+                calibrate_board_from_3_points(p00, p04, p30, hand_side=side)
+            self.assertIn("normal", str(cm_swap.exception).lower())
+
+            # Swapped square corners (identical edge lengths!) still MUST raise ValueError due to downward normal!
+            p30_sq = (T_gt @ np.array([+0.10, -0.10, 0.0, 1.0]))[:3]
+            p04_sq = (T_gt @ np.array([-0.10, +0.10, 0.0, 1.0]))[:3]
+            p00_sq = (T_gt @ np.array([-0.10, -0.10, 0.0, 1.0]))[:3]
+            with self.assertRaises(ValueError):
+                calibrate_board_from_3_points(
+                    p00_sq,
+                    p04_sq,
+                    p30_sq,
+                    c00_board_xy_m=(-0.10, -0.10),
+                    c30_board_xy_m=(+0.10, -0.10),
+                    c04_board_xy_m=(-0.10, +0.10),
+                    hand_side=side,
+                )
+
+            # Collinear points -> MUST raise ValueError
+            p_collinear = p00 + 1.5 * (p30 - p00)
+            with self.assertRaises(ValueError):
+                calibrate_board_from_3_points(p00, p30, p_collinear, hand_side=side)
+
+            # Coincident / too-close points -> MUST raise ValueError
+            with self.assertRaises(ValueError):
+                calibrate_board_from_3_points(p00, p00 + np.array([0.0, 0.002, 0.0]), p04, hand_side=side)
+
+            # Strongly non-orthogonal corner (|dot| >= 0.25) -> MUST raise ValueError
+            p04_skewed = p00 + 0.15 * (p30 - p00) / np.linalg.norm(p30 - p00) + 0.20 * (p04 - p00) / np.linalg.norm(p04 - p00)
+            with self.assertRaises(ValueError):
+                calibrate_board_from_3_points(p00, p30, p04_skewed, hand_side=side)
+
+            # Wrong edge length (>25% mismatch) -> MUST raise ValueError
+            p30_wrong_scale = p00 + 0.5 * (p30 - p00)
+            with self.assertRaises(ValueError):
+                calibrate_board_from_3_points(p00, p30_wrong_scale, p04, hand_side=side)
+
+        # Custom expected_up_in_arm_base supports non-side-mount rigs explicitly
+        p00_u = np.array([0.416, -0.124, 0.02])
+        p30_u = np.array([0.584, -0.124, 0.02])
+        p04_u = np.array([0.416, +0.124, 0.02])
+        xyz_u, rpy_u, T_u = calibrate_board_from_3_points(p00_u, p30_u, p04_u, expected_up_in_arm_base=(0.0, 0.0, 1.0))
+        np.testing.assert_allclose(xyz_u, [0.50, 0.0, 0.02], atol=1e-12)
+        np.testing.assert_allclose(T_u[:3, 2], [0.0, 0.0, 1.0], atol=1e-12)
+
+    def test_blind_p0_2_omitted_board_rpy_preserves_side_mount_default_and_upward_retract(self) -> None:
+        """P0-2: passing ONLY board_origin_xyz_m without board_rpy_deg MUST keep side-mount default RPY and lift in world +Z."""
+
+        class _AnchoredMockKine(_MockMarvinKine):
+            def __init__(self, arm_index: int, anchor_xyz_mm: Sequence[float]):
+                super().__init__(arm_index)
+                self._anchor_xyz_mm = np.asarray(anchor_xyz_mm, dtype=np.float64)
+
+        for side in ("left", "right"):
+            arm_idx = 0 if side == "left" else 1
+            def_xyz, def_rpy = default_board_pose_in_arm_base(side)
+            shifted_origin = (def_xyz[0] + 0.01, def_xyz[1] - 0.01, def_xyz[2] + 0.005)
+            anchor_arm_m = np.asarray(shifted_origin, dtype=np.float64) + np.array([0.18, 0.0, 0.0])
+            robot = _MockMarvinRobot(q_init_deg=(0.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0))
+            kine = _AnchoredMockKine(arm_idx, anchor_arm_m * 1000.0)
+
+            # Omit board_rpy_deg -> MUST inherit column side-mount def_rpy (NOT (0, 0, 0)!)
+            arm = TianjiMarvinArmAdapter(
+                ip="127.0.0.1",
+                hand_side=side,
+                board_origin_xyz_m=shifted_origin,
+                max_step_deg=5.0,
+                max_vel_deg_s=60.0,
+                max_acc_deg_s2=180.0,
+                confirm_hardware=True,
+                confirm_right_arm_unverified=(side == "right"),
+                robot_factory=lambda r=robot: (r, None),
+                kine_factory=lambda idx, _, k=kine: k,
+                sleep_fn=lambda _: None,
+            )
+            np.testing.assert_allclose(arm.board_rpy_deg, def_rpy, atol=1e-6)
+            with arm:
+                arm.enter_position_mode()
+                T_w_arm = get_world_from_arm_base_transform(side)
+                p_before_w = (T_w_arm @ arm.fk_palm_se3_m(robot.q_deg[arm_idx]))[:3, 3]
+                arm.retract_safe(lift_z_m=0.045, hand_verified_open=True)
+                p_after_w = (T_w_arm @ arm.fk_palm_se3_m(robot.q_deg[arm_idx]))[:3, 3]
+                np.testing.assert_allclose(p_after_w - p_before_w, [0.0, 0.0, +0.045], atol=1e-5)
+
+            # Passing upright (0, 0, 0) without allow_nonstandard_board_orientation=True MUST fail closed!
+            with self.assertRaises(TianjiSafetyAbortError):
+                TianjiMarvinArmAdapter(
+                    ip="127.0.0.1",
+                    hand_side=side,
+                    board_origin_xyz_m=shifted_origin,
+                    board_rpy_deg=(0.0, 0.0, 0.0),
+                    confirm_hardware=True,
+                    confirm_right_arm_unverified=(side == "right"),
+                )
+
+            # Preflight CLI with ONLY board_origin_xyz_m also preserves side-mount def_rpy & upward world normal
+            with tempfile.TemporaryDirectory() as td:
+                bdir = _make_synthetic_bundle(Path(td) / f"pf_{side}", hand_side=side, task="single")
+                rep = run_preflight_checks(
+                    bdir,
+                    hand_side=side,
+                    task="single_screw",
+                    board_origin_xyz_m=shifted_origin,
+                    run_dry_run=False,
+                )
+                self.assertTrue(rep["preflight_passed"])
+                np.testing.assert_allclose(rep["board_in_arm_base"]["rpy_deg"], def_rpy, atol=1e-6)
+                np.testing.assert_allclose(rep["board_in_arm_base"]["board_normal_world"], [0.0, 0.0, 1.0], atol=1e-5)
+
+                # Explicit bad board_rpy_deg=(0, 0, 0) in preflight MUST block!
+                rep_bad = run_preflight_checks(
+                    bdir,
+                    hand_side=side,
+                    task="single_screw",
+                    board_origin_xyz_m=shifted_origin,
+                    board_rpy_deg=(0.0, 0.0, 0.0),
+                    run_dry_run=False,
+                )
+                self.assertFalse(rep_bad["preflight_passed"])
+
+    def test_blind_p1_1_flange_floor_guard_default_140mm_blocks_100mm_plunge(self) -> None:
+        """P1-1: default min_board_flange_z_m == 0.140 m protects hand height and rejects z_board=0.10 m."""
+        wb = TianjiWorkspaceBounds()
+        self.assertAlmostEqual(float(wb.min_board_flange_z_m), 0.140, places=6)
+
+        for side in ("left", "right"):
+            b_xyz, b_rpy = default_board_pose_in_arm_base(side)
+            T_base_board = pose_xyz_rpy_to_se3(b_xyz, np.deg2rad(b_rpy))
+
+            # Nominal screwing flange height (~0.1796 m) passes cleanly
+            T_flange_ok = T_base_board @ pose_xyz_rpy_to_se3([0.0, 0.0, 0.1796], [0.0, 0.0, 0.0])
+            wb.check_flange_in_board_frame(T_flange_ok, T_base_board)
+
+            # Flange plunge to z_board = 0.10 m (100 mm < 140 mm) MUST raise TianjiSafetyAbortError!
+            T_flange_crash = T_base_board @ pose_xyz_rpy_to_se3([0.0, 0.0, 0.100], [0.0, 0.0, 0.0])
+            with self.assertRaises(TianjiSafetyAbortError):
+                wb.check_flange_in_board_frame(T_flange_crash, T_base_board)
+
+    def test_blind_p1_2_trajectory_fk_guard_blocks_quintic_and_align_table_crash_or_reach(self) -> None:
+        """P1-2: move_joints_quintic_deg & intermediate align_palm_pose trajectories MUST be FK-validated before step 0."""
+        # Subtest A: move_joints_quintic_deg driving flange below board Z=0.140 m or beyond spherical reach is blocked
+        b_xyz, b_rpy = default_board_pose_in_arm_base("left")
+        # Start safely at z_board = +0.180 m (flange at b_xyz + [0.180, 0, 0])
+        anchor_m = np.asarray(b_xyz, dtype=np.float64) + np.array([0.180, 0.0, 0.0])
+
+        class _AnchoredMockKine(_MockMarvinKine):
+            def __init__(self, arm_index: int, anchor_xyz_mm: Sequence[float]):
+                super().__init__(arm_index)
+                self._anchor_xyz_mm = np.asarray(anchor_xyz_mm, dtype=np.float64)
+
+        robot = _MockMarvinRobot(q_init_deg=(0.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0))
+        kine = _AnchoredMockKine(0, anchor_m * 1000.0)
+        arm = TianjiMarvinArmAdapter(
+            ip="127.0.0.1",
+            hand_side="left",
+            board_origin_xyz_m=b_xyz,
+            board_rpy_deg=b_rpy,
+            max_step_deg=5.0,
+            max_vel_deg_s=60.0,
+            max_acc_deg_s2=180.0,
+            confirm_hardware=True,
+            robot_factory=lambda: (robot, None),
+            kine_factory=lambda idx, _: kine,
+            sleep_fn=lambda _: None,
+        )
+        with arm:
+            arm.enter_position_mode()
+            cmds_before = len(robot.sent_cmds)
+            # 1. Plunge -90 mm along arm-base X (= -90 mm board Z -> z_board = 0.090 m < 0.140 m) via J1=-30 deg
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm.move_joints_quintic_deg([-30.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0])
+            self.assertEqual(len(robot.sent_cmds), cmds_before)  # ZERO commands sent!
+
+            # 2. Exceed spherical reach (> 0.696 m) via J2=+80 deg (+240 mm in arm-base Y -> r ~ 0.85 m)
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm.move_joints_quintic_deg([0.0, +80.0, -90.0, -45.0, 0.0, 0.0, 0.0])
+            self.assertEqual(len(robot.sent_cmds), cmds_before)  # ZERO commands sent!
+
+            # 3. Safe move staying above 0.140 m & within 0.696 m succeeds cleanly
+            rec_ok = arm.move_joints_quintic_deg([+5.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0])
+            self.assertGreater(rec_ok["steps"], 0)
+            self.assertGreater(len(robot.sent_cmds), cmds_before)
+
+        # Subtest B: align_palm_pose whose endpoints are safe (>0.140 m) but intermediate quintic trajectory dips below 0.140 m!
+        class _DippingMidpointKine(_AnchoredMockKine):
+            def fk(self, joints: list[float]) -> list[list[float]]:
+                T_mm = np.asarray(super().fk(joints), dtype=np.float64)
+                # Inject a smooth parabolic downward dip in arm-base X (= board Z) at J2 midpoint (~5 deg)
+                q2 = float(joints[1])
+                if 2.0 < q2 < 8.0:
+                    T_mm[0, 3] -= 80.0  # dips z_board from 180 mm down to 100 mm < 140 mm!
+                return T_mm.tolist()
+
+        robot2 = _MockMarvinRobot(q_init_deg=(0.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0))
+        kine2 = _DippingMidpointKine(0, anchor_m * 1000.0)
+        arm2 = TianjiMarvinArmAdapter(
+            ip="127.0.0.1",
+            hand_side="left",
+            board_origin_xyz_m=b_xyz,
+            board_rpy_deg=b_rpy,
+            max_step_deg=5.0,
+            max_vel_deg_s=60.0,
+            max_acc_deg_s2=180.0,
+            confirm_hardware=True,
+            robot_factory=lambda: (robot2, None),
+            kine_factory=lambda idx, _: kine2,
+            sleep_fn=lambda _: None,
+        )
+        with arm2:
+            arm2.enter_position_mode()
+            arm2.lock_for_tightening()
+            cmds_before2 = len(robot2.sent_cmds)
+            # Goal at J2=+10 deg (+30 mm in Y): endpoint FK is safe (z_board=180 mm), midpoint dips to 100 mm -> MUST abort!
+            T_palm_goal = arm2.fk_palm_se3_m([0.0, 10.0, -90.0, -45.0, 0.0, 0.0, 0.0])
+            with self.assertRaises(TianjiSafetyAbortError):
+                arm2.align_palm_pose(T_palm_goal, hand_verified_open=True, lock_after=True)
+            self.assertEqual(len(robot2.sent_cmds), cmds_before2)  # ZERO commands sent!
+            self.assertTrue(arm2.is_locked())  # Arm remained locked!
 
 
 if __name__ == "__main__":

@@ -82,6 +82,10 @@ DEFAULT_SAFE_VEL_DEG_S = 20.0
 DEFAULT_SAFE_ACC_DEG_S2 = 60.0
 DEFAULT_MAX_STEP_DEG = 2.0
 DEFAULT_MAX_REACH_M = 0.696
+# Hand-length tabletop floor guard for SDK flange in board frame (nominal screwing flange Z = +0.1796 m,
+# palm_link Z = +0.1756 m, fingertips at 0..11 mm). 0.140 m leaves ~39.6 mm downward tolerance margin while
+# preventing the A3.2 hand palm and 6-piece flange adapter from crashing into the birch board / tabletop.
+DEFAULT_MIN_BOARD_FLANGE_Z_M = 0.140
 DEFAULT_CONTROL_HZ = 50.0
 DEFAULT_MAX_ORIENT_RPY_DEG = 15.0
 DEFAULT_MAX_IK_JUMP_DEG = 45.0
@@ -520,12 +524,19 @@ def calibrate_board_from_3_points(
     c00_board_xy_m: Sequence[float] = (-0.084, -0.124),
     c30_board_xy_m: Sequence[float] = (+0.084, -0.124),
     c04_board_xy_m: Sequence[float] = (-0.084, +0.124),
+    hand_side: str | None = None,
+    expected_up_in_arm_base: Sequence[float] | np.ndarray | None = None,
+    max_non_orthogonality: float = 0.25,
+    edge_length_tol_ratio: float = 0.25,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Recover exact `T_arm_base_from_board` directly from 3 measured MARVIN arm-base FK corner points.
 
-    Measured in the MARVIN arm's own local base frame (`Base_L`/`Base_R`), this 3-point calibration is
-    100% invariant to column mounting orientation (side-mount, upright, or tilted) and directly yields
-    `(board_origin_xyz_m[3], board_rpy_deg[3], T_arm_base_from_board[4,4])` for live deployment.
+    Measured in the MARVIN arm's own local base frame (`Base_L`/`Base_R`), this 3-point calibration yields
+    `(board_origin_xyz_m[3], board_rpy_deg[3], T_arm_base_from_board[4,4])` for live deployment and enforces:
+      1. Non-degenerate edge lengths matching the nominal corner spacing within `edge_length_tol_ratio`.
+      2. Corner orthogonality (`|dot(ex_raw, ey_raw)| < max_non_orthogonality`, default `< 0.25`).
+      3. Strictly upward board normal (`dot(ez, expected_up) > 0.5`), rejecting swapped corner orderings
+         such as `(p00, p04, p30)` whose inverted `-Z_world` normal would drive `retract_safe()` into the table!
     """
     p00 = np.asarray(p_c00_arm_m, dtype=np.float64).reshape(3)
     p30 = np.asarray(p_c30_arm_m, dtype=np.float64).reshape(3)
@@ -533,13 +544,50 @@ def calibrate_board_from_3_points(
     if not (np.isfinite(p00).all() and np.isfinite(p30).all() and np.isfinite(p04).all()):
         raise ValueError("Non-finite 3-point calibration coordinates")
 
+    if expected_up_in_arm_base is not None:
+        up = np.asarray(expected_up_in_arm_base, dtype=np.float64).reshape(3)
+        up_norm = float(np.linalg.norm(up))
+        if not np.isfinite(up).all() or up_norm < 1e-6:
+            raise ValueError(f"Invalid expected_up_in_arm_base={expected_up_in_arm_base!r}")
+        expected_up = up / up_norm
+    else:
+        eff_side = "left" if hand_side is None else hand_side
+        if eff_side not in VALID_HAND_SIDES:
+            raise ValueError(f"Invalid hand_side={hand_side!r}; expected {VALID_HAND_SIDES}")
+        T_world_arm = get_world_from_arm_base_transform(eff_side)
+        expected_up = T_world_arm[:3, :3].T @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        expected_up = expected_up / float(np.linalg.norm(expected_up))
+
+    x00, y00 = float(c00_board_xy_m[0]), float(c00_board_xy_m[1])
+    x30, y30 = float(c30_board_xy_m[0]), float(c30_board_xy_m[1])
+    x04, y04 = float(c04_board_xy_m[0]), float(c04_board_xy_m[1])
+    exp_nx = math.hypot(x30 - x00, y30 - y00)
+    exp_ny = math.hypot(x04 - x00, y04 - y00)
+    if not (math.isfinite(exp_nx) and math.isfinite(exp_ny)) or exp_nx < 1e-3 or exp_ny < 1e-3:
+        raise ValueError("Degenerate nominal board corner coordinates")
+
     vx = p30 - p00
     nx = float(np.linalg.norm(vx))
-    if nx < 1e-4:
-        raise ValueError("Degenerate 3-point calibration: corner (0,0) and (3,0) coincide")
+    if nx < 1e-2:
+        raise ValueError(
+            f"Degenerate 3-point calibration: edge (0,0)->(3,0) too short ({nx:.4f} m, expected ~{exp_nx:.4f} m)"
+        )
     ex = vx / nx
 
     vy_raw = p04 - p00
+    ny_raw = float(np.linalg.norm(vy_raw))
+    if ny_raw < 1e-2:
+        raise ValueError(
+            f"Degenerate 3-point calibration: edge (0,0)->(0,4) too short ({ny_raw:.4f} m, expected ~{exp_ny:.4f} m)"
+        )
+    ey_raw = vy_raw / ny_raw
+    cos_xy = abs(float(np.dot(ex, ey_raw)))
+    if cos_xy >= float(max_non_orthogonality):
+        raise ValueError(
+            f"Non-orthogonal or collinear 3-point calibration: |dot(ex, ey_raw)|={cos_xy:.4f} >= {max_non_orthogonality:.2f} "
+            "(check corner points p_c00, p_c30, p_c04)"
+        )
+
     vy_orth = vy_raw - float(np.dot(vy_raw, ex)) * ex
     ny = float(np.linalg.norm(vy_orth))
     if ny < 1e-4:
@@ -548,11 +596,25 @@ def calibrate_board_from_3_points(
     ez = np.cross(ex, ey)
     ez = ez / float(np.linalg.norm(ez))
 
+    up_dot = float(np.dot(ez, expected_up))
+    if up_dot <= 0.5:
+        raise ValueError(
+            f"Inverted or non-upward 3-point board normal: dot(ez, expected_up)={up_dot:.4f} <= 0.5; "
+            "check corner ordering (p_c00, p_c30, p_c04) so board +Z points UP away from the tabletop!"
+        )
+
+    if abs(nx - exp_nx) / exp_nx > float(edge_length_tol_ratio):
+        raise ValueError(
+            f"3-point calibration edge (0,0)->(3,0) length mismatch: measured {nx:.4f} m vs expected {exp_nx:.4f} m "
+            "(check corner ordering p_c00, p_c30, p_c04)"
+        )
+    if abs(ny_raw - exp_ny) / exp_ny > float(edge_length_tol_ratio):
+        raise ValueError(
+            f"3-point calibration edge (0,0)->(0,4) length mismatch: measured {ny_raw:.4f} m vs expected {exp_ny:.4f} m "
+            "(check corner ordering p_c00, p_c30, p_c04)"
+        )
+
     R_arm_board = np.column_stack([ex, ey, ez])
-    # Solve board origin from corner (0,0) local coordinates (x00, y00, 0)
-    x00, y00 = float(c00_board_xy_m[0]), float(c00_board_xy_m[1])
-    x30, y30 = float(c30_board_xy_m[0]), float(c30_board_xy_m[1])
-    x04, y04 = float(c04_board_xy_m[0]), float(c04_board_xy_m[1])
     # Average origin estimate across all 3 points for minimal measurement noise
     o00 = p00 - R_arm_board @ np.array([x00, y00, 0.0])
     o30 = p30 - R_arm_board @ np.array([x30, y30, 0.0])
@@ -761,7 +823,7 @@ class TianjiWorkspaceBounds:
     max_reach_m: float = DEFAULT_MAX_REACH_M
     min_flange_z_m: float = -DEFAULT_MAX_REACH_M
     max_flange_z_m: float = DEFAULT_MAX_REACH_M
-    min_board_flange_z_m: float | None = 0.0
+    min_board_flange_z_m: float | None = DEFAULT_MIN_BOARD_FLANGE_Z_M
 
     def check_flange_xyz(self, xyz_m: Sequence[float] | np.ndarray) -> None:
         p = np.asarray(xyz_m, dtype=np.float64).reshape(3)
@@ -824,6 +886,7 @@ class TianjiMarvinArmAdapter:
         max_following_err_deg: float = DEFAULT_MAX_FOLLOWING_ERR_DEG,
         control_hz: float = DEFAULT_CONTROL_HZ,
         workspace_bounds: TianjiWorkspaceBounds | None = None,
+        allow_nonstandard_board_orientation: bool = False,
         confirm_hardware: bool = False,
         confirm_right_arm_unverified: bool = False,
         robot_factory: Callable[[], tuple[Any, Any]] | None = None,
@@ -872,14 +935,12 @@ class TianjiMarvinArmAdapter:
         self.max_glide_step_m = float(max_glide_step_m)
 
         def_b_xyz, def_b_rpy = default_board_pose_in_arm_base(hand_side)
-        if board_origin_xyz_m is None and board_rpy_deg is None:
-            eff_b_xyz: Sequence[float] = def_b_xyz
-            eff_b_rpy: Sequence[float] = def_b_rpy
-        else:
-            eff_b_xyz = def_b_xyz if board_origin_xyz_m is None else board_origin_xyz_m
-            eff_b_rpy = (0.0, 0.0, 0.0) if board_rpy_deg is None else board_rpy_deg
+        eff_b_xyz: Sequence[float] = def_b_xyz if board_origin_xyz_m is None else board_origin_xyz_m
+        eff_b_rpy: Sequence[float] = def_b_rpy if board_rpy_deg is None else board_rpy_deg
         self.board_origin_xyz_m = np.asarray(eff_b_xyz, dtype=np.float64).reshape(3).copy()
         self.board_rpy_deg = np.asarray(eff_b_rpy, dtype=np.float64).reshape(3).copy()
+        self.allow_nonstandard_board_orientation = bool(allow_nonstandard_board_orientation)
+        self._validate_board_orientation()
         self.nominal_palm_in_knob_xyz_m = np.asarray(nominal_palm_in_knob_xyz_m, dtype=np.float64).reshape(3).copy()
         self.nominal_palm_quat_wxyz = np.asarray(nominal_palm_quat_wxyz, dtype=np.float64).reshape(4).copy()
         self.orient_rpy_deg = self._validate_orient_rpy_deg(orient_rpy_deg)
@@ -920,6 +981,21 @@ class TianjiMarvinArmAdapter:
                 f"orient_rpy_deg={arr.tolist()} deg exceeds safe orientation cap +/-{self.max_orient_rpy_deg:.1f} deg"
             )
         return arr
+
+    def _validate_board_orientation(self) -> np.ndarray:
+        """Verify board normal +Z_board points upward (+Z_world, dot > 0.5) on the column side-mount rig."""
+        T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
+        if not self.allow_nonstandard_board_orientation:
+            T_world_arm = get_world_from_arm_base_transform(self.hand_side)
+            ez_world = T_world_arm[:3, :3] @ T_base_board[:3, 2]
+            if not np.isfinite(ez_world).all() or float(ez_world[2]) <= 0.5:
+                raise TianjiSafetyAbortError(
+                    f"Board orientation board_rpy_deg={np.round(self.board_rpy_deg, 3).tolist()} deg produces "
+                    f"non-upward world normal ez_world={np.round(ez_world, 4).tolist()} (z={float(ez_world[2]):.4f} <= 0.5) "
+                    f"on column side-mounted {self.hand_side} arm; pass calibrated side-mount board_rpy_deg "
+                    "(or allow_nonstandard_board_orientation=True for non-column rigs)."
+                )
+        return T_base_board
 
     def _assert_not_estopped(self) -> None:
         if self.estop_latched:
@@ -1178,12 +1254,19 @@ class TianjiMarvinArmAdapter:
             )
         return solved
 
-    def _validate_trajectory_deg(self, q0: np.ndarray, traj: np.ndarray) -> None:
-        """Pre-validate ENTIRE trajectory against joint limits, J6-J7 coupling, and max_step_deg before sending step 0."""
+    def _validate_trajectory_deg(
+        self,
+        q0: np.ndarray,
+        traj: np.ndarray,
+        *,
+        check_workspace_fk: bool = True,
+    ) -> None:
+        """Pre-validate ENTIRE trajectory against joint limits, J6-J7 coupling, max_step_deg, and FK workspace/floor guards."""
         prev = np.asarray(q0, dtype=np.float64).reshape(7)
         v0 = check_tianji_joint_limits_deg(prev, check_coupling=True)
         if v0:
             raise TianjiSafetyAbortError("Trajectory start violates MARVIN limits: " + "; ".join(v0))
+        n_pts = int(len(traj))
         for idx, q_pt in enumerate(traj):
             q = np.asarray(q_pt, dtype=np.float64).reshape(7)
             violations = check_tianji_joint_limits_deg(q, check_coupling=True)
@@ -1195,6 +1278,26 @@ class TianjiMarvinArmAdapter:
                     f"Trajectory step {idx} delta {step_max:.3f} deg exceeds max_step_deg={self.max_step_deg:.3f} deg"
                 )
             prev = q
+
+        # Enforce spherical reach and board-frame tabletop floor guard across the planned trajectory via FK
+        if check_workspace_fk and self._kine is not None and n_pts > 0:
+            T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
+            if n_pts <= 100:
+                sample_indices = list(range(n_pts))
+            else:
+                stride = max(1, min(10, n_pts // 30))
+                sample_indices = list(range(0, n_pts, stride))
+                if sample_indices[-1] != n_pts - 1:
+                    sample_indices.append(n_pts - 1)
+            for idx in sample_indices:
+                T_flange = self.fk_flange_se3_m(traj[idx])
+                try:
+                    self.workspace_bounds.check_flange_xyz(T_flange[:3, 3])
+                    self.workspace_bounds.check_flange_in_board_frame(T_flange, T_base_board)
+                except TianjiSafetyAbortError as exc:
+                    raise TianjiSafetyAbortError(
+                        f"Trajectory step {idx}/{n_pts} FK workspace/floor violation: {exc}"
+                    ) from exc
 
     def _send_joint_target_deg(self, q7_deg: np.ndarray) -> None:
         self._assert_not_estopped()
@@ -1364,7 +1467,7 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError(f"ARM INTERLOCK: retract_safe requires strictly positive lift_z_m > 0, got {lift_z_m!r}")
         st = self.read_state()
         T_palm_now = self.fk_palm_se3_m(st["q_deg"])
-        T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
+        T_base_board = self._validate_board_orientation()
         board_up_in_arm_base = T_base_board[:3, 2]
         T_retract = T_palm_now.copy()
         T_retract[:3, 3] = T_palm_now[:3, 3] + board_up_in_arm_base * float(lift_z_m)

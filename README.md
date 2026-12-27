@@ -8,7 +8,7 @@
 [![RL](https://img.shields.io/badge/RL-PyTorch%20%7C%20SB3%20PPO-EE4C2C?style=flat-square)](https://stable-baselines3.readthedocs.io/)
 [![Hardware](https://img.shields.io/badge/Platform-Tianji%20MARVIN%20M6--S%20%2B%20A3.2__v1.2%20(27--DoF)-2EA44F?style=flat-square)](#tianji-marvin-m6-s--a32_v12-27-dof-column-side-mount-assembly)
 [![SDK](https://img.shields.io/badge/Control-A3%20SDK%202.0.0%20%7C%20%E2%89%A44.0N%20%7C%202%C3%972%20Matrix-FF6F00?style=flat-square)](#real-hardware-readiness--three-tier-gono-go-checklist)
-[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-106%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
+[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-110%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
 [![Playback](https://img.shields.io/badge/All%20Videos-1.0x%20Real%20Sim%20Time-8957E5?style=flat-square)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.4.0)
 
 *Pure finger-contact manipulation — zero tool/knob actuators, zero external torque injection, zero weld constraints, `0.0` privileged leakage, and strictly `0.0°` wrist yaw.*
@@ -24,7 +24,7 @@
 Full-arm real-hardware integration aligned strictly to `AGIMani/robot-sim-platform` (`rig.json`, `dual_tianji.urdf`, `tabletop_scene`): **Tianji MARVIN M6-S-CCS-696-V4.0 (7-DoF)** arms side-mounted at **`z = 1.23 m`** on a **`100 mm × 100 mm × 1.50 m`** vertical center column with ground footplate (`0.40 × 0.45 × 0.03 m`), 6-piece flange adapter (`T_sdk_flange_from_v12_palm`: `xyz = [-0.82, ±0.02, +22.14] mm`), and official **`A3.2_v1.2` (20-DoF, left & right, 24 convex hulls/hand)** under **`A3 C++ Control SDK 2.0.0`** (`AA 55` + CRC-16 Modbus over USB CDC / TCP `5001`, strict rotary caps, fail-closed chirality & E-stop guards).
 
 - **Verified `robot-sim-platform` Workbench Geometry (Both Arms)**: Birch board placed flush on the `1.2 × 0.8 m` tabletop (`z_top = 0.750 m`) at `world_xyz = [-0.28, -0.06, +0.750] m` (left) / `[+0.28, -0.06, +0.750] m` (right), `world_rpy = [0, 0, +90°]` — **`<= 0.049 mm`** IK position error, **`<= 0.011°`** orientation error, **`>= 18.9°`** joint-limit margin across all 7 joints × 40 hole/clearance poses (`>= 25.0°` left), **`>= 21.6°`** Pilot-CCS J6–J7 coupling margin, and **`0.000 N`** collision across column, ground footplate, workbench table, birch board, neighbor knobs, and arm links.
-- **Clean Arm/Hand Control Split & Side-Mount Coordinate Safety**: The 7-DoF Tianji arm executes bounded quintic lift/glide/lower transits with fingers verified open, then **rigidly locks the wrist** (`<= 0.26 mm` / `<= 0.037°` max drift) while the 50 Hz pure-NumPy `A3.2_v1.2` policy tightens each knob (`≤ 4.0 N` force budget, `0.0` privileged leakage). Because MARVIN `fx_kine` operates in arm local base coordinates (`Base_L`/`Base_R`, where `+Z` is horizontal out of the column), `retract_safe()` lifts strictly along the **board surface normal `+Z_board` (= world UP)**, `TianjiWorkspaceBounds` enforces a board-frame tabletop floor guard, and `calibrate_board_from_3_points()` recovers exact `T_arm_base_from_board` directly from 3 measured MARVIN FK corner points.
+- **Clean Arm/Hand Control Split & Side-Mount Coordinate Safety**: The 7-DoF Tianji arm executes bounded quintic lift/glide/lower transits with fingers verified open, then **rigidly locks the wrist** (`<= 0.26 mm` / `<= 0.037°` max drift) while the 50 Hz pure-NumPy `A3.2_v1.2` policy tightens each knob (`≤ 4.0 N` force budget, `0.0` privileged leakage). Because MARVIN `fx_kine` operates in arm local base coordinates (`Base_L`/`Base_R`, where `+Z` is horizontal out of the column), `retract_safe()` lifts strictly along the **board surface normal `+Z_board` (= world UP)**, `TianjiWorkspaceBounds` enforces a hand-length SDK flange floor (`z_board >= 0.140 m`, vs nominal screwing flange `~0.180 m` and fingertips `0..11 mm`) verified by FK across every planned quintic trajectory, and `calibrate_board_from_3_points()` recovers exact `T_arm_base_from_board` while rejecting inverted normals or non-orthogonal/degenerate corners.
 
 <table>
   <tr>
@@ -254,8 +254,8 @@ dexterous-screwing/
 │   └── a32-*.md                        # Dated experiment & verification reports for core benchmarks
 ├── scripts/
 │   └── repo_guard.py                   # Public-safe hygiene check (secrets/IPs, forbidden files, bloat, Markdown links & Python AST syntax)
-├── tests/                              # 106 pure-CPU 0-GPU unit & contract tests across 9 suites:
-│   ├── test_tianji_arm_adapter.py      #   24 tests: Tianji column side-mount (z=1.23m), board-normal retract, 3-pt cal, A3.2 wire bridge, preflight & E-stop
+├── tests/                              # 110 pure-CPU 0-GPU unit & contract tests across 9 suites:
+│   ├── test_tianji_arm_adapter.py      #   28 tests: Tianji column side-mount (z=1.23m), board-normal retract, 3-pt cal, 140mm flange/FK trajectory guards, A3.2 wire bridge & E-stop
 │   ├── test_v12_sdk200_dual_hand.py    #   19 tests: A3.2_v1.2 symmetry, SDK 2.0.0 rotary/stroke kinematics, chirality guard & dual bundle
 │   ├── test_tactile_proxy.py           #   12 tests: 6-slot kFunTouchData (0x04) proxy, DR bounds, NaN masking & 2x2 modality contract
 │   ├── test_screwdriver_reorient_rl.py #   12 tests: Demo 1 2x2 RL smoke, zero leakage, dry-run & modality/safety guards
@@ -268,7 +268,7 @@ dexterous-screwing/
 └── README.md
 ```
 
-Run public-repo hygiene and the full 0-GPU CPU test suite (`106` tests total):
+Run public-repo hygiene and the full 0-GPU CPU test suite (`110` tests total):
 
 ```bash
 CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 scripts/repo_guard.py

@@ -52,6 +52,7 @@ from a32_knob_sim2real.tianji_arm import (
     get_flange_from_palm_transform,
     get_world_from_arm_base_transform,
     palm_pose_to_flange_pose,
+    pose_xyz_rpy_to_se3,
     probe_tianji_sdk_environment,
     require_bundle_hand_pose,
     rotation_error_deg,
@@ -69,6 +70,7 @@ def run_preflight_checks(
     hand_hardware_config: Path | str | None = None,
     board_origin_xyz_m: Sequence[float] | None = None,
     board_rpy_deg: Sequence[float] | None = None,
+    allow_nonstandard_board_orientation: bool = False,
     orient_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
     run_dry_run: bool = False,
     n_screws: int = 20,
@@ -80,12 +82,8 @@ def run_preflight_checks(
         raise ValueError(f"Invalid task={task!r}; expected 'single_screw' or 'multi_screw'")
 
     def_b_xyz, def_b_rpy = default_board_pose_in_arm_base(hand_side)
-    if board_origin_xyz_m is None and board_rpy_deg is None:
-        eff_board_xyz = def_b_xyz
-        eff_board_rpy = def_b_rpy
-    else:
-        eff_board_xyz = def_b_xyz if board_origin_xyz_m is None else tuple(float(v) for v in board_origin_xyz_m)
-        eff_board_rpy = (0.0, 0.0, 0.0) if board_rpy_deg is None else tuple(float(v) for v in board_rpy_deg)
+    eff_board_xyz = def_b_xyz if board_origin_xyz_m is None else tuple(float(v) for v in board_origin_xyz_m)
+    eff_board_rpy = def_b_rpy if board_rpy_deg is None else tuple(float(v) for v in board_rpy_deg)
 
     bpath = Path(bundle_path)
     report: dict[str, Any] = {
@@ -108,6 +106,17 @@ def run_preflight_checks(
         "warnings": [],
         "blocking_issues": [],
     }
+
+    # Verify board normal points upward (+Z_world, dot > 0.5) on column side-mount rig
+    T_w_arm = get_world_from_arm_base_transform(hand_side)
+    T_base_board = pose_xyz_rpy_to_se3(eff_board_xyz, np.deg2rad(eff_board_rpy))
+    ez_world = T_w_arm[:3, :3] @ T_base_board[:3, 2]
+    report["board_in_arm_base"]["board_normal_world"] = np.round(ez_world, 6).tolist()
+    if not allow_nonstandard_board_orientation and (not np.isfinite(ez_world).all() or float(ez_world[2]) <= 0.5):
+        report["blocking_issues"].append(
+            f"Board orientation board_rpy_deg={list(eff_board_rpy)} deg yields non-upward world normal "
+            f"{np.round(ez_world, 4).tolist()} (z={float(ez_world[2]):.4f} <= 0.5) on column side-mounted {hand_side} arm"
+        )
 
     # 1. Bundle integrity check
     dual_manifest_ok = False
