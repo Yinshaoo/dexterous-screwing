@@ -1158,6 +1158,8 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
         q0 = np.zeros(20, dtype=np.float64)
         s_touch = _MockA3WireStream(q0, hand_side_code=2, emit_touch=True)
         with A3HandTransportBridge(hand_side="left", stream=s_touch) as br:
+            # Enqueue fresh in-window FUN 0x04 packets so zero_touch() calibrates from live window samples
+            s_touch._enqueue_telem()
             br.zero_touch(window_s=0.05)
             slots_zeroed = br.get_touch_slots()
             # Raw max on slots 0..2 was 600, so after zero_touch() all values <= 600 subtract to 0.0 (NaN preserved)

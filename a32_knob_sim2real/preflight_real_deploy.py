@@ -74,6 +74,7 @@ def run_preflight_checks(
     tianji_sdk_root: Path | str | None = None,
     hand_hardware_config: Path | str | None = None,
     board_origin_xyz_m: Sequence[float] | None = None,
+    target_screw_xyz_m: Sequence[float] | None = None,
     board_rpy_deg: Sequence[float] | None = None,
     allow_nonstandard_board_orientation: bool = False,
     orient_rpy_deg: Sequence[float] = (0.0, 0.0, 0.0),
@@ -109,6 +110,7 @@ def run_preflight_checks(
         default_world_xyz = list(DEFAULT_BOARD_IN_WORLD_XYZ_M[hand_side])
         default_world_rpy = list(DEFAULT_BOARD_IN_WORLD_RPY_DEG[hand_side])
     eff_board_xyz = def_b_xyz if board_origin_xyz_m is None else tuple(float(v) for v in board_origin_xyz_m)
+    eff_target_xyz = eff_board_xyz if target_screw_xyz_m is None else tuple(float(v) for v in target_screw_xyz_m)
     eff_board_rpy = def_b_rpy if board_rpy_deg is None else tuple(float(v) for v in board_rpy_deg)
 
     bpath = Path(bundle_path)
@@ -125,6 +127,7 @@ def run_preflight_checks(
         },
         "board_in_arm_base": {
             "xyz_m": list(eff_board_xyz),
+            "target_screw_xyz_m": list(eff_target_xyz),
             "rpy_deg": list(eff_board_rpy),
         },
         "T_world_from_arm_base": np.round(get_world_from_arm_base_transform(hand_side), 6).tolist(),
@@ -304,6 +307,11 @@ def run_preflight_checks(
         for cand in sm_candidates:
             if cand.is_file():
                 sm_data = json.loads(cand.read_text())
+                if sm_data.get("hand_side") != hand_side:
+                    report["blocking_issues"].append(
+                        f"PH2 scene_meta {cand} declares hand_side={sm_data.get('hand_side')!r} != {hand_side!r}"
+                    )
+                    sm_data = {}
                 break
         src_pose = cfg if ("hand_position_m" in cfg and "hand_quaternion_wxyz" in cfg) else sm_data
         if "hand_position_m" in src_pose and "hand_quaternion_wxyz" in src_pose:
@@ -325,7 +333,7 @@ def run_preflight_checks(
         report["blocking_issues"].append(str(exc))
     else:
         T_palm = compute_board_hole_palm_se3(
-            board_origin_xyz_m=eff_board_xyz,
+            board_origin_xyz_m=eff_target_xyz,
             board_rpy_deg=eff_board_rpy,
             hole_xy_m=(0.0, 0.0),
             z_lift_m=0.0,
@@ -341,20 +349,26 @@ def run_preflight_checks(
         fl_xyz, fl_rpy = se3_to_xyz_rpy(T_flange)
         pl_xyz, pl_rpy = se3_to_xyz_rpy(T_palm)
         transform_ok = rt_pos_err_m < 1e-12 and rt_rot_err_deg < 1e-9
-        bounds = (
-            TianjiWorkspaceBounds.for_tool(
+        if task == "ph2_screwdriver":
+            ph2_floor_z = compute_min_board_flange_z_m(
                 tool_length_m=DEFAULT_PH2_TOOL_LENGTH_M,
                 fixture_height_m=DEFAULT_PH2_FIXTURE_HEIGHT_M,
                 grip_overlap_m=DEFAULT_PH2_GRIP_OVERLAP_M,
             )
-            if task == "ph2_screwdriver"
-            else TianjiWorkspaceBounds()
-        )
+            bounds = TianjiWorkspaceBounds.for_tool(
+                tool_length_m=DEFAULT_PH2_TOOL_LENGTH_M,
+                fixture_height_m=DEFAULT_PH2_FIXTURE_HEIGHT_M,
+                grip_overlap_m=DEFAULT_PH2_GRIP_OVERLAP_M,
+                min_world_tabletop_clearance_m=ph2_floor_z,
+            )
+        else:
+            bounds = TianjiWorkspaceBounds()
         bounds_ok = True
         bounds_err = ""
         try:
             bounds.check_flange_xyz(T_flange[:3, 3])
             bounds.check_flange_in_board_frame(T_flange, T_base_board)
+            bounds.check_flange_in_world_tabletop(T_flange, hand_side)
         except Exception as bexc:
             bounds_ok = False
             bounds_err = str(bexc)
@@ -453,6 +467,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--tianji-sdk-root", type=Path, default=None, help="Path to local AGIMani/a3.2-tianji-arm-hand-control clone.")
     p.add_argument("--hand-hardware-config", type=Path, default=None, help="Optional a32_hardware.json path.")
     p.add_argument("--board-origin-xyz", type=_parse_vec3, default=None, help="Board origin x,y,z (m) in MARVIN arm base (default: column side-mount rig).")
+    p.add_argument("--target-screw-xyz", type=_parse_vec3, default=None, help="Target screw pose x,y,z (m) in MARVIN arm base (checked against calibrated board/world floors).")
     p.add_argument("--board-rpy-deg", type=_parse_vec3, default=None, help="Board roll,pitch,yaw (deg) in MARVIN arm base (default: column side-mount rig).")
     p.add_argument("--orient-rpy-deg", type=_parse_vec3, default=(0.0, 0.0, 0.0), help="Extra palm roll,pitch,yaw adjustment (deg).")
     p.add_argument("--fixed-scene-meta", type=Path, default=None, help="Optional PH2 scene_meta.json supplying nominal palm pose.")
@@ -468,6 +483,7 @@ def main(argv: list[str] | None = None) -> None:
         tianji_sdk_root=args.tianji_sdk_root,
         hand_hardware_config=args.hand_hardware_config,
         board_origin_xyz_m=args.board_origin_xyz,
+        target_screw_xyz_m=args.target_screw_xyz,
         board_rpy_deg=args.board_rpy_deg,
         orient_rpy_deg=args.orient_rpy_deg,
         fixed_scene_meta=args.fixed_scene_meta,

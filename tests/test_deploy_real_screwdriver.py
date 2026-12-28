@@ -19,6 +19,7 @@ Covers all 9 hardware-safety & closed-loop contract requirements without real ha
 
 from __future__ import annotations
 
+from collections import deque
 import io
 import json
 import math
@@ -30,6 +31,7 @@ import signal
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from typing import Any, Sequence
@@ -49,8 +51,10 @@ from a32_knob_sim2real.hand_transport import (
     A3HandTransportBridge,
     A3TransportError,
     FrameDecoder,
+    open_hand_and_verify,
     pack_aa55,
 )
+from a32_knob_sim2real.preflight_real_deploy import run_preflight_checks
 from a32_knob_sim2real.sdk_v2 import (
     A3_HAND_MODEL_V12,
     A3_SDK_VERSION,
@@ -276,6 +280,7 @@ def _make_ph2_tianji_arm(
         min_flange_z_m=-0.696,
         max_flange_z_m=0.696,
         min_board_flange_z_m=min_board_flange_z_m,
+        min_world_tabletop_clearance_m=min_board_flange_z_m,
     )
     arm = TianjiMarvinArmAdapter(
         ip="127.0.0.1",
@@ -820,16 +825,26 @@ class TestPH2LiveClosedLoop(unittest.TestCase):
         q_next, q_eff = profile.shape_command_rad(q_cur, q_des_big, q_meas, np.zeros(20), lo, hi, 0.02)
         self.assertLessEqual(float(np.max(np.abs(q_next - q_cur))), profile.slew_rad_s * 0.02 + 1e-9)
 
-        # Even if internal cur_cmd is far ahead of frozen q_meas, tanh admittance caps deflection < e_cap!
+        # Even if internal cur_cmd is far ahead of frozen q_meas, tanh admittance caps deflection < e_cap
+        # (with prev_eff_20 inside the feasible region so slew, deflection, and SDK all hold simultaneously!)
         q_far = np.full(20, 0.50, dtype=np.float64)
-        _, q_eff_sat = profile.shape_command_rad(q_far, q_far, q_meas, np.zeros(20), lo, hi, 0.02)
-        self.assertLess(float(q_eff_sat[4] - q_meas[4]), profile.e_cap_prox_rad + 1e-9)
-        self.assertLess(float(q_eff_sat[7] - q_meas[7]), profile.e_cap_yaw_dist_rad + 1e-9)
+        q_prev_near = np.minimum(q_meas + 0.054, hi - 1e-4)
+        _, q_eff_sat = profile.shape_command_rad(
+            q_far, q_far, q_meas, np.zeros(20), lo, hi, 0.02, prev_eff_20=q_prev_near
+        )
+        self.assertLessEqual(float(q_eff_sat[4] - q_meas[4]), profile.e_cap_prox_rad + 1e-9)
+        self.assertLessEqual(float(q_eff_sat[7] - q_meas[7]), profile.e_cap_yaw_dist_rad + 1e-9)
 
         # Excess closing velocity activates braking (reduces q_eff relative to zero velocity)
-        _, q_eff_fast = profile.shape_command_rad(q_far, q_far, q_meas, np.full(20, 2.0), lo, hi, 0.02)
-        self.assertTrue(np.all(q_eff_fast < q_eff_sat + 1e-9))
-        self.assertLess(float(q_eff_fast[4]), float(q_eff_sat[4]))
+        q_mid = np.full(20, 0.08, dtype=np.float64)
+        _, q_eff_mid_zero = profile.shape_command_rad(
+            q_mid, q_mid, q_meas, np.zeros(20), lo, hi, 0.02, prev_eff_20=q_prev_near
+        )
+        _, q_eff_fast = profile.shape_command_rad(
+            q_mid, q_mid, q_meas, np.full(20, 2.0), lo, hi, 0.02, prev_eff_20=q_prev_near
+        )
+        self.assertTrue(np.all(q_eff_fast < q_eff_mid_zero + 1e-9))
+        self.assertLess(float(q_eff_fast[4]), float(q_eff_mid_zero[4]))
 
         # Lever-arm-scaled per-joint current cutoff rejects 0.70 A on distal pinky DIP (limit ~0.55 A) while allowing 0.70 A on index MCP (1.80 A)!
         curr_ok = np.zeros(20, dtype=np.float64)
@@ -1047,14 +1062,15 @@ class TestPH2LiveClosedLoop(unittest.TestCase):
                     )
                 self.assertIn("MANUAL PRE-PLACEMENT GATE BLOCKED", str(cm_np.exception))
 
-            # Interactive wrong token & non-interactive empty operator ID rejected; 'SEATED' accepted
-            with self.assertRaises(PH2LiveSafetyAbortError):
-                confirm_manual_screwdriver_preplacement(
-                    confirm_screwdriver_preplaced=True,
-                    context={"hand_side": "left"},
-                    confirmation_mode="interactive_tty",
-                    input_fn=lambda _: "YES",
-                )
+            # Interactive wrong token & non-interactive empty operator ID rejected; 'SEATED' accepted (on real TTY)
+            with mock.patch.object(sys.stdin, "isatty", return_value=True):
+                with self.assertRaises(PH2LiveSafetyAbortError):
+                    confirm_manual_screwdriver_preplacement(
+                        confirm_screwdriver_preplaced=True,
+                        context={"hand_side": "left"},
+                        confirmation_mode="interactive_tty",
+                        input_fn=lambda _: "YES",
+                    )
             with self.assertRaises(PH2LiveSafetyAbortError):
                 confirm_manual_screwdriver_preplacement(
                     confirm_screwdriver_preplaced=True,
@@ -1062,12 +1078,13 @@ class TestPH2LiveClosedLoop(unittest.TestCase):
                     confirmation_mode="non_interactive_audit",
                     operator_id="   ",
                 )
-            gate_ok = confirm_manual_screwdriver_preplacement(
-                confirm_screwdriver_preplaced=True,
-                context={"hand_side": "left", "obs_modality": "no_tactile", "readiness_tier": "tier1_left_no_tactile", "arm_backend": "tianji"},
-                confirmation_mode="interactive_tty",
-                input_fn=lambda _: "SEATED",
-            )
+            with mock.patch.object(sys.stdin, "isatty", return_value=True):
+                gate_ok = confirm_manual_screwdriver_preplacement(
+                    confirm_screwdriver_preplaced=True,
+                    context={"hand_side": "left", "obs_modality": "no_tactile", "readiness_tier": "tier1_left_no_tactile", "arm_backend": "tianji"},
+                    confirmation_mode="interactive_tty",
+                    input_fn=lambda _: "SEATED",
+                )
             self.assertTrue(gate_ok["confirmed"])
             self.assertEqual(gate_ok["mode"], "interactive_tty")
 
@@ -1524,7 +1541,8 @@ class TestPH2LiveClosedLoop(unittest.TestCase):
                 stream.emit_touch = False
                 with self.assertRaises(PH2LiveSafetyAbortError) as cm_t3:
                     verify_and_zero_tactile_channel(hand, ctrl.tactile_cfg, window_s=0.05, max_touch_stale_s=0.5)
-                self.assertIn("did not advance", str(cm_t3.exception))
+                msg_t3 = str(cm_t3.exception)
+                self.assertTrue("window-fresh" in msg_t3 or "did not advance" in msg_t3, msg_t3)
 
     def test_19_p1_3_velocity_damping_output_strictly_bounded_by_slew_rad_s(self) -> None:
         """[P1-3] Output step after excess-velocity damping NEVER exceeds slew_rad_s * dt (<= 2.063 deg/tick @ 50 Hz)."""
@@ -1617,7 +1635,7 @@ class TestPH2LiveClosedLoop(unittest.TestCase):
             with A3HandTransportBridge(hand_side="left", stream=stream2) as hand2, arm2:
                 arm2.enter_position_mode()
                 cmds_before = len(rob2.sent_cmds)
-                with self.assertRaises(TianjiSafetyAbortError):
+                with self.assertRaises((PH2LiveSafetyAbortError, TianjiSafetyAbortError)):
                     run_ph2_live_session(
                         ctrl2,
                         hand_transport=hand2,
@@ -1693,6 +1711,655 @@ class TestPH2LiveClosedLoop(unittest.TestCase):
                             )
                     checked += 1
         self.assertGreaterEqual(checked, 10)
+
+    def test_23_p0_r1_sop36_drain_513_chunks_8193_frames_12b_fragments_and_budget_exhaustion(self) -> None:
+        """[P0-R1] SOP 3.6 drain handles 513 chunks, 8193 backlog frames, 12B fragments, half-frames, and budget exhaustion."""
+        q0 = np.zeros(20, dtype=np.float64)
+
+        class _ChunkedBacklogStream(_PH2MockA3WireStream):
+            def __init__(self, chunk_limit: int = 8192):
+                super().__init__(q0, hand_side_code=2, autonomous_telem=False)
+                self._chunk_limit = int(chunk_limit)
+                self._raw_buf = bytearray()
+
+            def push_raw(self, data: bytes) -> None:
+                self._raw_buf.extend(data)
+
+            def read_available(self, max_bytes: int, timeout_s: float) -> bytes:
+                if self.rx_queue:
+                    return super().read_available(max_bytes, timeout_s)
+                if not self._raw_buf:
+                    return b""
+                n = min(max_bytes, self._chunk_limit, len(self._raw_buf))
+                out = bytes(self._raw_buf[:n])
+                del self._raw_buf[:n]
+                return out
+
+        # 23a. 513 single-frame chunks + dead H7 -> drained to 0 bytes, then 0 post-drain new frames -> fail closed!
+        s513 = _ChunkedBacklogStream(chunk_limit=512)
+        with A3HandTransportBridge(hand_side="left", stream=s513, max_telem_stale_s=0.3) as hand:
+            for k in range(513):
+                s513.push_raw(pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q0, tick_ms=100 + 20 * k)))
+            with self.assertRaises(PH2LiveSafetyAbortError) as cm513:
+                drain_and_verify_fresh_hand_telemetry(hand, wait_timeout_s=0.04)
+            self.assertIn("no fresh forward-advancing", str(cm513.exception))
+            self.assertTrue(hand.estop_latched)
+            self.assertEqual(len(s513._raw_buf), 0)
+
+        # 23b. 8193 queued frames (~4.0 MB) + dead H7 -> drained completely, then 0 post-drain new frames -> fail closed!
+        s8193 = _ChunkedBacklogStream(chunk_limit=8192)
+        with A3HandTransportBridge(hand_side="left", stream=s8193, max_telem_stale_s=0.3) as hand:
+            base_frame = pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q0, tick_ms=100))
+            # Build 8192 identical-tick frames + 1 final forward frame (keeps runtime fast while > 8192 frames!)
+            s8193.push_raw(base_frame * 8192)
+            s8193.push_raw(pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q0, tick_ms=120)))
+            with self.assertRaises(PH2LiveSafetyAbortError) as cm8193:
+                drain_and_verify_fresh_hand_telemetry(hand, wait_timeout_s=0.04)
+            self.assertIn("no fresh forward-advancing", str(cm8193.exception))
+            self.assertTrue(hand.estop_latched)
+            self.assertEqual(len(s8193._raw_buf), 0)
+
+        # 23c. 12-byte fragmented frame + dead H7 -> drained completely, 0 post-drain new frames -> fail closed!
+        s12 = _ChunkedBacklogStream(chunk_limit=12)
+        with A3HandTransportBridge(hand_side="left", stream=s12, max_telem_stale_s=0.3) as hand:
+            s12.push_raw(pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q0, tick_ms=200)))
+            with self.assertRaises(PH2LiveSafetyAbortError) as cm12:
+                drain_and_verify_fresh_hand_telemetry(hand, wait_timeout_s=0.04)
+            self.assertIn("no fresh forward-advancing", str(cm12.exception))
+            self.assertTrue(hand.estop_latched)
+
+        # 23d. Truncated half-frame (200 residual undecoded bytes) -> MUST reject as residual half-frame!
+        s_half = _ChunkedBacklogStream(chunk_limit=64)
+        with A3HandTransportBridge(hand_side="left", stream=s_half, max_telem_stale_s=0.3) as hand:
+            full_fr = pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q0, tick_ms=300))
+            s_half.push_raw(full_fr[:200])
+            with self.assertRaises(PH2LiveSafetyAbortError) as cm_half:
+                drain_and_verify_fresh_hand_telemetry(hand, wait_timeout_s=0.04)
+            self.assertIn("residual", str(cm_half.exception).lower())
+            self.assertTrue(hand.estop_latched)
+
+        # 23e. Exhausted drain budget -> MUST fail closed (never treat remaining backlog as post-drain fresh frame!)
+        s_bud = _ChunkedBacklogStream(chunk_limit=512)
+        with A3HandTransportBridge(hand_side="left", stream=s_bud, max_telem_stale_s=0.3) as hand:
+            for k in range(20):
+                s_bud.push_raw(pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q0, tick_ms=400 + 20 * k)))
+            with self.assertRaises(PH2LiveSafetyAbortError) as cm_bud:
+                drain_and_verify_fresh_hand_telemetry(hand, max_drain_rounds=5, wait_timeout_s=0.04)
+            self.assertIn("budget exhausted", str(cm_bud.exception).lower())
+            self.assertTrue(hand.estop_latched)
+
+    def test_24_p0_r2_world_tabletop_0350m_floor_enforced_under_low_3pt_cal_and_fk_waypoints(self) -> None:
+        """[P0-R2] Physical world tabletop 0.350 m floor blocks -100 mm shifted 3-pt cal AND mid-trajectory world dips."""
+        with tempfile.TemporaryDirectory(prefix="test_p0_r2_") as td:
+            bdir, sm_path = _make_synthetic_ph2_bundle(Path(td) / "b", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            _set_bundle_unit_palm_pose(bdir, sm_path, hand_side="left")
+            ctrl = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, dry_run=False)
+            q0 = rad_to_sdk2_deg(ctrl.q_open20, strict=True).astype(np.float64)
+
+            # 24a. 3-point calibration shifted -100 mm in world Z (z_world=0.650 m instead of 0.750 m):
+            # board-frame Z looks safe (~0.353 m >= 0.350 m), but physical world tabletop clearance is ~0.253 m < 0.350 m!
+            T_w_arm = get_world_from_arm_base_transform("left")
+            low_world_xyz = (
+                DEFAULT_PH2_FIXTURE_IN_WORLD_XYZ_M["left"][0],
+                DEFAULT_PH2_FIXTURE_IN_WORLD_XYZ_M["left"][1],
+                DEFAULT_PH2_FIXTURE_IN_WORLD_XYZ_M["left"][2] - 0.100,
+            )
+            T_w_low = pose_xyz_rpy_to_se3(low_world_xyz, np.deg2rad(DEFAULT_PH2_FIXTURE_IN_WORLD_RPY_DEG["left"]))
+            T_arm_low = se3_inverse(T_w_arm) @ T_w_low
+            p00 = (T_arm_low @ np.array([-0.084, -0.124, 0.0, 1.0]))[:3]
+            p30 = (T_arm_low @ np.array([+0.084, -0.124, 0.0, 1.0]))[:3]
+            p04 = (T_arm_low @ np.array([-0.084, +0.124, 0.0, 1.0]))[:3]
+
+            stream = _PH2MockA3WireStream(q0, hand_side_code=2)
+            arm, rob, _ = _make_ph2_tianji_arm(hand_side="left")
+            with A3HandTransportBridge(hand_side="left", stream=stream) as hand, arm:
+                arm.enter_position_mode()
+                cmds_before = len(rob.sent_cmds)
+                with self.assertRaises(TianjiSafetyAbortError) as cm_low3:
+                    run_ph2_live_session(
+                        ctrl,
+                        hand_transport=hand,
+                        arm=arm,
+                        arm_backend="tianji",
+                        confirm_hardware=True,
+                        align_only=True,
+                        fixed_scene_meta=sm_path,
+                        calibration_3pt_arm_m=(p00, p30, p04),
+                        sleep_fn=lambda _: None,
+                    )
+                self.assertIn("world tabletop clearance", str(cm_low3.exception))
+                self.assertEqual(len(rob.sent_cmds), cmds_before)
+
+            # 24b. Shifted board_origin_xyz_m (-0.08 m in world Z) + trajectory waypoint #51 dipping in world Z to 0.295 m:
+            # board-frame Z at step 51 stays > 0.350 m (~0.375 m), ONLY world tabletop check catches the 0.295 m world dip!
+            b_xyz, b_rpy = default_ph2_fixture_pose_in_arm_base("left")
+            arm_w, rob_w, kine_w = _make_ph2_tianji_arm(hand_side="left", flange_offset_board_z_m=0.385)
+
+            def _world_dip_fk(joints: list[float]) -> list[list[float]]:
+                T_mm = np.asarray(_MockMarvinKine.fk(kine_w, joints), dtype=np.float64)
+                if 4.26 <= float(joints[1]) <= 4.30:
+                    T_mm[0, 3] -= 90.0  # drops world clearance from 0.385 m to 0.295 m!
+                return T_mm.tolist()
+
+            kine_w.fk = _world_dip_fk  # type: ignore[method-assign]
+            with arm_w:
+                arm_w.enter_position_mode()
+                # Shift board_origin lower by 80 mm in arm-base X (= world Z) so board-frame height at step 51 is 0.375 m!
+                arm_w.board_origin_xyz_m = np.asarray(b_xyz, dtype=np.float64) - np.array([0.080, 0.0, 0.0])
+                traj = np.tile(np.array([0.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0]), (120, 1))
+                traj[:, 1] = np.linspace(0.0, 10.0, 120)
+                traj[51, 1] = 4.28
+                with self.assertRaises(TianjiSafetyAbortError) as cm_wfk:
+                    arm_w._validate_trajectory_deg(np.array([0.0, 0.0, -90.0, -45.0, 0.0, 0.0, 0.0]), traj)
+                self.assertIn("step 51/120", str(cm_wfk.exception))
+                self.assertIn("world tabletop clearance", str(cm_wfk.exception))
+
+    def test_25_p0_r3_same_batch_intermediate_overcurrent_mit_fault_joint7_and_444b_cannot_be_masked(self) -> None:
+        """[P0-R3] Same-batch 4.122 A, MIT fault 0x04, joint-7 1.099 A, or 444B missing-MIT followed by healthy frame MUST E-stop & never retract."""
+        with tempfile.TemporaryDirectory(prefix="test_p0_r3_") as td:
+            bdir, sm_path = _make_synthetic_ph2_bundle(Path(td) / "b", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            _set_bundle_unit_palm_pose(bdir, sm_path, hand_side="left")
+            ctrl0 = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, dry_run=False)
+            q0 = rad_to_sdk2_deg(ctrl0.q_open20, strict=True).astype(np.float64)
+
+            def _make_444b_payload(tick_ms: int) -> bytes:
+                return _encode_telem_payload(q0, tick_ms=tick_ms)[:444]
+
+            def _make_joint7_overcurrent_payload(tick_ms: int) -> bytes:
+                # Joint 7 (index_dip) maps to self slot 4? Check via _SDK2_JOINT_SPECS:
+                from a32_knob_sim2real.sdk_v2 import _SDK2_JOINT_SPECS
+
+                dest_j7 = _SDK2_JOINT_SPECS[7][3]
+                raw = bytearray(_encode_telem_payload(q0, tick_ms=tick_ms, self_iq_counts=50.0))
+                # Overwrite slot dest_j7 iq_meas (float at offset 12 + 24*slot + 8): 800 counts * 0.001374 = 1.0992 A > 0.5956 A
+                struct.pack_into("<f", raw, 12 + 24 * dest_j7 + 8, 800.0)
+                return bytes(raw)
+
+            for case_name, bad_payload_fn in (
+                ("global_4_122A", lambda tk: _encode_telem_payload(q0, tick_ms=tk, self_iq_counts=3000.0)),
+                ("mit_fault_0x04", lambda tk: _encode_telem_payload(q0, tick_ms=tk, mit_fault=0x04)),
+                ("joint7_1_099A", _make_joint7_overcurrent_payload),
+                ("444B_missing_mit", _make_444b_payload),
+            ):
+                with self.subTest(case=case_name):
+                    ctrl = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, dry_run=False)
+
+                    class _MaskedBatchStream(_PH2MockA3WireStream):
+                        def _enqueue_telem(self) -> None:
+                            # On the final (6th) batch, send [BAD frame + HEALTHY frame] concatenated in the SAME poll batch!
+                            if self.batch_count == 6:
+                                self.tick_ms += 20
+                                bad_p = bad_payload_fn(self.tick_ms)
+                                self.tick_ms += 20
+                                ok_p = _encode_telem_payload(self.q_deg, tick_ms=self.tick_ms, self_iq_counts=100.0)
+                                self.rx_queue.append(pack_aa55(A3_FUN_HAND_TELEM, bad_p) + pack_aa55(A3_FUN_HAND_TELEM, ok_p))
+                                return
+                            super()._enqueue_telem()
+
+                    stream = _MaskedBatchStream(q0, hand_side_code=2)
+                    arm, rob, _ = _make_ph2_tianji_arm(hand_side="left")
+                    retracted = {"called": False}
+                    arm.retract_safe = lambda *a, **k: retracted.__setitem__("called", True) or {}  # type: ignore[method-assign]
+                    with A3HandTransportBridge(hand_side="left", stream=stream) as hand, arm:
+                        arm.enter_position_mode()
+                        with self.assertRaises((PH2LiveSafetyAbortError, A3TransportError)):
+                            run_ph2_live_session(
+                                ctrl,
+                                hand_transport=hand,
+                                arm=arm,
+                                arm_backend="tianji",
+                                confirm_hardware=True,
+                                confirm_screwdriver_preplaced=True,
+                                preplace_operator_id="op_r3",
+                                preplace_confirmation_mode="non_interactive_audit",
+                                fixed_scene_meta=sm_path,
+                                seconds=0.10,
+                                sleep_fn=lambda _: None,
+                            )
+                        self.assertFalse(retracted["called"], f"{case_name} must NEVER retract!")
+                        self.assertTrue(hand.estop_latched)
+                        self.assertTrue(arm.estop_latched)
+                        self.assertEqual(rob.state[0], 0)
+
+    def test_26_p0_r4_tail_telemetry_cutoff_zero_post_cmd_frames_blocks_open_and_retract(self) -> None:
+        """[P0-R4] Telemetry cutoff right after final driving tick (0 post-cmd frames) blocks open_hand_and_verify & retract_safe."""
+        with tempfile.TemporaryDirectory(prefix="test_p0_r4_") as td:
+            bdir, sm_path = _make_synthetic_ph2_bundle(Path(td) / "b", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            _set_bundle_unit_palm_pose(bdir, sm_path, hand_side="left")
+            ctrl = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, dry_run=False)
+            q_open_deg = ctrl.safe_release_target_sdk2_deg().astype(np.float64)
+
+            # 26a. Live session: telemetry stops on batch 6 (final driving tick) while cached pose is ALREADY at q_open_deg (< tol)!
+            stream = _PH2MockA3WireStream(q_open_deg, hand_side_code=2, autonomous_telem=False, stop_telemetry_after=6)
+            # Supply fresh frames during initial SOP 3.6 drains only (before driving starts)
+            orig_read = stream.read_available
+
+            def _pre_drive_only_read(max_bytes: int, timeout_s: float) -> bytes:
+                if not stream.rx_queue and timeout_s > 0.0 and stream.batch_count < 6:
+                    stream._enqueue_telem()
+                return orig_read(max_bytes, timeout_s)
+
+            stream.read_available = _pre_drive_only_read  # type: ignore[method-assign]
+            arm, rob, _ = _make_ph2_tianji_arm(hand_side="left")
+            retracted = {"called": False}
+            arm.retract_safe = lambda *a, **k: retracted.__setitem__("called", True) or {}  # type: ignore[method-assign]
+            with A3HandTransportBridge(hand_side="left", stream=stream, max_telem_stale_s=0.5) as hand, arm:
+                arm.enter_position_mode()
+                with self.assertRaises(PH2LiveSafetyAbortError) as cm_tail:
+                    run_ph2_live_session(
+                        ctrl,
+                        hand_transport=hand,
+                        arm=arm,
+                        arm_backend="tianji",
+                        confirm_hardware=True,
+                        confirm_screwdriver_preplaced=True,
+                        preplace_operator_id="op_r4",
+                        preplace_confirmation_mode="non_interactive_audit",
+                        fixed_scene_meta=sm_path,
+                        seconds=0.10,
+                        sleep_fn=lambda _: None,
+                    )
+                self.assertIn("TAIL WATCHDOG", str(cm_tail.exception))
+                self.assertFalse(retracted["called"])
+                self.assertTrue(hand.estop_latched)
+                self.assertTrue(arm.estop_latched)
+
+            # 26b. Direct open_hand_and_verify() with already-open cached pose + dead telemetry after command -> MUST fail closed!
+            s_dead = _PH2MockA3WireStream(q_open_deg, hand_side_code=2, autonomous_telem=False, stop_telemetry_after=1)
+            with A3HandTransportBridge(hand_side="left", stream=s_dead, max_telem_stale_s=0.5) as hand_d:
+                with self.assertRaises(A3TransportError) as cm_open:
+                    open_hand_and_verify(hand_d, q_open_deg, timeout_s=0.05, sleep_fn=lambda _: None)
+                self.assertIn("post-command", str(cm_open.exception))
+                self.assertTrue(hand_d.estop_latched)
+
+    def test_27_p0_r5_locked_arm_watchdog_catches_preplace_transient_drop_and_post_tail_drift(self) -> None:
+        """[P0-R5] Background monitor catches transient 1->0->1 arm drop during pre-placement wait; post-tail 1.0 deg drift blocks retract."""
+        with tempfile.TemporaryDirectory(prefix="test_p0_r5_") as td:
+            bdir, sm_path = _make_synthetic_ph2_bundle(Path(td) / "b", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            _set_bundle_unit_palm_pose(bdir, sm_path, hand_side="left")
+
+            # 27a. Transient 1 -> 0 -> 1 drop DURING confirm_manual_screwdriver_preplacement wait -> aborted with ticks==0!
+            ctrl_a = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, dry_run=False)
+            q0 = rad_to_sdk2_deg(ctrl_a.q_open20, strict=True).astype(np.float64)
+            stream_a = _PH2MockA3WireStream(q0, hand_side_code=2)
+            arm_a, rob_a, _ = _make_ph2_tianji_arm(hand_side="left")
+
+            def _preplace_hook_with_transient_drop(_ctx: dict[str, Any]) -> bool:
+                time.sleep(0.03)
+                rob_a.state[0] = 0  # transient drop to idle!
+                time.sleep(0.06)
+                rob_a.state[0] = 1  # recovers BEFORE operator confirms!
+                time.sleep(0.03)
+                return True
+
+            audit_a = Path(td) / "audit_transient.json"
+            with A3HandTransportBridge(hand_side="left", stream=stream_a) as hand_a, arm_a:
+                arm_a.enter_position_mode()
+                with self.assertRaises(PH2LiveSafetyAbortError) as cm_tr:
+                    run_ph2_live_session(
+                        ctrl_a,
+                        hand_transport=hand_a,
+                        arm=arm_a,
+                        arm_backend="tianji",
+                        confirm_hardware=True,
+                        confirm_screwdriver_preplaced=True,
+                        preplace_confirm_hook=_preplace_hook_with_transient_drop,
+                        fixed_scene_meta=sm_path,
+                        seconds=0.10,
+                        audit_log_path=audit_a,
+                        sleep_fn=lambda _: None,
+                    )
+                self.assertIn("pre-placement wait", str(cm_tr.exception))
+                self.assertTrue(hand_a.estop_latched)
+                self.assertTrue(arm_a.estop_latched)
+            rec_a = json.loads(audit_a.read_text())
+            self.assertEqual(rec_a["runtime_metrics"]["ticks"], 0)
+
+            # 27b. 1.0 deg wrist drift injected AFTER final driving tick -> caught before release/retract, NO retract!
+            ctrl_b = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, dry_run=False)
+            stream_b = _PH2MockA3WireStream(q0, hand_side_code=2)
+            arm_b, rob_b, _ = _make_ph2_tianji_arm(hand_side="left")
+            retracted_b = {"called": False}
+            arm_b.retract_safe = lambda *a, **k: retracted_b.__setitem__("called", True) or {}  # type: ignore[method-assign]
+            orig_send_b = stream_b.write_all
+
+            def _inject_drift_on_tail(data: bytes) -> None:
+                orig_send_b(data)
+                if stream_b.batch_count == 6:
+                    # 1.0 deg > 0.50 deg drift right after final driving tick!
+                    rob_b.q_deg[0][0] += 1.0
+
+            stream_b.write_all = _inject_drift_on_tail  # type: ignore[method-assign]
+            with A3HandTransportBridge(hand_side="left", stream=stream_b) as hand_b, arm_b:
+                arm_b.enter_position_mode()
+                with self.assertRaises(PH2LiveSafetyAbortError) as cm_dr:
+                    run_ph2_live_session(
+                        ctrl_b,
+                        hand_transport=hand_b,
+                        arm=arm_b,
+                        arm_backend="tianji",
+                        confirm_hardware=True,
+                        confirm_screwdriver_preplaced=True,
+                        preplace_operator_id="op_dr",
+                        preplace_confirmation_mode="non_interactive_audit",
+                        fixed_scene_meta=sm_path,
+                        seconds=0.10,
+                        sleep_fn=lambda _: None,
+                    )
+                self.assertIn("ARM LOCK DRIFT ABORT", str(cm_dr.exception))
+                self.assertFalse(retracted_b["called"])
+                self.assertTrue(hand_b.estop_latched)
+                self.assertTrue(arm_b.estop_latched)
+
+    def test_28_p1_r1_honest_arm_and_hand_stop_wire_failure_reporting(self) -> None:
+        """[P1-R1] arm.send_cmd OSError reports marvin_state0_dispatched=False & clean_shutdown=False; missing MIT hold reports False."""
+        with tempfile.TemporaryDirectory(prefix="test_p1_r1_") as td:
+            bdir, sm_path = _make_synthetic_ph2_bundle(Path(td) / "b", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            _set_bundle_unit_palm_pose(bdir, sm_path, hand_side="left")
+            ctrl = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, dry_run=False)
+            q0 = rad_to_sdk2_deg(ctrl.q_open20, strict=True).astype(np.float64)
+
+            # 28a. arm.send_cmd() fails with OSError when setting state=0 at clean shutdown -> marvin_state0_dispatched=False!
+            stream = _PH2MockA3WireStream(q0, hand_side_code=2)
+            arm, rob, _ = _make_ph2_tianji_arm(hand_side="left")
+            orig_send_cmd = rob.send_cmd
+
+            def _fail_state0_send_cmd() -> bool:
+                if rob._pending_state is not None and rob._pending_state[1] == 0:
+                    raise OSError("marvin ethernet link down")
+                return orig_send_cmd()
+
+            rob.send_cmd = _fail_state0_send_cmd  # type: ignore[method-assign]
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                with A3HandTransportBridge(hand_side="left", stream=stream) as hand, arm:
+                    arm.enter_position_mode()
+                    res = run_ph2_live_session(
+                        ctrl,
+                        hand_transport=hand,
+                        arm=arm,
+                        arm_backend="tianji",
+                        confirm_hardware=True,
+                        confirm_screwdriver_preplaced=True,
+                        preplace_operator_id="op_stop",
+                        preplace_confirmation_mode="non_interactive_audit",
+                        fixed_scene_meta=sm_path,
+                        seconds=0.04,
+                        sleep_fn=lambda _: None,
+                    )
+            self.assertFalse(res["safety_gates"]["marvin_state0_dispatched"])
+            self.assertFalse(res["safety_gates"]["clean_shutdown_dispatched"])
+            self.assertIn("OSError", str(res["safety_gates"]["marvin_estop_error"]))
+            self.assertEqual(rob.state[0], 1)  # verify robot truly did NOT transition to state=0
+            self.assertIn("PHYSICAL E-STOP", stderr_buf.getvalue())
+
+            # 28b. Hand estop() with latest_telem=None (skipped MIT hold) MUST report mit_hold_ok=False & wire_ok=False!
+            s_nomit = _PH2MockA3WireStream(q0, hand_side_code=2)
+            with A3HandTransportBridge(hand_side="left", stream=s_nomit) as hand_nm:
+                hand_nm.latest_telem = None
+                ok = hand_nm.estop("no_telem_test")
+                self.assertFalse(ok)
+                self.assertTrue(hand_nm.last_estop_fun21_ok)
+                self.assertFalse(hand_nm.last_estop_mit_hold_ok)
+                self.assertFalse(hand_nm.last_estop_wire_ok)
+                self.assertIn("mit_hold:skipped_no_telemetry", hand_nm.last_estop_error)
+
+    def test_29_p1_r2_tier3_zero_touch_rejects_mid_window_dropout_and_unfresh_cached_slots(self) -> None:
+        """[P1-R2] zero_touch() rejects mid-window tactile dropout > max_gap_s AND never promotes stale cached slots."""
+        with tempfile.TemporaryDirectory(prefix="test_p1_r2_") as td:
+            bdir, _ = _make_synthetic_ph2_bundle(Path(td) / "b", hand_side="left", obs_modality=MODALITY_WITH_TACTILE)
+            _set_calibrated_tactile_bundle(bdir)
+            ctrl = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_WITH_TACTILE, dry_run=False)
+            q0 = rad_to_sdk2_deg(ctrl.q_open20, strict=True).astype(np.float64)
+
+            # 29a. Mid-window dropout (silent for 0.14 s > max_touch_stale_s=0.07 s, then resumes) -> MUST fail closed!
+            class _DropoutTouchStream(_PH2MockA3WireStream):
+                def __init__(self) -> None:
+                    super().__init__(q0, hand_side_code=2, emit_touch=True, autonomous_telem=False)
+                    self.zero_start: float | None = None
+
+                def read_available(self, max_bytes: int, timeout_s: float) -> bytes:
+                    if self.rx_queue:
+                        return super().read_available(max_bytes, timeout_s)
+                    if self.zero_start is not None:
+                        elapsed = time.monotonic() - self.zero_start
+                        # Silent gap between 0.01 s and 0.15 s (> 0.07 s max_gap_s), then resumes!
+                        if elapsed > 0.15:
+                            self._enqueue_telem()
+                            return super().read_available(max_bytes, timeout_s)
+                    if timeout_s > 0.0:
+                        time.sleep(min(timeout_s, 0.01))
+                    return b""
+
+            s_drop = _DropoutTouchStream()
+            with A3HandTransportBridge(hand_side="left", stream=s_drop) as hand_d:
+                s_drop.zero_start = time.monotonic()
+                with self.assertRaises(PH2LiveSafetyAbortError) as cm_gap:
+                    verify_and_zero_tactile_channel(
+                        hand_d, ctrl.tactile_cfg, window_s=0.25, max_touch_stale_s=0.07
+                    )
+                self.assertIn("gap", str(cm_gap.exception).lower())
+
+            # 29b. Pre-cached slots 0..5 before zero_touch(), then ONLY slot 0 refreshes during zero_touch():
+            # Slots 1..5 MUST be marked invalid (valid_slot_indices == [0]), and min_valid_slots=2 MUST fail closed!
+            class _Slot0OnlyStream(_PH2MockA3WireStream):
+                def __init__(self) -> None:
+                    super().__init__(q0, hand_side_code=2, emit_touch=True, autonomous_telem=False)
+                    self.slot0_only = False
+
+                def read_available(self, max_bytes: int, timeout_s: float) -> bytes:
+                    if self.rx_queue:
+                        return super().read_available(max_bytes, timeout_s)
+                    if self.slot0_only:
+                        self.rx_queue.append(
+                            pack_aa55(A3_FUN_TOUCH_DATA, _encode_touch_single_payload(0, A3_TOUCH_CMD_FORCE, 2, 2, [420, 430, 440, 450]))
+                        )
+                        return super().read_available(max_bytes, timeout_s)
+                    return b""
+
+            s_one = _Slot0OnlyStream()
+            with A3HandTransportBridge(hand_side="left", stream=s_one) as hand_1:
+                s_one.slot0_only = True
+                cal = verify_and_zero_tactile_channel(
+                    hand_1, ctrl.tactile_cfg, window_s=0.06, min_valid_slots=1, max_touch_stale_s=0.5
+                )
+                self.assertEqual(cal["valid_slot_indices"], [0])
+                self.assertEqual(cal["valid_slot_count"], 1)
+                post_slots = hand_1.get_touch_slots()
+                self.assertTrue(post_slots[0].valid)
+                for stale_idx in range(1, 6):
+                    self.assertFalse(post_slots[stale_idx].valid)
+                with self.assertRaises(PH2LiveSafetyAbortError):
+                    verify_and_zero_tactile_channel(
+                        hand_1, ctrl.tactile_cfg, window_s=0.06, min_valid_slots=2, max_touch_stale_s=0.5
+                    )
+
+    def test_30_p1_r3_shape_command_3_interval_feasible_intersection_and_empty_abort(self) -> None:
+        """[P1-R3] shape_command_rad() enforces exact simultaneous intersection of SDK, deflection, and slew; aborts if empty."""
+        profile = map_compliant_guard_to_a32_sdk2(DEFAULT_PH2_COMPLIANT_GUARD, max_motor_current_a=1.80)
+        lo = SDK2_SAFE_LOWER_RAD_20.copy()
+        hi = SDK2_SAFE_UPPER_RAD_20.copy()
+        dt = 0.02
+        dq_max = profile.slew_rad_s * dt  # 0.036 rad
+        ecap = profile.to_guard_config().per_joint_deflection_cap_rad()
+
+        # 30a. Feasible intersection (both prev_eff_20=None and explicit prev_eff_20): ALL 3 constraints hold simultaneously!
+        q_meas = np.full(20, 0.20, dtype=np.float64)
+        q_meas[1] = 0.20  # rotary joint
+        q_cur = q_meas + 0.05  # within e_cap_prox (0.092) & e_cap_yaw_dist (0.054)
+        q_des = q_meas + 0.40
+        _, q_eff_a = profile.shape_command_rad(q_cur, q_des, q_meas, np.full(20, 1.5), lo, hi, dt, prev_eff_20=None)
+        self.assertTrue(np.all(np.abs(q_eff_a - q_cur) <= dq_max + 1e-9))
+        self.assertTrue(np.all(np.abs(q_eff_a - q_meas) <= ecap + 1e-9))
+
+        # 30b. Explicit prev_eff_20 near boundary where deflection and slew overlap narrowly -> both strictly hold!
+        prev_eff = q_meas + 0.070  # distal ecap=0.054 -> defl_hi=0.254, slew_lo=0.234 => overlap [0.234, 0.254]
+        _, q_eff_b = profile.shape_command_rad(prev_eff, q_des, q_meas, np.zeros(20), lo, hi, dt, prev_eff_20=prev_eff)
+        self.assertTrue(np.all(np.abs(q_eff_b - prev_eff) <= dq_max + 1e-9))
+        self.assertTrue(np.all(np.abs(q_eff_b - q_meas) <= ecap + 1e-9))
+
+        # 30c. Empty intersection (q_meas jumped 0.25 rad away from prev_eff -> defl_hi=0.254 < slew_lo=0.414) -> fail closed!
+        prev_far = q_meas + 0.25
+        with self.assertRaises(PH2LiveSafetyAbortError) as cm_inf:
+            profile.shape_command_rad(prev_far, prev_far, q_meas, np.zeros(20), lo, hi, dt, prev_eff_20=prev_far)
+        self.assertIn("INFEASIBLE", str(cm_inf.exception))
+
+    def test_31_p1_r4_preflight_separates_board_origin_from_low_target_screw_xyz(self) -> None:
+        """[P1-R4] --preflight separates --board-origin-xyz from --target-screw-xyz and blocks -100 mm low target."""
+        with tempfile.TemporaryDirectory(prefix="test_p1_r4_") as td:
+            bdir, sm_path = _make_synthetic_ph2_bundle(Path(td) / "b", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            _set_bundle_unit_palm_pose(bdir, sm_path, hand_side="left")
+            def_xyz, def_rpy = default_ph2_fixture_pose_in_arm_base("left")
+            low_target_xyz = (def_xyz[0] - 0.100, def_xyz[1], def_xyz[2])
+
+            rep_ok = run_preflight_checks(
+                bdir,
+                hand_side="left",
+                obs_modality=MODALITY_NO_TACTILE,
+                task="ph2_screwdriver",
+                board_origin_xyz_m=def_xyz,
+                target_screw_xyz_m=def_xyz,
+                board_rpy_deg=def_rpy,
+                fixed_scene_meta=sm_path,
+            )
+            self.assertTrue(rep_ok["preflight_passed"], rep_ok["blocking_issues"])
+
+            rep_low = run_preflight_checks(
+                bdir,
+                hand_side="left",
+                obs_modality=MODALITY_NO_TACTILE,
+                task="ph2_screwdriver",
+                board_origin_xyz_m=def_xyz,
+                target_screw_xyz_m=low_target_xyz,
+                board_rpy_deg=def_rpy,
+                fixed_scene_meta=sm_path,
+            )
+            self.assertFalse(rep_low["preflight_passed"])
+            self.assertTrue(any("floor" in msg.lower() for msg in rep_low["blocking_issues"]))
+
+            # CLI --preflight with --board-origin-xyz + low --target-screw-xyz MUST exit non-zero!
+            b_str = ",".join(f"{v:.5f}" for v in def_xyz)
+            t_str = ",".join(f"{v:.5f}" for v in low_target_xyz)
+            with mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(SystemExit) as cm_pre:
+                    ph2_cli_main([
+                        "--bundle-dir", str(bdir),
+                        "--hand-side", "left",
+                        "--obs-modality", MODALITY_NO_TACTILE,
+                        "--preflight",
+                        "--fixed-scene-meta", str(sm_path),
+                        f"--board-origin-xyz={b_str}",
+                        f"--target-screw-xyz={t_str}",
+                    ])
+                self.assertEqual(cm_pre.exception.code, 1)
+
+    def test_32_p1_r5_resolve_nominal_palm_pose_unconditionally_validates_cfg_hand_side(self) -> None:
+        """[P1-R5] resolve_ph2_nominal_palm_pose rejects missing or mismatched cfg['hand_side'] even with valid scene_meta."""
+        with tempfile.TemporaryDirectory(prefix="test_p1_r5_") as td:
+            _, sm_left = _make_synthetic_ph2_bundle(Path(td) / "l", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            with self.assertRaises(PH2LiveSafetyAbortError) as cm_miss:
+                resolve_ph2_nominal_palm_pose({}, hand_side="left", fixed_scene_meta=sm_left)
+            self.assertIn("deploy_config", str(cm_miss.exception))
+            with self.assertRaises(PH2LiveSafetyAbortError) as cm_bad:
+                resolve_ph2_nominal_palm_pose({"hand_side": "right"}, hand_side="left", fixed_scene_meta=sm_left)
+            self.assertIn("CHIRALITY MISMATCH", str(cm_bad.exception))
+
+    def test_33_p1_r6_shared_transport_rollback_preserves_latest_telem_and_trips_legacy_read(self) -> None:
+        """[P1-R6] Shared hand_transport rollback does NOT overwrite latest_telem, bounds faults deque, and trips read_joint_state."""
+        q0 = np.zeros(20, dtype=np.float64)
+        q_bad = np.full(20, 15.0, dtype=np.float64)
+        stream = _PH2MockA3WireStream(q0, hand_side_code=2, autonomous_telem=False)
+        with A3HandTransportBridge(hand_side="left", stream=stream, max_telem_stale_s=1.0) as br:
+            stream.rx_queue.append(pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q0, tick_ms=100)))
+            br.poll(timeout_s=0.01)
+            good_telem = br.latest_telem
+            good_mono = br.last_telem_monotonic
+            good_tick = br._last_telem_tick_ms
+            self.assertEqual(good_tick, 100)
+
+            # Flood 40 rollback frames (tick 50 < 100) carrying corrupted pose q_bad -> MUST NOT overwrite latest_telem!
+            for k in range(40):
+                stream.rx_queue.append(pack_aa55(A3_FUN_HAND_TELEM, _encode_telem_payload(q_bad, tick_ms=50 - (k % 10))))
+            br.poll(timeout_s=0.01)
+            self.assertIs(br.latest_telem, good_telem)
+            self.assertEqual(br.last_telem_monotonic, good_mono)
+            self.assertEqual(br._last_telem_tick_ms, 100)
+            self.assertLessEqual(len(br._seen_telem_faults), 32)
+
+            # Even a legacy caller calling read_joint_state_sdk2_deg() directly MUST fail closed & E-stop!
+            with self.assertRaises(A3TransportError) as cm_rb:
+                br.read_joint_state_sdk2_deg()
+            self.assertIn("tick_ms_rollback", str(cm_rb.exception))
+            self.assertTrue(br.estop_latched)
+
+    def test_34_p2_r1_r2_r3_r4_strict_blend_22_ph2_orient15_unconditional_tty_and_persisted_audit_flag(self) -> None:
+        """[P2-R1..R4] Strict blend=22 (even from 30), PH2 orient<=15 deg (even if arm allows 30), unconditional TTY, persisted JSON parity."""
+        with tempfile.TemporaryDirectory(prefix="test_p2_r_") as td:
+            bdir, sm_path = _make_synthetic_ph2_bundle(Path(td) / "b", hand_side="left", obs_modality=MODALITY_NO_TACTILE)
+            _set_bundle_unit_palm_pose(bdir, sm_path, hand_side="left")
+            ctrl = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, startup_ramp_s=0.0, dry_run=False)
+            ctrl.seat_blend_ramp_steps = 30  # larger than 22 -> P2-R1 must align strictly to 22!
+            q0 = rad_to_sdk2_deg(ctrl.q_open20, strict=True).astype(np.float64)
+            audit_p = Path(td) / "audit_parity.json"
+            stream = _PH2MockA3WireStream(q0, hand_side_code=2)
+            with A3HandTransportBridge(hand_side="left", stream=stream) as hand:
+                res = run_ph2_live_session(
+                    ctrl,
+                    hand_transport=hand,
+                    arm=None,
+                    arm_backend="none",
+                    confirm_hardware=True,
+                    confirm_screwdriver_preplaced=True,
+                    preplace_operator_id="op_p2r",
+                    preplace_confirmation_mode="non_interactive_audit",
+                    seconds=0.04,
+                    audit_log_path=audit_p,
+                    sleep_fn=lambda _: None,
+                )
+            # P2-R1: strictly 22 (not 30!)
+            self.assertEqual(ctrl.seat_blend_ramp_steps, 22)
+            self.assertEqual(res["compliant_profile"]["applied_seat_blend_ramp_steps"], 22)
+            # P2-R4: on-disk JSON matches returned dict's audit_log_persisted=True & audit_log_path!
+            disk_json = json.loads(audit_p.read_text())
+            self.assertTrue(res["audit_log_persisted"])
+            self.assertTrue(disk_json["audit_log_persisted"])
+            self.assertEqual(disk_json["audit_log_path"], str(audit_p))
+            self.assertEqual(disk_json["audit_log_path"], res["audit_log_path"])
+
+            # P2-R2: Relaxing arm.max_orient_rpy_deg to 30 deg STILL blocked by PH2 +-15 deg cap & NaN check!
+            arm_r, rob_r, _ = _make_ph2_tianji_arm(hand_side="left")
+            arm_r.max_orient_rpy_deg = 30.0
+            stream_r = _PH2MockA3WireStream(q0, hand_side_code=2)
+            ctrl_r = PH2RealHardwareController(bdir, hand_side="left", obs_modality=MODALITY_NO_TACTILE, dry_run=False)
+            with A3HandTransportBridge(hand_side="left", stream=stream_r) as hand_r, arm_r:
+                arm_r.enter_position_mode()
+                cmds_before = len(rob_r.sent_cmds)
+                with self.assertRaises(PH2LiveSafetyAbortError) as cm_o15:
+                    run_ph2_live_session(
+                        ctrl_r,
+                        hand_transport=hand_r,
+                        arm=arm_r,
+                        arm_backend="tianji",
+                        confirm_hardware=True,
+                        align_only=True,
+                        fixed_scene_meta=sm_path,
+                        orient_rpy_deg=(0.0, 20.0, 0.0),
+                        sleep_fn=lambda _: None,
+                    )
+                self.assertIn("15.0", str(cm_o15.exception))
+                self.assertEqual(len(rob_r.sent_cmds), cmds_before)
+
+            # P2-R3: interactive_tty unconditionally enforces sys.stdin.isatty() even with custom input_fn!
+            fake_stdin = io.StringIO("SEATED\n")
+            with mock.patch.object(sys, "stdin", fake_stdin):
+                with self.assertRaises(PH2LiveSafetyAbortError) as cm_tty:
+                    confirm_manual_screwdriver_preplacement(
+                        confirm_screwdriver_preplaced=True,
+                        context={"hand_side": "left"},
+                        confirmation_mode="interactive_tty",
+                        input_fn=lambda _: "SEATED",
+                    )
+                self.assertIn("TTY", str(cm_tty.exception))
 
 
 if __name__ == "__main__":

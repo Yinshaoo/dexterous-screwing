@@ -863,6 +863,8 @@ class TianjiWorkspaceBounds:
     min_flange_z_m: float = -DEFAULT_MAX_REACH_M
     max_flange_z_m: float = DEFAULT_MAX_REACH_M
     min_board_flange_z_m: float | None = DEFAULT_MIN_BOARD_FLANGE_Z_M
+    min_world_tabletop_clearance_m: float | None = None
+    world_tabletop_z_m: float = float(TIANJI_RIG_TABLETOP["top_z_m"])
 
     @classmethod
     def for_tool(
@@ -872,6 +874,8 @@ class TianjiWorkspaceBounds:
         fixture_height_m: float = 0.0,
         grip_overlap_m: float = 0.0,
         max_reach_m: float = DEFAULT_MAX_REACH_M,
+        min_world_tabletop_clearance_m: float | None = None,
+        world_tabletop_z_m: float = float(TIANJI_RIG_TABLETOP["top_z_m"]),
     ) -> "TianjiWorkspaceBounds":
         """Build workspace bounds with dynamic tool-length-aware tabletop flange floor guard."""
         floor_z = compute_min_board_flange_z_m(
@@ -884,6 +888,8 @@ class TianjiWorkspaceBounds:
             min_flange_z_m=-float(max_reach_m),
             max_flange_z_m=float(max_reach_m),
             min_board_flange_z_m=floor_z,
+            min_world_tabletop_clearance_m=min_world_tabletop_clearance_m,
+            world_tabletop_z_m=float(world_tabletop_z_m),
         )
 
     def check_flange_xyz(self, xyz_m: Sequence[float] | np.ndarray) -> None:
@@ -913,6 +919,24 @@ class TianjiWorkspaceBounds:
             raise TianjiSafetyAbortError(
                 f"Flange target board-frame Z={z_board:.4f} m breaches tabletop floor guard "
                 f"min_board_flange_z_m={self.min_board_flange_z_m:.4f} m"
+            )
+
+    def check_flange_in_world_tabletop(
+        self,
+        T_base_flange_m: np.ndarray,
+        hand_side: str,
+    ) -> None:
+        """Enforce physical world-frame flange clearance above rig tabletop (`z_world - world_tabletop_z_m >= clearance`)."""
+        if self.min_world_tabletop_clearance_m is None:
+            return
+        T_w_flange = get_world_from_arm_base_transform(hand_side) @ np.asarray(T_base_flange_m, dtype=np.float64).reshape(4, 4)
+        z_world = float(T_w_flange[2, 3])
+        z_clear = z_world - float(self.world_tabletop_z_m)
+        if not math.isfinite(z_clear) or z_clear < float(self.min_world_tabletop_clearance_m) - 1e-6:
+            raise TianjiSafetyAbortError(
+                f"Flange physical world tabletop clearance {z_clear:.4f} m (z_world={z_world:.4f} m, "
+                f"tabletop={self.world_tabletop_z_m:.3f} m) breaches world floor guard "
+                f"min_world_tabletop_clearance_m={self.min_world_tabletop_clearance_m:.4f} m"
             )
 
 
@@ -1030,6 +1054,8 @@ class TianjiMarvinArmAdapter:
         self._locked = False
         self.estop_latched = False
         self.estop_reason = ""
+        self.last_stop_wire_ok: bool = False
+        self.last_stop_error: str = ""
         self._last_q_deg: np.ndarray | None = None
         self._last_cmd_q_deg: np.ndarray | None = None
         self._current_board_xyz_m = np.array([0.0, 0.0, 0.045], dtype=np.float64)
@@ -1062,30 +1088,58 @@ class TianjiMarvinArmAdapter:
         if self.estop_latched:
             raise TianjiSafetyAbortError(f"TIANJI E-STOP LATCHED: {self.estop_reason}")
 
-    def trigger_estop(self, reason: str = "manual_estop") -> None:
-        """Immediately command MARVIN idle (state=0) and latch E-stop permanently until explicit clear."""
+    def trigger_estop(self, reason: str = "manual_estop") -> bool:
+        """Immediately command MARVIN idle (state=0) and latch E-stop permanently until explicit clear.
+
+        Returns True iff `clear_set()`, `set_state(arm, 0)`, and `send_cmd()` ALL succeeded on the robot wire.
+        """
         if not self.estop_latched:
             self.estop_reason = str(reason)
         self.estop_latched = True
         self._locked = False
-        if self._robot is not None and self.connected:
+        ok = False
+        err = ""
+        if self._robot is None or not self.connected:
+            err = "arm_not_connected"
+        else:
             try:
-                self._robot.clear_set()
-                self._robot.set_state(self.arm_code, 0)
-                self._robot.send_cmd()
-            except Exception:
-                pass
+                c1 = bool(self._robot.clear_set())
+                c2 = bool(self._robot.set_state(self.arm_code, 0))
+                c3 = bool(self._robot.send_cmd())
+                ok = bool(c1 and c2 and c3)
+                if not ok:
+                    err = f"marvin_state0_returned_false(clear={c1},set_state={c2},send={c3})"
+            except Exception as exc:
+                ok = False
+                err = f"{type(exc).__name__}: {exc}"
+        self.last_stop_wire_ok = ok
+        self.last_stop_error = err
+        return ok
 
-    def stop_idle(self) -> None:
-        """Command MARVIN arm to safe idle (`state=0`) without latching fault E-stop (for normal shutdown)."""
+    def stop_idle(self) -> bool:
+        """Command MARVIN arm to safe idle (`state=0`) without latching fault E-stop (for normal shutdown).
+
+        Returns True iff `clear_set()`, `set_state(arm, 0)`, and `send_cmd()` ALL succeeded on the robot wire.
+        """
         self._locked = False
-        if self._robot is not None and self.connected:
+        ok = False
+        err = ""
+        if self._robot is None or not self.connected:
+            err = "arm_not_connected"
+        else:
             try:
-                self._robot.clear_set()
-                self._robot.set_state(self.arm_code, 0)
-                self._robot.send_cmd()
-            except Exception:
-                pass
+                c1 = bool(self._robot.clear_set())
+                c2 = bool(self._robot.set_state(self.arm_code, 0))
+                c3 = bool(self._robot.send_cmd())
+                ok = bool(c1 and c2 and c3)
+                if not ok:
+                    err = f"marvin_idle_returned_false(clear={c1},set_state={c2},send={c3})"
+            except Exception as exc:
+                ok = False
+                err = f"{type(exc).__name__}: {exc}"
+        self.last_stop_wire_ok = ok
+        self.last_stop_error = err
+        return ok
 
     def clear_estop(self) -> None:
         """Explicit operator reset after clearing physical fault."""
@@ -1286,6 +1340,7 @@ class TianjiMarvinArmAdapter:
         self.workspace_bounds.check_flange_xyz(T_m[:3, 3])
         T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
         self.workspace_bounds.check_flange_in_board_frame(T_m, T_base_board)
+        self.workspace_bounds.check_flange_in_world_tabletop(T_m, self.hand_side)
         if self._kine is None:
             raise TianjiSDKUnavailableError("Tianji kinematics solver is not initialized")
 
@@ -1315,6 +1370,9 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError(
                 f"MARVIN IK/FK parity failed: pos_err={pos_err_mm:.3f} mm, rot_err={rot_err_deg:.3f} deg"
             )
+        self.workspace_bounds.check_flange_xyz(rebuilt_m[:3, 3])
+        self.workspace_bounds.check_flange_in_board_frame(rebuilt_m, T_base_board)
+        self.workspace_bounds.check_flange_in_world_tabletop(rebuilt_m, self.hand_side)
 
         eff_max_jump = self.max_ik_jump_deg if max_jump_deg is None else float(max_jump_deg)
         if not math.isfinite(eff_max_jump) or eff_max_jump <= 0.0:
@@ -1351,7 +1409,7 @@ class TianjiMarvinArmAdapter:
                 )
             prev = q
 
-        # Enforce spherical reach and board-frame tabletop floor guard across EVERY planned trajectory waypoint via FK
+        # Enforce spherical reach, board-frame tabletop floor, AND physical world tabletop floor across EVERY FK waypoint
         # (never sample/skip waypoints: even 100-300 FK evaluations take only a few milliseconds).
         if check_workspace_fk and self._kine is not None and n_pts > 0:
             T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
@@ -1360,6 +1418,7 @@ class TianjiMarvinArmAdapter:
                 try:
                     self.workspace_bounds.check_flange_xyz(T_flange[:3, 3])
                     self.workspace_bounds.check_flange_in_board_frame(T_flange, T_base_board)
+                    self.workspace_bounds.check_flange_in_world_tabletop(T_flange, self.hand_side)
                 except TianjiSafetyAbortError as exc:
                     raise TianjiSafetyAbortError(
                         f"Trajectory step {idx}/{n_pts} FK workspace/floor violation: {exc}"
