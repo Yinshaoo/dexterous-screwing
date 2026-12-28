@@ -1351,17 +1351,11 @@ class TianjiMarvinArmAdapter:
                 )
             prev = q
 
-        # Enforce spherical reach and board-frame tabletop floor guard across the planned trajectory via FK
+        # Enforce spherical reach and board-frame tabletop floor guard across EVERY planned trajectory waypoint via FK
+        # (never sample/skip waypoints: even 100-300 FK evaluations take only a few milliseconds).
         if check_workspace_fk and self._kine is not None and n_pts > 0:
             T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
-            if n_pts <= 100:
-                sample_indices = list(range(n_pts))
-            else:
-                stride = max(1, min(10, n_pts // 30))
-                sample_indices = list(range(0, n_pts, stride))
-                if sample_indices[-1] != n_pts - 1:
-                    sample_indices.append(n_pts - 1)
-            for idx in sample_indices:
+            for idx in range(n_pts):
                 T_flange = self.fk_flange_se3_m(traj[idx])
                 try:
                     self.workspace_bounds.check_flange_xyz(T_flange[:3, 3])

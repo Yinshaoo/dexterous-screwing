@@ -535,6 +535,20 @@ class A3HandTransportBridge:
         self.usb_port = usb_port
         self.tcp_host = tcp_host
         self.tcp_port = int(tcp_port)
+        if (
+            isinstance(timeout_s, (bool, np.bool_))
+            or not isinstance(timeout_s, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(timeout_s))
+            or float(timeout_s) <= 0.0
+        ):
+            raise A3TransportError(f"timeout_s must be a finite float > 0, got {timeout_s!r}")
+        if (
+            isinstance(max_telem_stale_s, (bool, np.bool_))
+            or not isinstance(max_telem_stale_s, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(max_telem_stale_s))
+            or float(max_telem_stale_s) <= 0.0
+        ):
+            raise A3TransportError(f"max_telem_stale_s must be a finite float > 0, got {max_telem_stale_s!r}")
         self.timeout_s = float(timeout_s)
         self.max_telem_stale_s = float(max_telem_stale_s)
         self.required_self_mask = int(required_self_mask)
@@ -559,7 +573,13 @@ class A3HandTransportBridge:
         self.latest_telem: dict[str, Any] | None = None
         self.last_telem_monotonic: float | None = None
         self._last_telem_tick_ms: int | None = None
+        self._telem_rx_count: int = 0
+        self._telem_forward_count: int = 0
+        self._seen_telem_faults: list[str] = []
+        self._seen_telem_peak_curr_a: float = 0.0
+        self._seen_tick_rollback: bool = False
         self.last_touch_monotonic: float | None = None
+        self._touch_rx_count: int = 0
         self.touch_slots: list[TouchSlotReading] = [
             TouchSlotReading(rows=0, cols=0, mode=TOUCH_MODE_FORCE, valid=False, vals=np.zeros((0,), dtype=np.float64), slot_index=i)
             for i in range(TOUCH_SLOT_COUNT)
@@ -571,6 +591,8 @@ class A3HandTransportBridge:
         self._motors_enabled = False
         self.estop_latched = False
         self.estop_reason = ""
+        self.last_estop_wire_ok: bool = False
+        self.last_estop_error: str = ""
 
     def connect(self) -> dict[str, Any]:
         """Open transport and perform mandatory FUN 0x01 firmware + hand_side handshake."""
@@ -632,6 +654,18 @@ class A3HandTransportBridge:
             self.estop(reason)
         self.close()
 
+    @staticmethod
+    def _is_u32_tick_forward(prev_tick: int, new_tick: int) -> bool:
+        """Return True iff `new_tick` strictly advances forward over `prev_tick` (uint32 wrap-safe, rejects rollbacks)."""
+        delta = (int(new_tick) - int(prev_tick)) & 0xFFFFFFFF
+        return 0 < delta < 0x80000000
+
+    def reset_telem_drain_diagnostics(self) -> None:
+        """Clear intermediate telemetry fault/current/rollback latches before a fresh drain window."""
+        self._seen_telem_faults.clear()
+        self._seen_telem_peak_curr_a = 0.0
+        self._seen_tick_rollback = False
+
     def _consume_chunk(self, chunk: bytes) -> int:
         frames = self.decoder.feed(chunk)
         for fun, payload in frames:
@@ -639,10 +673,36 @@ class A3HandTransportBridge:
                 self.firmware = parse_host_info_reply(payload)
             elif fun == A3_FUN_HAND_TELEM:
                 parsed_telem = parse_hand_telemetry(payload)
-                tick_ms = parsed_telem["tick_ms"]
-                if self._last_telem_tick_ms is None or tick_ms != self._last_telem_tick_ms:
+                self._telem_rx_count += 1
+                tick_ms = int(parsed_telem["tick_ms"])
+                if self._last_telem_tick_ms is None or self._is_u32_tick_forward(self._last_telem_tick_ms, tick_ms):
                     self._last_telem_tick_ms = tick_ms
                     self.last_telem_monotonic = time.monotonic()
+                    self._telem_forward_count += 1
+                elif tick_ms != self._last_telem_tick_ms:
+                    self._seen_tick_rollback = True
+                    self._seen_telem_faults.append(
+                        f"tick_ms_rollback({self._last_telem_tick_ms}->{tick_ms})"
+                    )
+                missing_self = self.required_self_mask & (~int(parsed_telem["online_mask"]))
+                if missing_self != 0:
+                    self._seen_telem_faults.append(f"self_motors_offline(mask=0x{missing_self:05x})")
+                for m in parsed_telem["self"]:
+                    iq_a = abs(float(m["iq_amp"]))
+                    if not math.isfinite(iq_a):
+                        self._seen_telem_faults.append(f"self_{m['slot']}_non_finite_current")
+                    elif iq_a > self._seen_telem_peak_curr_a:
+                        self._seen_telem_peak_curr_a = iq_a
+                for mit in parsed_telem["mit"]:
+                    if not mit["online"] or not mit["valid"]:
+                        self._seen_telem_faults.append(f"mit_{mit['index']}_offline_or_invalid")
+                    if int(mit["fault"]) != 0:
+                        self._seen_telem_faults.append(f"mit_{mit['index']}_fault(0x{int(mit['fault']):x})")
+                    iq_a = abs(float(mit["iq_amp"]))
+                    if not math.isfinite(iq_a):
+                        self._seen_telem_faults.append(f"mit_{mit['index']}_non_finite_current")
+                    elif iq_a > self._seen_telem_peak_curr_a:
+                        self._seen_telem_peak_curr_a = iq_a
                 self.latest_telem = parsed_telem
             elif fun == A3_FUN_TOUCH_DATA:
                 parsed = parse_touch_data_payload(payload)
@@ -650,6 +710,7 @@ class A3HandTransportBridge:
                     slot_i, reading = parsed
                     self.touch_slots[slot_i] = reading
                     if reading.valid:
+                        self._touch_rx_count += 1
                         self.last_touch_monotonic = time.monotonic()
         return len(frames)
 
@@ -703,8 +764,26 @@ class A3HandTransportBridge:
         """Read fresh 20D joint angles (SDK 2.0.0 deg), 20D motor currents (A), and 6-slot tactile readings."""
         if not self.connected:
             raise A3TransportError("A3HandTransportBridge is not connected")
-        wait_s = self.timeout_s if timeout_s is None else float(timeout_s)
-        stale_cap = self.max_telem_stale_s if max_stale_s is None else float(max_stale_s)
+        raw_wait = self.timeout_s if timeout_s is None else timeout_s
+        raw_stale = self.max_telem_stale_s if max_stale_s is None else max_stale_s
+        if (
+            isinstance(raw_wait, (bool, np.bool_))
+            or not isinstance(raw_wait, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(raw_wait))
+            or float(raw_wait) <= 0.0
+        ):
+            self.estop(f"invalid_timeout_s({raw_wait!r})")
+            raise A3TransportError(f"Invalid timeout_s={raw_wait!r}; must be finite > 0")
+        if (
+            isinstance(raw_stale, (bool, np.bool_))
+            or not isinstance(raw_stale, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(raw_stale))
+            or float(raw_stale) <= 0.0
+        ):
+            self.estop(f"invalid_max_stale_s({raw_stale!r})")
+            raise A3TransportError(f"Invalid max_stale_s={raw_stale!r}; must be finite > 0")
+        wait_s = float(raw_wait)
+        stale_cap = float(raw_stale)
         now = time.monotonic()
         need_fresh = (
             self.latest_telem is None
@@ -817,7 +896,7 @@ class A3HandTransportBridge:
         if self._stream is not None:
             self._stream.write_all(pack_aa55(A3_FUN_SOFT_POWER, bytes([A3_SOFT_POWER_OFF])))
 
-    def estop(self, reason: str = "manual_estop", *, cut_12v_soft_power: bool = False) -> None:
+    def estop(self, reason: str = "manual_estop", *, cut_12v_soft_power: bool = False) -> bool:
         """Immediately halt A3.2 hand and latch E-stop.
 
         SDK 2.0.0 wire stop sequence:
@@ -827,22 +906,33 @@ class A3HandTransportBridge:
              only (there is no separate per-MIT driver-off packet in the A3 protocol).
           3. Optionally issue FUN 0x2D `kSoftPowerOff` when `cut_12v_soft_power=True` to de-energize the
              entire 12 V finger + MIT load rail.
+
+        Returns True iff FUN 0x21 (and MIT hold frame when telemetry was available) actually wrote to the
+        underlying byte stream; sets `last_estop_wire_ok` and `last_estop_error` accurately on failure.
         """
         if not self.estop_latched:
             self.estop_reason = str(reason)
         self.estop_latched = True
         self._motors_enabled = False
-        if self._stream is not None:
+        fun21_ok = False
+        mit_hold_needed = False
+        mit_hold_ok = False
+        errors: list[str] = []
+        if self._stream is None:
+            errors.append("stream_closed")
+        else:
             try:
                 self._stream.write_all(pack_self_power(None, False))
-            except Exception:
-                pass
+                fun21_ok = True
+            except Exception as exc:
+                errors.append(f"fun21:{type(exc).__name__}:{exc}")
             # Zero MIT velocity & current feedforward at last measured position (never inject 0 deg jump!)
             try:
                 if self.latest_telem is not None and len(self.latest_telem.get("mit", [])) == 2:
                     self_hold = np.array([float(m["pos_act"]) for m in self.latest_telem["self"]], dtype=np.float64)
                     mit_hold = np.array([float(m["pos_out_deg"]) for m in self.latest_telem["mit"]], dtype=np.float64)
                     if np.isfinite(self_hold).all() and np.isfinite(mit_hold).all():
+                        mit_hold_needed = True
                         self._stream.write_all(
                             pack_hand_pos_batch(
                                 self_hold,
@@ -853,13 +943,17 @@ class A3HandTransportBridge:
                             )
                         )
                         self.sequence = (self.sequence + 1) % 256
-            except Exception:
-                pass
+                        mit_hold_ok = True
+            except Exception as exc:
+                errors.append(f"mit_hold:{type(exc).__name__}:{exc}")
             if cut_12v_soft_power:
                 try:
                     self.soft_power_off()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    errors.append(f"soft_power_off:{type(exc).__name__}:{exc}")
+        self.last_estop_wire_ok = bool(fun21_ok and (mit_hold_ok if mit_hold_needed else True))
+        self.last_estop_error = "; ".join(errors)
+        return self.last_estop_wire_ok
 
     def zero_touch(self, *, window_s: float = 3.0) -> np.ndarray:
         """Host-side 3.0 s max-baseline tactile calibration (`A3HandApi::zeroTouch()` equivalent).
@@ -909,21 +1003,31 @@ def open_hand_and_verify(
     tol_deg: float = 5.0,
     timeout_s: float = 2.0,
     sleep_fn: Any = time.sleep,
+    current_check_fn: Any = None,
 ) -> np.ndarray:
     """Smoothly ramp the A3.2 hand to `q_open_deg` and verify fresh encoders reached within `tol_deg`.
 
     Raises `A3TransportError` (and latches `hand_transport.estop`) if encoders fail to verify open
     within `timeout_s`, preventing any arm motion with jammed or closed fingers!
+    When `current_check_fn` is provided, verifies motor currents on EVERY tick during the open ramp.
     """
     target_deg = np.asarray(q_open_deg, dtype=np.float64).reshape(20)
     if not np.isfinite(target_deg).all():
         raise A3TransportError("Non-finite q_open_deg passed to open_hand_and_verify")
 
     hand_transport.poll(timeout_s=0.005)
-    q_start_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
+    q_start_deg, curr_start_a, _ = hand_transport.read_joint_state_sdk2_deg()
+    if current_check_fn is not None:
+        current_check_fn(curr_start_a)
     if float(np.max(np.abs(q_start_deg - target_deg))) <= float(tol_deg):
         hand_transport.send_joint_angles_deg(target_deg)
-        return q_start_deg
+        hand_transport.poll(timeout_s=0.005)
+        q_chk_deg, curr_chk_a, _ = hand_transport.read_joint_state_sdk2_deg()
+        if current_check_fn is not None:
+            current_check_fn(curr_chk_a)
+        if float(np.max(np.abs(q_chk_deg - target_deg))) <= float(tol_deg):
+            return q_chk_deg
+        q_start_deg = q_chk_deg
 
     ramp_steps = max(1, int(round(max(0.0, float(ramp_s)) / float(dt))))
     max_steps = max(ramp_steps + 5, int(math.ceil(max(float(timeout_s), float(ramp_s) + float(dt)) / float(dt))))
@@ -943,7 +1047,9 @@ def open_hand_and_verify(
             next_tick = time.monotonic()
 
         hand_transport.poll(timeout_s=0.005)
-        q_meas_deg, _, _ = hand_transport.read_joint_state_sdk2_deg()
+        q_meas_deg, curr_a, _ = hand_transport.read_joint_state_sdk2_deg()
+        if current_check_fn is not None:
+            current_check_fn(curr_a)
         if step_i + 1 >= ramp_steps and float(np.max(np.abs(q_meas_deg - target_deg))) <= float(tol_deg):
             return q_meas_deg
 

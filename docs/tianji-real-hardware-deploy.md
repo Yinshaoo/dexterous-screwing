@@ -116,10 +116,10 @@ python3 -m a32_knob_sim2real.deploy_real_hand \
   --tianji-sdk-root "$TIANJI_SDK_ROOT" \
   --hand-transport usb \
   --hand-usb /dev/ttyACM0 \
-  --target-screw-xyz -0.480,0.517,0.233 \
-  --board-rpy-deg 90.0,0.0,90.0 \
-  --orient-rpy-deg 0.0,0.0,0.0 \
-  --nudge-rpy-deg 0.0,0.0,0.0 \
+  --target-screw-xyz=-0.480,0.517,0.233 \
+  --board-rpy-deg=90.0,0.0,90.0 \
+  --orient-rpy-deg=0.0,0.0,0.0 \
+  --nudge-rpy-deg=0.0,0.0,0.0 \
   --align-only \
   --confirm-hardware
 ```
@@ -136,8 +136,8 @@ python3 -m a32_multi_knob.deploy_real_multi_screw \
   --arm-backend tianji \
   --arm-ip <MARVIN_CONTROLLER_IP> \
   --tianji-sdk-root "$TIANJI_SDK_ROOT" \
-  --board-origin-xyz -0.480,0.517,0.233 \
-  --board-rpy-deg 90.0,0.0,90.0 \
+  --board-origin-xyz=-0.480,0.517,0.233 \
+  --board-rpy-deg=90.0,0.0,90.0 \
   --arm-vel-ratio 15 \
   --arm-acc-ratio 15 \
   --hand-transport usb \
@@ -164,7 +164,8 @@ python3 -m a32_knob_sim2real.preflight_real_deploy \
   --run-dry-run
 
 # 3b-2. Safe Wrist Alignment & Clocking Inspection (--align-only, ZERO finger screwing!)
-# Pass 3-point calibrated fixture pose (--calib-pt-c00/c30/c04 or --target-screw-xyz/--board-rpy-deg).
+# Pass 3-point calibrated fixture pose (--calib-pt-c00/c30/c04) or separate tabletop (--board-origin-xyz=...)
+# and target (--target-screw-xyz=...) using `=` syntax whenever coordinates start with `-`.
 python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
   --bundle-dir <PH2_SIDE_BUNDLE> \
   --fixed-scene-meta <PH2_SCENE_META_JSON> \
@@ -175,15 +176,15 @@ python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
   --tianji-sdk-root "$TIANJI_SDK_ROOT" \
   --hand-transport usb \
   --hand-usb /dev/ttyACM0 \
-  --orient-rpy-deg 0.0,0.0,0.0 \
-  --nudge-rpy-deg 0.0,0.0,0.0 \
+  --orient-rpy-deg=0.0,0.0,0.0 \
+  --nudge-rpy-deg=0.0,0.0,0.0 \
   --min-board-flange-z-m 0.350 \
   --align-only \
   --confirm-hardware \
   --audit-log /tmp/ph2_align_audit.json
 
 # 3b-3. Tier 1 Live 50 Hz PH2 Driving (Tianji arm aligns & locks wrist -> operator manually seats PH2
-#       screwdriver in open hand & M4 slot -> types 'SEATED' at prompt -> 50 Hz driving -> +Z retract)
+#       screwdriver in open hand & M4 slot -> types 'SEATED' at TTY prompt -> 50 Hz driving -> +Z retract)
 python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
   --bundle-dir <PH2_SIDE_BUNDLE> \
   --fixed-scene-meta <PH2_SCENE_META_JSON> \
@@ -203,9 +204,10 @@ python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
   --audit-log /tmp/ph2_live_audit.json
 ```
 
+- **Physical Tabletop vs Target Separation (`--board-origin-xyz` vs `--target-screw-xyz`)**: Passing `--target-screw-xyz=...` NEVER overrides the calibrated tabletop reference (`--board-origin-xyz` or 3-point calibration); any target placing the SDK flange `< 0.350 m` above the tabletop (or any intermediate FK trajectory waypoint `< 0.350 m`, validated across **every** step without sampling) is rejected before step 0.
 - **Fixed-Bench Hand-Only Mode (`--arm-backend none`)**: Replace `--arm-backend tianji --arm-ip ... --tianji-sdk-root ...` with `--arm-backend none` (all hand handshake, SDK `2.0.0` limits, `A32RealCompliantProfile`, staleness/fault watchdogs, manual pre-placement gate, and `FUN 0x21` + MIT zero-hold E-stop remain enforced). For Ethernet TCP instead of USB, use `--hand-transport tcp --hand-tcp-host <HAND_IP> --hand-tcp-port 5001`.
-- **Manual Pre-Placement Checkpoint & Audit JSON**: Interactive terminals prompt for exact token `SEATED` after arm alignment; non-TTY scripts must pass `--non-interactive-confirm --preplace-operator-id <OPERATOR_ID>`. Operator timestamp, tier, hand side, arm backend, calibration summary, `A32RealCompliantProfile`, and all safety-gate/E-stop states are written atomically to `--audit-log` (even on abort).
-- **Operator E-Stop**: Pressing `Ctrl+C` (`SIGINT`) or sending `SIGTERM` immediately dispatches idempotent `FUN 0x21` driver-off + MIT zero-vel/zero-iq hold + MARVIN `state=0` without commanding any downward motion toward the table.
+- **Manual Pre-Placement Checkpoint & Audit JSON**: Interactive terminals verify `sys.stdin.isatty()` and prompt for exact token `SEATED` after arm alignment; non-TTY scripts must pass `--non-interactive-confirm --preplace-operator-id <OPERATOR_ID>`. Operator timestamp, tier, hand side, arm backend, calibration summary, `A32RealCompliantProfile`, and honest wire-dispatch / E-stop states are written atomically to `--audit-log` (surfacing `audit_log_write_error` + `stderr` warning if unwritable, never blocking E-stop).
+- **Operator E-Stop & Fail-Closed Stall / Fault Handling**: Pressing `Ctrl+C` (`SIGINT`) or sending `SIGTERM` immediately raises `KeyboardInterrupt` (zero non-reentrant I/O in signal handler) and executes signal-masked idempotent `FUN 0x21` driver-off + MIT zero-vel/zero-iq hold + MARVIN `state=0`. Any `stall_detected`, `drop_detected`, tail-tick or release-ramp over-current, or arm `state != 1` triggers fail-closed in-place E-stop and **never** blindly calls `retract_safe()` while the PH2 blade may be jammed in the screw slot.
 - **Tier 2 & Tier 3 Fail-Closed Unlock Conditions**:
   - **Tier 2 (`--hand-side right` / Arm B)**: Locked by default; requires BOTH `--ack-right-hand-linkage` AND `--confirm-right-arm-unverified` (missing either immediately aborts before motion).
   - **Tier 3 (`--obs-modality with_tactile`)**: Locked by default; requires `--enable-tactile-live-calibration` AND passing live `FUN 0x04` tactile slot probe (finite, non-stale, valid dimensions) + 3.0 s `zeroTouch()` baseline calibration (`calibrated_for_hardware=true` in bundle unless bench opt-in `--allow-uncalibrated-tactile` is passed).
