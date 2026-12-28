@@ -8,7 +8,7 @@
 [![RL](https://img.shields.io/badge/RL-PyTorch%20%7C%20SB3%20PPO-EE4C2C?style=flat-square)](https://stable-baselines3.readthedocs.io/)
 [![Hardware](https://img.shields.io/badge/Platform-Tianji%20MARVIN%20M6--S%20%2B%20A3.2__v1.2%20(27--DoF)-2EA44F?style=flat-square)](#tianji-marvin-m6-s--a32_v12-27-dof-column-side-mount-assembly)
 [![SDK](https://img.shields.io/badge/Control-A3%20SDK%202.0.0%20%7C%20%E2%89%A44.0N%20%7C%202%C3%972%20Matrix-FF6F00?style=flat-square)](#real-hardware-readiness--three-tier-gono-go-checklist)
-[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-122%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
+[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-132%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
 [![Playback](https://img.shields.io/badge/All%20Videos-1.0x%20Real%20Sim%20Time-8957E5?style=flat-square)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.5.0)
 
 *Pure finger-contact manipulation — zero tool/knob actuators, zero external torque injection, zero weld constraints, `0.0` privileged leakage, and strictly `0.0°` wrist yaw.*
@@ -145,7 +145,18 @@ python3 -m a32_knob_sim2real.deploy_real_hand \
   --orient-rpy-deg 0.0,0.0,0.0 --nudge-rpy-deg 0.0,0.0,0.0 \
   --align-only --confirm-hardware
 
-# 4. Reproduce 27-DoF column side-mounted Tianji M6-S + A3.2_v1.2 CPU demos & 1.0x OSMesa HD MP4 videos
+# 4. Tier 1 PH2 screwdriver live closed-loop (preflight -> --align-only -> --live, enforces 0.350 m floor)
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle <DATA_DIR>/ph2_bundle --fixed-scene-meta <DATA_DIR>/scene_meta.json \
+  --hand-side left --obs-modality no_tactile --task ph2_screwdriver --run-dry-run
+python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
+  --bundle-dir <DATA_DIR>/ph2_bundle --fixed-scene-meta <DATA_DIR>/scene_meta.json \
+  --hand-side left --obs-modality no_tactile \
+  --arm-backend tianji --arm-ip <MARVIN_IP> --tianji-sdk-root <TIANJI_SDK_ROOT> \
+  --hand-transport usb --hand-usb /dev/ttyACM0 \
+  --min-board-flange-z-m 0.350 --align-only --confirm-hardware
+
+# 5. Reproduce 27-DoF column side-mounted Tianji M6-S + A3.2_v1.2 CPU demos & 1.0x OSMesa HD MP4 videos
 CUDA_VISIBLE_DEVICES="" python3 -m a32_knob_sim2real.run_tianji_demos \
   --mode single --hand-side left --obs-modality no_tactile \
   --bundle <DATA_DIR>/dual_deploy_bundle --out-dir <OUT_DIR>/tianji_single_left
@@ -154,7 +165,7 @@ python3 -m a32_knob_sim2real.render_tianji_demo_video \
   --trace-dir <OUT_DIR>/tianji_single_left --out-mp4 <OUT_DIR>/tianji_single_left_1x.mp4
 ```
 
-Key deployment & demo modules: [`docs/tianji-real-hardware-deploy.md`](docs/tianji-real-hardware-deploy.md) · [`preflight_real_deploy.py`](a32_knob_sim2real/preflight_real_deploy.py) · [`deploy_real_hand.py`](a32_knob_sim2real/deploy_real_hand.py) · [`deploy_real_multi_screw.py`](a32_multi_knob/deploy_real_multi_screw.py) · [`run_tianji_demos.py`](a32_knob_sim2real/run_tianji_demos.py) · [`render_tianji_demo_video.py`](a32_knob_sim2real/render_tianji_demo_video.py).
+Key deployment & demo modules: [`docs/tianji-real-hardware-deploy.md`](docs/tianji-real-hardware-deploy.md) · [`preflight_real_deploy.py`](a32_knob_sim2real/preflight_real_deploy.py) · [`deploy_real_hand.py`](a32_knob_sim2real/deploy_real_hand.py) · [`deploy_real_multi_screw.py`](a32_multi_knob/deploy_real_multi_screw.py) · [`deploy_real_screwdriver.py`](a32_ph2_screwdriver/deploy_real_screwdriver.py) · [`run_tianji_demos.py`](a32_knob_sim2real/run_tianji_demos.py) · [`render_tianji_demo_video.py`](a32_knob_sim2real/render_tianji_demo_video.py).
 
 ---
 
@@ -166,7 +177,7 @@ All five active **`A3.2_v1.2` + `SDK 2.0.0`** tracks follow the permanent **`2×
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Single-Knob Sim-to-Real (`≤ 4.0 N`)**<br>[`a32_knob_sim2real/`](a32_knob_sim2real/) | Fixed wrist (`nu=20`) Asymmetric PPO (`197D` / `233D`), **`A3.2_v1.2` + `SDK 2.0.0`** + **Column Side-Mounted Tianji M6-S (27-DoF)** | **`A3.2_v1.2` `2×2` Certified + Tianji 27-DoF 4/4 `<= 4.0 N` Verified**<br>*(Tier 1 Left `no_tactile` Conditional GO)* | • `v1.2` 84-ep cert (4/4): Nom **`24/24`** (`46.9–69.6 RPM`, **`95.8–97.4% ≤ 4 N`**), DR1 **`36/36`** (`100%`), DR1.3 `22–24/24`<br>• Tianji 27-DoF column side-mount (4/4): **compliant `<= 4.0 N` default `7.2–10.1 RPM`** (`100.0% ≤ 4 N`, `Max 2.61–3.81 N`, `<= 0.12 mm` drift; uncapped high-speed baseline `45.2–72.8 RPM`), `0.000 N` col, `>= 28.4°` margin<br>• Legacy `v0.4.0`: `84/84` @ `63.8 RPM`, `0.27 ms` NumPy | [Deploy Guide](a32_knob_sim2real/README.md) · [Tianji Guide](docs/tianji-real-hardware-deploy.md) |
 | **2. 4×5 20-Knob Sequential Board (`≤ 4.0 N`)**<br>[`a32_multi_knob/`](a32_multi_knob/) | Bounded quintic arm-flange hops + locked-wrist tightening (`197D`/`233D`), **`A3.2_v1.2` + `SDK 2.0.0`** + **Column Side-Mounted Tianji M6-S (27-DoF)** | **`A3.2_v1.2` `2×2` 20/20 Certified + Tianji 27-DoF 4/4 `<= 4.0 N` Verified**<br>*(Tier 1 Left `no_tactile` Conditional GO)* | • Hand-only `v1.2` `20/20`: `no_tactile` **`53.0 / 45.7 RPM`** (`97.1% / 96.4% ≤ 4 N`, bit-exact replay); `with_tactile` **`71.1 / 65.7 RPM`** DR0 & **`62.5 / 48.2 RPM`** DR1 (`0.000 N` col)<br>• Tianji 27-DoF column side-mount `20/20` (4/4): **compliant `<= 4.0 N` default `7.2–10.1 RPM`** (`100.0% ≤ 4 N` @ 50 Hz, `Max 2.56–3.95 N`, `<= 0.13 mm` drift; uncapped high-speed baseline `46.0–73.0 RPM`, `<= 0.26 mm` drift), `0.000 N` col (all 5), `>= 18.9°` margin<br>• Legacy `v0.3.0`: `20/20` (`+240.7 t`) @ `101.9 RPM` | [v1.2 Spec](docs/demos/multi-screw-sequential.md) · [v0.3.0 Doc](docs/a32-multi-knob-4x5-demo-20261216.md) |
-| **3. PH2 Screwdriver Driving & E2E Chain (`≤ 4.0 N`)**<br>[`a32_ph2_screwdriver/`](a32_ph2_screwdriver/) | Free 6-DoF PH2 tool, fixed wrist (`nu=20`), `152D`/`188D` residual Asymmetric PPO + **Column Side-Mounted Tianji M6-S (27-DoF)** + 4-stage E2E deployer (`deploy_real_e2e_chain.py`) | **Tianji 27-DoF `2×2` `<= 4.0 N` Verified (4/4 Nominal & 4/4 Strong DR)**<br>*(Tier 1 Left `no_tactile` Conditional GO w/ `0.350 m` flange floor; E2E audited)* | • Tianji 27-DoF PH2 `2×2`: **4/4 Nominal & 4/4 Strong DR PASS**, **`100.00% ≤ 4.0 N` @ 50 Hz** (`Max 2.61–3.82 N`; **`99.82–99.97%` @ 500 Hz**), **`0.000 N`** col, `<= 0.11 mm` drift, `>= 23.9°` margin<br>• Legacy `v0.3.0` (`1204`): **`68/68` (100%)** under `DR=1.0–1.5`, 50 s endurance **`+9.94` turns** | [PH2 Guide](a32_ph2_screwdriver/README.md) · [Tianji Guide](docs/tianji-real-hardware-deploy.md) · [v0.5.0 Videos](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.5.0) |
+| **3. PH2 Screwdriver Driving & E2E Chain (`≤ 4.0 N`)**<br>[`a32_ph2_screwdriver/`](a32_ph2_screwdriver/) | Free 6-DoF PH2 tool, fixed wrist (`nu=20`), `152D`/`188D` residual Asymmetric PPO + **Column Side-Mounted Tianji M6-S (27-DoF)** + `--live` real-hardware deployer (`deploy_real_screwdriver.py`) + 4-stage E2E deployer | **Tianji 27-DoF `2×2` `<= 4.0 N` + `--live` Real Closed-Loop Verified**<br>*(Tier 1 Left `no_tactile` Conditional GO w/ `0.350 m` floor, `A32RealCompliantProfile` & manual pre-placement gate)* | • Tianji 27-DoF PH2 `2×2`: **4/4 Nominal & 4/4 Strong DR PASS**, **`100.00% ≤ 4.0 N` @ 50 Hz** (`Max 2.61–3.82 N`; **`99.82–99.97%` @ 500 Hz**), **`0.000 N`** col, `<= 0.11 mm` drift, `>= 23.9°` margin<br>• Live SDK `2.0.0` closed loop (`deploy_real_screwdriver.py`): USB/TCP, `--arm-backend none\|tianji`, `0.350 m` floor, SOP 3.6 drain, Tier 1/2/3 & `SIGINT`/`SIGTERM` E-stop (`10/10` mock tests)<br>• Legacy `v0.3.0` (`1204`): **`68/68` (100%)** under `DR=1.0–1.5`, 50 s endurance **`+9.94` turns** | [PH2 Guide](a32_ph2_screwdriver/README.md) · [Tianji Guide](docs/tianji-real-hardware-deploy.md) · [v0.5.0 Videos](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.5.0) |
 | **4. Demo 1: Flat PH2 Pickup → In-Hand Reorientation**<br>[`a32_screwdriver_reorient/`](a32_screwdriver_reorient/) | Stage 1 bounded lift (`wrist_z`, `wrist_pitch`, `wrist_yaw=0`) + Stage 2 fixed-wrist (`nu=20`) pivot (`148D`/`172D`) + 7-bucket multi-size DR | **Stack & 7-Bucket DR CPU-Verified; Read-Only Tianji Audit Complete**<br>*(Initial `2×2` baseline `0.0%` success — NO-GO; Stage-1 prior + 36D tactile unification required)* | • `20` CPU tests pass (`0.0` leakage, `0` SDK `2.0.0` violations)<br>• Read-only audit: `2×2` from-scratch PPO (`1.5M` steps/cell) converged to zero-contact `0.0%` success; `24D` vs `36D` E2E tactile gap & `TianjiE2EArmAdapter` backlog documented | [Demo 1 Spec](docs/demos/screwdriver-inhand-reorient.md) · [Audit](docs/tianji-real-hardware-deploy.md#5-read-only-integration-audit-demo-1-a32_screwdriver_reorient--deploy_real_e2e_chainpy) |
 | **5. Demo 2: Heterogeneous 5-Switch Mechanical Bank**<br>[`a32_switch_bank/`](a32_switch_bank/) | Fixed wrist (`nu=20`), 3× toggle + rocker + push-button on `24 mm` pitch (`72 mm` span), passive spatial-tendon bistable detents (`1.5–3.2 N`) | **CPU Scene, Negative Controls & `0.0 mm` L/R Mirror Verified**<br>*(Vendor STEP swap & RL training pending)* | • `4/4` CPU tests pass: `4` detent negative controls, `0/200` knuckle sweep, `0.0 mm` L/R mirror symmetry, SDK `2.0.0` caps verified | [Demo 2 Spec](docs/demos/tactile-feedback-everyday-objects.md) |
 | *(Legacy Ref)* **High-Speed Single 25 mm Star Knob**<br>[`a32_knob_board/`](a32_knob_board/) | Direct 12D tripod finger-velocity PPO (`96D` obs) + 1-DoF axial `wrist_z` (`1204` left hand) | **Certified** *(Release `v0.3.0`, historical reference)* | **`12/12` @ `108.0 RPM`** (`1.800 t/s`), `0.00 N` board force, `95.0%` pad purity, bit-exact replay (`337` steps) | [Doc](docs/a32-knob-board-speed-rl-20261215.md) |
@@ -287,21 +298,22 @@ dexterous-screwing/
 ├── a32_knob_board/            # Legacy v0.3.0 high-speed single 25 mm 6-lobe star knob 12D PPO (108.0 RPM)
 ├── docs/
 │   ├── tianji-real-hardware-deploy.md  # Tianji MARVIN M6-S column side-mount + A3.2_v1.2 (SDK 2.0.0) wiring, local-base coordinates, preflight & Go/No-Go
-│   ├── repo-map.md                     # Single-page index of all 6 packages, 10 test suites, entrypoints & platform boundaries
+│   ├── repo-map.md                     # Single-page index of all 6 packages, 11 test suites, entrypoints & platform boundaries
 │   ├── development-workflow.md         # Context management, CPU-vs-GPU compute hygiene, dual-track review & permanent 2x2 matrix standard
 │   ├── demos/                          # Public-safe specs for multi-screw v1.2, PH2 & E2E chain, Demo 1 (reorient) & Demo 2 (5-switch bank)
 │   ├── media/                          # Compact tracked README previews (7 GIFs + 3 PNGs, Tianji previews each < 1.15 MB)
 │   └── a32-*.md                        # Dated experiment & verification reports for core benchmarks
 ├── scripts/
 │   └── repo_guard.py                   # Public-safe hygiene check (secrets/IPs, forbidden files, bloat, Markdown links & Python AST syntax)
-├── tests/                              # 122 pure-CPU 0-GPU unit & contract tests across 10 suites:
+├── tests/                              # 132 pure-CPU 0-GPU unit & contract tests across 11 suites:
 │   ├── test_tianji_arm_adapter.py      #   28 tests: Tianji column side-mount (z=1.23m), board-normal retract, 3-pt cal, 140mm flange/FK trajectory guards, A3.2 wire bridge & E-stop
 │   ├── test_v12_sdk200_dual_hand.py    #   19 tests: A3.2_v1.2 symmetry, SDK 2.0.0 rotary/stroke kinematics, chirality guard & dual bundle
 │   ├── test_tactile_proxy.py           #   12 tests: 6-slot kFunTouchData (0x04) proxy, DR bounds, NaN masking & 2x2 modality contract
 │   ├── test_screwdriver_reorient_rl.py #   12 tests: Demo 1 2x2 RL smoke, zero leakage, dry-run & modality/safety guards
+│   ├── test_tianji_ph2_and_4n_force.py #   12 tests: <=4.0 N compliant force guard, dynamic 0.350 m tool-length flange floor, PH2 2x2 preflight, CLI/stall regressions & 27-DoF Tianji+PH2 scene/IK
+│   ├── test_deploy_real_screwdriver.py #   10 tests: PH2 --live 50 Hz closed loop (arm none|tianji), --align-only, 0.350 m floor, SOP 3.6 drain, A32RealCompliantProfile, Tier 1/2/3, manual pre-placement & SIGINT/SIGTERM E-stop
 │   ├── test_audit_fixes_tactile_dr.py  #   10 tests: tactile DR contract & scale adaptation (8 standard + 2 opt-in RUN_NEWTON_DR_TESTS=1)
 │   ├── test_multi_screw_v12.py         #    9 tests: 20-screw v1.2 2x2 obs parity, stall trigger, reward anti-cheat & SDK 2.0.0 deploy
-│   ├── test_tianji_ph2_and_4n_force.py #   12 tests: <=4.0 N compliant force guard, dynamic 0.350 m tool-length flange floor, PH2 2x2 preflight, CLI/stall regressions & 27-DoF Tianji+PH2 scene/IK
 │   ├── test_ph2_screwdriver_v12.py     #    8 tests: PH2 v1.2 2x2 multi-size alignment, reward anti-cheat, promotion gates & E2E deployer
 │   ├── test_screwdriver_reorient.py    #    8 tests: Demo 1 PH2 provenance, bistable CoM pivot, 7-bucket DR & handoff gate
 │   └── test_switch_bank.py             #    4 tests: Demo 2 bistable detents (1.5-3.2 N), 0.0 mm L/R mirror & 0/200 knuckle sweep
@@ -309,7 +321,7 @@ dexterous-screwing/
 └── README.md
 ```
 
-Run public-repo hygiene and the full 0-GPU CPU test suite (`122` tests total):
+Run public-repo hygiene and the full 0-GPU CPU test suite (`132` tests total):
 
 ```bash
 CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 scripts/repo_guard.py

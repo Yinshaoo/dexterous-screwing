@@ -1076,6 +1076,17 @@ class TianjiMarvinArmAdapter:
             except Exception:
                 pass
 
+    def stop_idle(self) -> None:
+        """Command MARVIN arm to safe idle (`state=0`) without latching fault E-stop (for normal shutdown)."""
+        self._locked = False
+        if self._robot is not None and self.connected:
+            try:
+                self._robot.clear_set()
+                self._robot.set_state(self.arm_code, 0)
+                self._robot.send_cmd()
+            except Exception:
+                pass
+
     def clear_estop(self) -> None:
         """Explicit operator reset after clearing physical fault."""
         self.estop_latched = False

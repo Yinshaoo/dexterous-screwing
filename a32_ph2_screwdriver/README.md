@@ -21,7 +21,7 @@ Upgraded real-robot-ready package for **fixed-wrist (`nu = 20`) in-hand PH2 Phil
 | `env_ph2.py` | Newton 1.9 / `SolverMuJoCo` CPU physics env with runtime multi-size scaling, zero-penetration reset polish, 6-slot skin tactile extraction, and cam-out/tip-slip telemetry |
 | `rl_env_ph2.py` / `rl_worker_ph2.py` | Asymmetric Actor-Critic Residual RL core (`PH2ReferenceTrajectory` + 20-step seating blend, `152D`/`188D` Actor, `56D` privileged Critic, shared 36D `tactile_proxy`), non-suicidal monotonic anti-reward-hacking tracker, and binary-IPC Newton worker |
 | `train_ph2_ppo.py` | CPU-default zero-init Residual Asymmetric PPO trainer (`--device cpu`), CPU `run_smoke()`, `0.0` privilege leakage verifier, `< 1e-6` pure-NumPy Actor exporter, turn-gated OOD scoring, atomic `reference_cycle.npz` promotion, and qualified 2×2 bundle export |
-| `deploy_real_screwdriver.py` | Zero-PyTorch/zero-MuJoCo 50 Hz `SDK 2.0.0` standalone deployer with fail-closed `reference_cycle.npz` SHA-256/chirality/SDK-limit validation and latched stall/drop/E-stop halt |
+| `deploy_real_screwdriver.py` | Zero-PyTorch/zero-MuJoCo 50 Hz `SDK 2.0.0` standalone deployer (`--dry-run`, `--preflight`, `--align-only`, `--live --confirm-hardware`): `A3HandTransportBridge` USB/TCP (`5001`), dual arm backends (`--arm-backend none|tianji`), 3-point board calibration, mandatory `0.350 m` flange floor, SOP 3.6 telemetry RX drain, `A32RealCompliantProfile` (`DEFAULT_PH2_COMPLIANT_GUARD` -> SDK `2.0.0`), Tier 1/2/3 & manual pre-placement confirmation gates, `SIGINT`/`SIGTERM` idempotent E-stop & JSON audit log |
 | `tianji_ph2_scene.py` | Column side-mounted (`z = 1.23 m`, `100 mm` center column + ground footplate + grounded `z_top = 0.750 m` tabletop) 27-DoF Tianji MARVIN M6-S + 6-piece adapter + `A3.2_v1.2` + PH2 screwdriver + M4 screw MJCF builder & 7-DoF IK verifier (`min_board_flange_z_m = 0.350 m`) |
 | `run_tianji_ph2_demos.py` / `render_tianji_ph2_video.py` | 27-DoF Tianji + PH2 `2×2` closed-loop evaluator (`<= 4.0 N` compliant guard via `a32_knob_sim2real.compliant_force_guard`, nominal + strong DR + OOD buckets) & parallel 0-GPU 1.0× OSMesa 1280×720 HD renderer |
 | `deploy_real_e2e_chain.py` | Full 4-stage E2E real-robot orchestrator (`Pickup/Reorient -> Arm Slot Engage -> Drive Screw -> Safe Release`) compatible with real `a32_screwdriver_reorient` bundles, versioned handoff contract JSON, and `--dry-run` |
@@ -64,7 +64,38 @@ All 4 cells (`left/right × no_tactile 152D / with_tactile 188D`) run closed-loo
 | **Right `with_tactile` (`188D`)** | **PASS (`2.000 t`)** · **100.0% `≤ 4.0 N`** (`Max 3.12 N`, `P99 2.22 N`, `P90 1.52 N`) | `4.231 N` (`99.96%`, `P99 2.71 N`) | **PASS (`2.004 t`)** · **100.0% `≤ 4.0 N`** (`Max 3.29 N`, `500 Hz 4.27 N / 99.97%`) | **0.000 N** | `0.111 mm` | `30.1° / 33.1°` | `0.012 mm / 0.001°` *(`0.005 mm / 0.0015°`)* |
 
 - **Physical Floor Trade-Off on Extreme OOD Tool Sizes (`small`/`large`)**: Under the strict `f_eff_n = 1.20` (`0.027–0.102 Nm`) lever-arm torque cap, 2/4 `small` (`0.78×`, `44 g`) routes succeed at `100.0% ≤ 4.0 N`, while `large` (`1.28×` diam / `1.32×` len, `118 g`) remains `<= 2.94 N` (`100%`) but cannot sustain holding torque during 3-finger reset transitions (`0.05–0.10 turns`) — reflecting the physical static-friction holding floor of a `118 g` wide-diameter tool under a `< 0.10 Nm` cap.
-- **Dynamic Tool-Length Flange Floor (`0.350 m`)**: `TianjiWorkspaceBounds.for_tool(tool_length_m=0.205, fixture_height_m=0.060, grip_overlap_m=0.055)` enforces `z_flange >= 0.350 m` above the tabletop (vs `0.140 m` for bare-hand knob screwing) across `preflight_real_deploy.py --task ph2_screwdriver` and `tianji_ph2_scene.py`.
+- **Dynamic Tool-Length Flange Floor (`0.350 m`)**: `TianjiWorkspaceBounds.for_tool(tool_length_m=0.205, fixture_height_m=0.060, grip_overlap_m=0.055)` enforces `z_flange >= 0.350 m` above the tabletop (vs `0.140 m` for bare-hand knob screwing) across `preflight_real_deploy.py --task ph2_screwdriver`, `deploy_real_screwdriver.py --live`, and `tianji_ph2_scene.py`.
+
+## Live Real-Hardware Closed-Loop (`deploy_real_screwdriver.py --live`) & SDK `2.0.0` Force Mapping
+
+`deploy_real_screwdriver.py` provides the complete 50 Hz real-hardware control loop (zero PyTorch / zero MuJoCo) over `A3HandTransportBridge` (USB `/dev/ttyACM*` or Ethernet TCP `5001`) with dual arm backends (`--arm-backend none` fixed bench or `--arm-backend tianji` MARVIN M6-S):
+
+- **Mandatory Safety Interlocks**: FUN `0x01` handshake (`proto_major == 1`, `app_major == 1`, exact `hand_side` match), dynamic `min_board_flange_z_m >= 0.350 m` floor (rejects `< 0.350 m` config, targets, or FK trajectory dips), SOP 3.6 post-move telemetry RX drain, staleness/disconnect/MIT-fault/arm-drift watchdogs, manual PH2 pre-placement confirmation gate (`--confirm-screwdriver-preplaced` + `SEATED` prompt or audited `--non-interactive-confirm --preplace-operator-id`), Tier 2 (`--ack-right-hand-linkage --confirm-right-arm-unverified`) and Tier 3 (`--enable-tactile-live-calibration` + live FUN `0x04` probe + `zeroTouch()`) fail-closed gates, and `SIGINT`/`SIGTERM`/`try...finally` idempotent E-stop (`FUN 0x21` driver-off + MIT zero-vel/zero-iq hold + MARVIN `state=0`) with atomic JSON audit logging.
+- **Transparent `DEFAULT_PH2_COMPLIANT_GUARD` → SDK `2.0.0` Mapping (`A32RealCompliantProfile`)**:
+  - **Enforced on wire at 50 Hz (`FUN 0x20` / `FUN 0x02`)**: position slew cap (`1.80 rad/s` / `<= 2.063°/tick`), excess-velocity brake (`qd_cap = 0.35 rad/s`, `k_qd = 0.16 s`), smooth `tanh` encoder-deflection admittance (`e_cap = 0.092 rad` proximal, `0.054 rad` yaw/distal), zero MIT `vel/iq` feedforward, strict SDK `2.0.0` rotary caps, and lever-arm-scaled per-joint (`0.55–1.80 A`) + global (`1.80 A`) `FUN 0x02` current cutoff.
+  - **Hardware / Protocol Boundary**: SDK `2.0.0` `FUN 0x20` carries ONLY `self_pos[18] + mit_pos[2] + mit_vel_ff[2] + mit_iq_ff[2]` (NO per-tick `kp`/`kd`, NO per-tick motor torque/current limit packet, and NO standalone force-control frame; 50 Hz host loop vs 2 kHz sim inner substep). Always bench-verify H7 firmware motor PD and current caps with a digital force gauge on one finger before touching the PH2 handle.
+
+```bash
+# Tier 1 Left no_tactile: Preflight -> --align-only -> --live
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle <PH2_BUNDLE> --fixed-scene-meta <PH2_SCENE_META> \
+  --hand-side left --obs-modality no_tactile --task ph2_screwdriver --run-dry-run
+
+python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
+  --bundle-dir <PH2_BUNDLE> --fixed-scene-meta <PH2_SCENE_META> \
+  --hand-side left --obs-modality no_tactile \
+  --arm-backend tianji --arm-ip <MARVIN_IP> --tianji-sdk-root "$TIANJI_SDK_ROOT" \
+  --hand-transport usb --hand-usb /dev/ttyACM0 \
+  --min-board-flange-z-m 0.350 --align-only --confirm-hardware
+
+python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
+  --bundle-dir <PH2_BUNDLE> --fixed-scene-meta <PH2_SCENE_META> \
+  --hand-side left --obs-modality no_tactile \
+  --arm-backend tianji --arm-ip <MARVIN_IP> --tianji-sdk-root "$TIANJI_SDK_ROOT" \
+  --hand-transport usb --hand-usb /dev/ttyACM0 \
+  --min-board-flange-z-m 0.350 --retract-z-m 0.055 --seconds 12.0 \
+  --live --confirm-hardware --confirm-screwdriver-preplaced --audit-log /tmp/ph2_live_audit.json
+```
 
 ## Full Specification & Gap Audit
 See [docs/demos/ph2-screwdriver-and-e2e-chain.md](../docs/demos/ph2-screwdriver-and-e2e-chain.md) and [docs/tianji-real-hardware-deploy.md](../docs/tianji-real-hardware-deploy.md).

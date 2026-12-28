@@ -559,6 +559,7 @@ class A3HandTransportBridge:
         self.latest_telem: dict[str, Any] | None = None
         self.last_telem_monotonic: float | None = None
         self._last_telem_tick_ms: int | None = None
+        self.last_touch_monotonic: float | None = None
         self.touch_slots: list[TouchSlotReading] = [
             TouchSlotReading(rows=0, cols=0, mode=TOUCH_MODE_FORCE, valid=False, vals=np.zeros((0,), dtype=np.float64), slot_index=i)
             for i in range(TOUCH_SLOT_COUNT)
@@ -648,6 +649,8 @@ class A3HandTransportBridge:
                 if parsed is not None:
                     slot_i, reading = parsed
                     self.touch_slots[slot_i] = reading
+                    if reading.valid:
+                        self.last_touch_monotonic = time.monotonic()
         return len(frames)
 
     def poll(self, timeout_s: float = 0.01, *, max_drain_chunks: int = 32) -> int:

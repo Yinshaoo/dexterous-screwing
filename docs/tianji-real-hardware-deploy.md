@@ -58,10 +58,17 @@ Verified in [`a32_knob_sim2real/tianji_sim_scene.py`](../a32_knob_sim2real/tianj
   - **Left**: `world_xyz = [-0.360, -0.180, +0.750] m`, `world_rpy = [0, 0, +90] deg` — IK err `engage 0.004 mm / 0.001°` (`clear 0.009 mm / 0.002°`), min joint margin `23.9°`, J6–J7 coupling margin `46.8°`, `flange_z >= 0.350 m` floor verified, `0.000 N` collisions.
   - **Right**: `world_xyz = [+0.420, -0.220, +0.750] m`, `world_rpy = [0, 0, +135] deg` — IK err `engage 0.012 mm / 0.001°` (`clear 0.005 mm / 0.0015°`), min joint margin `30.1°`, J6–J7 coupling margin `33.1°`, `flange_z >= 0.350 m` floor verified, `0.000 N` collisions.
 
-### Compliant `<= 4.0 N` Motor-Loop Configuration (`a32_knob_sim2real/compliant_force_guard.py`)
-To eliminate high-speed kinetic collision impulses (`5–18 N` over `2–5 ms` from `armature = 0.002 kg·m²` reflected across `~20 mm` distal lever arms) and short-lever static pinch spikes (`6–25 N`) without altering any physical friction/contact model:
-- Configure per-joint lever-arm-scaled H7 motor current/torque caps (`tau_cap_j = f_eff_n * L_flexed_j`: `0.035–0.128 Nm` for knob screwing; `0.027–0.102 Nm` for PH2 driving), overdamped servo PD (`kp = 1.88–2.10`, `kd = 0.35–0.40`), firmware-rate slew interpolation, excess-velocity damping governor, and smooth `tanh` encoder-deflection admittance (strictly onboard motor encoders `(q_meas, qd_meas)`, zero privileged info).
-- Always bench-verify peak fingertip force against a digital force gauge on one finger before contacting the knob or PH2 handle.
+### Compliant `<= 4.0 N` Motor-Loop Configuration (`a32_knob_sim2real/compliant_force_guard.py` → A3.2 SDK `2.0.0`)
+To eliminate high-speed kinetic collision impulses (`5–18 N` over `2–5 ms` from `armature = 0.002 kg·m²` reflected across `~20 mm` distal lever arms) and short-lever static pinch spikes (`6–25 N`) without altering any physical friction/contact model, `a32_ph2_screwdriver/deploy_real_screwdriver.py` maps `DEFAULT_PH2_COMPLIANT_GUARD` into an explicit `A32RealCompliantProfile` logged to the run audit JSON:
+
+| Simulation `DEFAULT_PH2_COMPLIANT_GUARD` Parameter | Real A3.2 SDK `2.0.0` (`hand_transport.py`) Mapping | Enforcement Boundary |
+| :--- | :--- | :--- |
+| `slew_rad_s = 1.80 rad/s` (`<= 2.063°/tick` @ 50 Hz) | **Wire-enforced** at 50 Hz before packing `FUN 0x20` (`kFunHandPosBatch`) | Host 50 Hz (`20 ms`) vs sim `2 kHz` (`0.5 ms`) |
+| `qd_cap_rad_s = 0.35 rad/s`, `k_qd_s = 0.16 s` | **Wire-enforced** at 50 Hz using onboard `FUN 0x02` filtered encoder velocity `qd_meas` | Host 50 Hz update rate |
+| `e_cap_prox_rad = 0.092 rad` (`5.27°`), `e_cap_yaw_dist_rad = 0.054 rad` (`3.09°`), `active_joints_count = 20` | **Wire-enforced** at 50 Hz via smooth `tanh` encoder-deflection admittance (`\|q_eff - q_meas\| < e_cap`) + `rad_to_sdk2_deg(strict=True)` | Bounds commanded virtual spring deflection every tick |
+| `blend_steps = 22`, `min_freq_hz = 1.0`, `residual_scale = 1.0` | **Directly applied** to `PH2RealHardwareController` reference playback & residual scaling | Exact parity with sim policy |
+| MIT ThumbRoll / ThumbFlex feedforward (`FUN 0x20`) | **Wire-enforced** `mit_vel_out_rpm = (0.0, 0.0)` and `mit_iq_a = (0.0, 0.0)` (no velocity/torque kick) | `FUN 0x20` exposes no `kp`/`kd` fields |
+| `effort_limits_nm_20 = [0.027..0.102 Nm]` (`f_eff_n = 1.20 N`), `hand_kp = 2.10`, `hand_kd = 0.40` | **Software `FUN 0x02` current watchdog + reference audit only**: enforces lever-arm-scaled per-joint (`0.55–1.80 A`) and global (`1.80 A`) over-current E-stop cutoffs | **SDK `2.0.0` Protocol Boundary**: `FUN 0x20` (108 B) carries ONLY `self_pos[18] + mit_pos[2] + mit_vel_ff[2] + mit_iq_ff[2]` — NO per-tick `kp`/`kd`, NO per-tick current/torque limit frame, and NO standalone force-control packet. Firmware motor-loop PD & current caps MUST be bench-verified with a digital force gauge on one finger before touching the knob or PH2 handle. |
 
 ---
 
@@ -139,6 +146,69 @@ python3 -m a32_multi_knob.deploy_real_multi_screw \
   --confirm-hardware
 ```
 - **Right-hand / Right-arm extra fail-closed gates**: live right-side runs additionally require BOTH `--ack-right-hand-linkage` (SDK 2.0.0 linear linkage caveat) AND `--confirm-right-arm-unverified` (Tianji Arm B unverified mount/control caveat).
+
+### Step 3b: PH2 Screwdriver Live Real-Hardware On-Site Command Checklist (`deploy_real_screwdriver.py`)
+Execute in strict order for **Tier 1 (Left Arm A + Left Hand `no_tactile`, `152D`)** — enforces FUN `0x01` (`proto_major==1, app_major==1, hand_side==left`), dynamic tool-length flange floor `min_board_flange_z_m = 0.350 m` (never `0.140 m`), SOP 3.6 post-move telemetry RX drain, `A32RealCompliantProfile` command shaping + current watchdog, manual PH2 pre-placement confirmation checkpoint, and `SIGINT`/`SIGTERM`/`try...finally` idempotent E-stop (hand `FUN 0x21` off + MIT zero-vel/zero-iq hold + MARVIN `state=0`):
+
+```bash
+export TIANJI_SDK_ROOT=/path/to/a3.2-tianji-arm-hand-control
+
+# 3b-1. Pure-CPU Preflight + 50 Hz SDK 2.0.0 Dry-Run (verifies 0.350 m floor & bundle integrity)
+python3 -m a32_knob_sim2real.preflight_real_deploy \
+  --bundle <PH2_SIDE_BUNDLE> \
+  --fixed-scene-meta <PH2_SCENE_META_JSON> \
+  --hand-side left \
+  --obs-modality no_tactile \
+  --task ph2_screwdriver \
+  --tianji-sdk-root "$TIANJI_SDK_ROOT" \
+  --run-dry-run
+
+# 3b-2. Safe Wrist Alignment & Clocking Inspection (--align-only, ZERO finger screwing!)
+# Pass 3-point calibrated fixture pose (--calib-pt-c00/c30/c04 or --target-screw-xyz/--board-rpy-deg).
+python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
+  --bundle-dir <PH2_SIDE_BUNDLE> \
+  --fixed-scene-meta <PH2_SCENE_META_JSON> \
+  --hand-side left \
+  --obs-modality no_tactile \
+  --arm-backend tianji \
+  --arm-ip <MARVIN_CONTROLLER_IP> \
+  --tianji-sdk-root "$TIANJI_SDK_ROOT" \
+  --hand-transport usb \
+  --hand-usb /dev/ttyACM0 \
+  --orient-rpy-deg 0.0,0.0,0.0 \
+  --nudge-rpy-deg 0.0,0.0,0.0 \
+  --min-board-flange-z-m 0.350 \
+  --align-only \
+  --confirm-hardware \
+  --audit-log /tmp/ph2_align_audit.json
+
+# 3b-3. Tier 1 Live 50 Hz PH2 Driving (Tianji arm aligns & locks wrist -> operator manually seats PH2
+#       screwdriver in open hand & M4 slot -> types 'SEATED' at prompt -> 50 Hz driving -> +Z retract)
+python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
+  --bundle-dir <PH2_SIDE_BUNDLE> \
+  --fixed-scene-meta <PH2_SCENE_META_JSON> \
+  --hand-side left \
+  --obs-modality no_tactile \
+  --arm-backend tianji \
+  --arm-ip <MARVIN_CONTROLLER_IP> \
+  --tianji-sdk-root "$TIANJI_SDK_ROOT" \
+  --hand-transport usb \
+  --hand-usb /dev/ttyACM0 \
+  --min-board-flange-z-m 0.350 \
+  --retract-z-m 0.055 \
+  --seconds 12.0 \
+  --live \
+  --confirm-hardware \
+  --confirm-screwdriver-preplaced \
+  --audit-log /tmp/ph2_live_audit.json
+```
+
+- **Fixed-Bench Hand-Only Mode (`--arm-backend none`)**: Replace `--arm-backend tianji --arm-ip ... --tianji-sdk-root ...` with `--arm-backend none` (all hand handshake, SDK `2.0.0` limits, `A32RealCompliantProfile`, staleness/fault watchdogs, manual pre-placement gate, and `FUN 0x21` + MIT zero-hold E-stop remain enforced). For Ethernet TCP instead of USB, use `--hand-transport tcp --hand-tcp-host <HAND_IP> --hand-tcp-port 5001`.
+- **Manual Pre-Placement Checkpoint & Audit JSON**: Interactive terminals prompt for exact token `SEATED` after arm alignment; non-TTY scripts must pass `--non-interactive-confirm --preplace-operator-id <OPERATOR_ID>`. Operator timestamp, tier, hand side, arm backend, calibration summary, `A32RealCompliantProfile`, and all safety-gate/E-stop states are written atomically to `--audit-log` (even on abort).
+- **Operator E-Stop**: Pressing `Ctrl+C` (`SIGINT`) or sending `SIGTERM` immediately dispatches idempotent `FUN 0x21` driver-off + MIT zero-vel/zero-iq hold + MARVIN `state=0` without commanding any downward motion toward the table.
+- **Tier 2 & Tier 3 Fail-Closed Unlock Conditions**:
+  - **Tier 2 (`--hand-side right` / Arm B)**: Locked by default; requires BOTH `--ack-right-hand-linkage` AND `--confirm-right-arm-unverified` (missing either immediately aborts before motion).
+  - **Tier 3 (`--obs-modality with_tactile`)**: Locked by default; requires `--enable-tactile-live-calibration` AND passing live `FUN 0x04` tactile slot probe (finite, non-stale, valid dimensions) + 3.0 s `zeroTouch()` baseline calibration (`calibrated_for_hardware=true` in bundle unless bench opt-in `--allow-uncalibrated-tactile` is passed).
 
 ---
 
