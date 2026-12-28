@@ -31,6 +31,31 @@ Upgraded real-robot-ready package for **fixed-wrist (`nu = 20`) in-hand PH2 Phil
 
 All 4 cells (`left/right × no_tactile 152D / with_tactile 188D`) run closed-loop on the exact `AGIMani/robot-sim-platform` column side-mounted 27-DoF assembly (`100 mm` center column + ground footplate + `z = 1.23 m` side shoulders + `z_top = 0.750 m` grounded workbench + 6-piece flange adapter + `A3.2_v1.2` hand) with real-hardware-deployable compliant force guard (`DEFAULT_PH2_COMPLIANT_GUARD` in `a32_knob_sim2real/compliant_force_guard.py`, strictly onboard motor encoders, zero physics/friction/`solref` tampering, `0.0` privileged leakage). All `100.0% ≤ 4.0 N` (`Max 2.61–3.82 N`) figures below are **50 Hz control-step** measurements; **500 Hz physical substep** peaks & `≤ 4.0 N` compliance (`99.82–99.97%`) are reported alongside:
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.5.0/01_tianji_a32_v12_ph2_left_no_tactile_1x.mp4">
+        <img src="../docs/media/tianji_a32_v12_ph2_left_no_tactile.gif" alt="Column Side-Mounted Tianji MARVIN M6-S + A3.2_v1.2 + PH2 Screwdriver Left no_tactile (152D)" width="100%"/>
+      </a>
+      <br/>
+      <sub><b>Tianji + PH2 — Left <code>no_tactile</code> (152D, Tier 1)</b><br/>Column Side-Mount (<code>z=1.23 m</code>) → Locked-Wrist PH2 Driving (<code>+2.00</code> turns, <code>100.0% ≤ 4.0 N</code> @ 50 Hz, <code>Max 2.95 N</code>, <code>0.000 N</code> col) → Vertical Arm Retract — click preview for 1.0× 1280×720 HD MP4</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.5.0">
+        <img src="../docs/media/tianji_a32_v12_ph2_2x2_showcase.png" alt="Column Side-Mounted Tianji MARVIN M6-S + A3.2_v1.2 + PH2 Screwdriver 2x2 Showcase" width="100%"/>
+      </a>
+      <br/>
+      <sub><b>Tianji + PH2 2×2 Matrix Visual Comparison</b><br/>All 4 cells (<code>left/right × no_tactile/with_tactile</code>) achieve <code>100%</code> pass, <code>100.0% ≤ 4.0 N</code> @ 50 Hz (<code>Max 2.61–3.82 N</code>; <code>99.82–99.96%</code> @ 500 Hz), and <code>0.000 N</code> unwanted collision — click for <a href="https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.5.0">Release <code>v0.5.0</code></a></sub>
+    </td>
+  </tr>
+</table>
+
+> **Full-HD `1280×720` 1.0× Real-Time MP4 Videos ([Release `v0.5.0`](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.5.0))**:
+> - **Left `no_tactile` (`152D`, Tier 1)**: [`01_tianji_a32_v12_ph2_left_no_tactile_1x.mp4`](https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.5.0/01_tianji_a32_v12_ph2_left_no_tactile_1x.mp4)
+> - **Left `with_tactile` (`188D`)**: [`02_tianji_a32_v12_ph2_left_with_tactile_1x.mp4`](https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.5.0/02_tianji_a32_v12_ph2_left_with_tactile_1x.mp4)
+> - **Right `no_tactile` (`152D`)**: [`03_tianji_a32_v12_ph2_right_no_tactile_1x.mp4`](https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.5.0/03_tianji_a32_v12_ph2_right_no_tactile_1x.mp4)
+> - **Right `with_tactile` (`188D`)**: [`04_tianji_a32_v12_ph2_right_with_tactile_1x.mp4`](https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.5.0/04_tianji_a32_v12_ph2_right_with_tactile_1x.mp4)
+
 | 27-DoF Tianji + PH2 Cell (`SDK 2.0.0`) | Nominal 50 Hz (`2.0` Turns) | Nominal 500 Hz Substep Max (`<=4N %`) | Strong DR 50 Hz (`0.78×` Fric, `1.80×` Thread) | Max Unwanted Col | Max Wrist Drift | Min Joint / J6–J7 Margin | Engage IK Err *(Clear)* |
 | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: |
 | **Left `no_tactile` (`152D`)** *(Tier 1)* | **PASS (`2.001 t`)** · **100.0% `≤ 4.0 N`** (`Max 2.95 N`, `P99 2.30 N`, `P90 1.30 N`) | `5.143 N` (`99.94%`, `P99 3.16 N`) | **PASS (`2.003 t`)** · **100.0% `≤ 4.0 N`** (`Max 3.05 N`, `500 Hz 4.19 N / 99.96%`) | **0.000 N** | `0.109 mm` | `23.9° / 46.8°` | `0.004 mm / 0.001°` *(`0.009 mm / 0.002°`)* |
