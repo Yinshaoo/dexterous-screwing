@@ -45,6 +45,7 @@ import os
 from pathlib import Path
 import platform
 import sys
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -1056,6 +1057,7 @@ class TianjiMarvinArmAdapter:
         self.estop_reason = ""
         self.last_stop_wire_ok: bool = False
         self.last_stop_error: str = ""
+        self._sdk_lock = threading.RLock()
         self._last_q_deg: np.ndarray | None = None
         self._last_cmd_q_deg: np.ndarray | None = None
         self._current_board_xyz_m = np.array([0.0, 0.0, 0.045], dtype=np.float64)
@@ -1092,6 +1094,7 @@ class TianjiMarvinArmAdapter:
         """Immediately command MARVIN idle (state=0) and latch E-stop permanently until explicit clear.
 
         Returns True iff `clear_set()`, `set_state(arm, 0)`, and `send_cmd()` ALL succeeded on the robot wire.
+        Uses a bounded RLock timeout (0.5 s) so a wedged reader thread can never deadlock E-stop!
         """
         if not self.estop_latched:
             self.estop_reason = str(reason)
@@ -1102,16 +1105,22 @@ class TianjiMarvinArmAdapter:
         if self._robot is None or not self.connected:
             err = "arm_not_connected"
         else:
-            try:
-                c1 = bool(self._robot.clear_set())
-                c2 = bool(self._robot.set_state(self.arm_code, 0))
-                c3 = bool(self._robot.send_cmd())
-                ok = bool(c1 and c2 and c3)
-                if not ok:
-                    err = f"marvin_state0_returned_false(clear={c1},set_state={c2},send={c3})"
-            except Exception as exc:
-                ok = False
-                err = f"{type(exc).__name__}: {exc}"
+            acquired = self._sdk_lock.acquire(timeout=0.5)
+            if not acquired:
+                err = "marvin_sdk_lock_timeout_in_estop"
+            else:
+                try:
+                    c1 = bool(self._robot.clear_set())
+                    c2 = bool(self._robot.set_state(self.arm_code, 0))
+                    c3 = bool(self._robot.send_cmd())
+                    ok = bool(c1 and c2 and c3)
+                    if not ok:
+                        err = f"marvin_state0_returned_false(clear={c1},set_state={c2},send={c3})"
+                except Exception as exc:
+                    ok = False
+                    err = f"{type(exc).__name__}: {exc}"
+                finally:
+                    self._sdk_lock.release()
         self.last_stop_wire_ok = ok
         self.last_stop_error = err
         return ok
@@ -1127,16 +1136,22 @@ class TianjiMarvinArmAdapter:
         if self._robot is None or not self.connected:
             err = "arm_not_connected"
         else:
-            try:
-                c1 = bool(self._robot.clear_set())
-                c2 = bool(self._robot.set_state(self.arm_code, 0))
-                c3 = bool(self._robot.send_cmd())
-                ok = bool(c1 and c2 and c3)
-                if not ok:
-                    err = f"marvin_idle_returned_false(clear={c1},set_state={c2},send={c3})"
-            except Exception as exc:
-                ok = False
-                err = f"{type(exc).__name__}: {exc}"
+            acquired = self._sdk_lock.acquire(timeout=0.5)
+            if not acquired:
+                err = "marvin_sdk_lock_timeout_in_stop_idle"
+            else:
+                try:
+                    c1 = bool(self._robot.clear_set())
+                    c2 = bool(self._robot.set_state(self.arm_code, 0))
+                    c3 = bool(self._robot.send_cmd())
+                    ok = bool(c1 and c2 and c3)
+                    if not ok:
+                        err = f"marvin_idle_returned_false(clear={c1},set_state={c2},send={c3})"
+                except Exception as exc:
+                    ok = False
+                    err = f"{type(exc).__name__}: {exc}"
+                finally:
+                    self._sdk_lock.release()
         self.last_stop_wire_ok = ok
         self.last_stop_error = err
         return ok
@@ -1213,18 +1228,26 @@ class TianjiMarvinArmAdapter:
             raise
 
     def close(self) -> None:
-        """Stop arm safely and release native SDK resources."""
+        """Stop arm safely and release native SDK resources (serialized via bounded `_sdk_lock` against wedged readers)."""
         if self._robot is not None and self.connected:
-            try:
-                self._robot.clear_set()
-                self._robot.set_state(self.arm_code, 0)
-                self._robot.send_cmd()
-            except Exception:
-                pass
-            try:
-                self._robot.release_robot()
-            except Exception:
-                pass
+            acquired = self._sdk_lock.acquire(timeout=0.5)
+            if acquired:
+                try:
+                    try:
+                        self._robot.clear_set()
+                        self._robot.set_state(self.arm_code, 0)
+                        self._robot.send_cmd()
+                    except Exception:
+                        pass
+                    try:
+                        self._robot.release_robot()
+                    except Exception:
+                        pass
+                finally:
+                    self._sdk_lock.release()
+            else:
+                self.last_stop_wire_ok = False
+                self.last_stop_error = "marvin_sdk_lock_timeout_in_close"
         self.connected = False
         self._locked = False
 
@@ -1241,28 +1264,31 @@ class TianjiMarvinArmAdapter:
         """Read current MARVIN arm state (`cur_state`, `err_code`, `q_deg[7]`, `v_deg_s[7]`)."""
         if not self.connected or self._robot is None:
             raise TianjiSafetyAbortError("TianjiMarvinArmAdapter is not connected")
-        if hasattr(self._robot, "subscribe"):
-            sub = self._robot.subscribe(self._dcss)
-        else:
-            sub = None
-        if isinstance(sub, dict) and "states" in sub and "outputs" in sub:
-            s = sub["states"][self.arm_index]
-            o = sub["outputs"][self.arm_index]
-            cur_state = int(s["cur_state"])
-            err_code = int(s["err_code"])
-            q_deg = np.asarray(o["fb_joint_pos"], dtype=np.float64).reshape(7)
-            v_deg_s = np.asarray(o["fb_joint_vel"], dtype=np.float64).reshape(7)
-        else:
-            native_buf = getattr(getattr(self._robot, "robot", None), "OnGetBuf", None)
-            if native_buf is None or not native_buf(ctypes.byref(self._dcss)):
-                self.trigger_estop("marvin_telemetry_read_failed")
-                raise TianjiSafetyAbortError("MARVIN telemetry read failed")
-            st = self._dcss.m_State[self.arm_index]
-            out = self._dcss.m_Out[self.arm_index]
-            cur_state = int(st.m_CurState)
-            err_code = int(st.m_ERRCode)
-            q_deg = np.asarray([float(x) for x in out.m_FB_Joint_Pos], dtype=np.float64).reshape(7)
-            v_deg_s = np.asarray([float(x) for x in out.m_FB_Joint_Vel], dtype=np.float64).reshape(7)
+        with self._sdk_lock:
+            if not self.connected or self._robot is None:
+                raise TianjiSafetyAbortError("TianjiMarvinArmAdapter is not connected")
+            if hasattr(self._robot, "subscribe"):
+                sub = self._robot.subscribe(self._dcss)
+            else:
+                sub = None
+            if isinstance(sub, dict) and "states" in sub and "outputs" in sub:
+                s = sub["states"][self.arm_index]
+                o = sub["outputs"][self.arm_index]
+                cur_state = int(s["cur_state"])
+                err_code = int(s["err_code"])
+                q_deg = np.asarray(o["fb_joint_pos"], dtype=np.float64).reshape(7)
+                v_deg_s = np.asarray(o["fb_joint_vel"], dtype=np.float64).reshape(7)
+            else:
+                native_buf = getattr(getattr(self._robot, "robot", None), "OnGetBuf", None)
+                if native_buf is None or not native_buf(ctypes.byref(self._dcss)):
+                    self.trigger_estop("marvin_telemetry_read_failed")
+                    raise TianjiSafetyAbortError("MARVIN telemetry read failed")
+                st = self._dcss.m_State[self.arm_index]
+                out = self._dcss.m_Out[self.arm_index]
+                cur_state = int(st.m_CurState)
+                err_code = int(st.m_ERRCode)
+                q_deg = np.asarray([float(x) for x in out.m_FB_Joint_Pos], dtype=np.float64).reshape(7)
+                v_deg_s = np.asarray([float(x) for x in out.m_FB_Joint_Vel], dtype=np.float64).reshape(7)
 
         if not (np.isfinite(q_deg).all() and np.isfinite(v_deg_s).all()):
             self.trigger_estop("marvin_non_finite_joint_telemetry")
@@ -1458,7 +1484,7 @@ class TianjiMarvinArmAdapter:
         self._last_cmd_q_deg = q.copy()
 
     def _execute_validated_traj_deg(self, q0: np.ndarray, traj: np.ndarray) -> dict[str, Any]:
-        """Execute a pre-validated joint trajectory while polling controller faults & pacing with monotonic deadlines."""
+        """Execute a pre-validated joint trajectory while verifying MARVIN position mode (`state == 1`) on every tick."""
         self._assert_not_estopped()
         if self._locked:
             raise TianjiSafetyAbortError("ARM LOCKED: refused trajectory execution while wrist is locked!")
@@ -1467,7 +1493,14 @@ class TianjiMarvinArmAdapter:
         next_tick = time.monotonic()
         for q_pt in traj:
             self._assert_not_estopped()
-            self.read_state()
+            st_pt = self.read_state()
+            # P0-06: Strictly require MARVIN position mode (state == 1) before sending ANY joint command!
+            if int(st_pt.get("state", -1)) != 1:
+                self.trigger_estop(f"arm_not_in_position_mode(state={st_pt.get('state')})")
+                raise TianjiSafetyAbortError(
+                    f"ARM STATE ABORT during trajectory execution: expected MARVIN position mode state=1, "
+                    f"got state={st_pt.get('state')}!"
+                )
             self._send_joint_target_deg(q_pt)
             if self.dt > 0.0:
                 next_tick += self.dt
@@ -1591,6 +1624,12 @@ class TianjiMarvinArmAdapter:
         if isinstance(lift_z_m, (bool, np.bool_)) or not math.isfinite(float(lift_z_m)) or float(lift_z_m) <= 0.0:
             raise TianjiSafetyAbortError(f"ARM INTERLOCK: retract_safe requires strictly positive lift_z_m > 0, got {lift_z_m!r}")
         st = self.read_state()
+        # P0-06: Verify MARVIN is in position mode (state == 1) BEFORE planning/unlocking for retract!
+        if int(st.get("state", -1)) != 1:
+            self.trigger_estop(f"retract_arm_not_in_position_mode(state={st.get('state')})")
+            raise TianjiSafetyAbortError(
+                f"ARM STATE ABORT in retract_safe: expected MARVIN position mode state=1, got state={st.get('state')}!"
+            )
         T_palm_now = self.fk_palm_se3_m(st["q_deg"])
         T_base_board = self._validate_board_orientation()
         board_up_in_arm_base = T_base_board[:3, 2]

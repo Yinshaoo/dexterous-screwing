@@ -114,6 +114,8 @@ PH2_MIN_BOARD_FLANGE_Z_M: float = compute_min_board_flange_z_m(
     grip_overlap_m=DEFAULT_PH2_GRIP_OVERLAP_M,
 )  # 0.350 m (strictly never falls back to bare-hand 0.140 m)
 PH2_FIXED_BASE_TABLE_Z_M: float = 0.080
+PH2_WORLD_TABLETOP_Z_M: float = float(TIANJI_RIG_TABLETOP["top_z_m"])  # 0.750 m
+DEFAULT_PH2_MAX_ORIENT_RPY_DEG: float = 15.0
 DEFAULT_PH2_FIXTURE_IN_WORLD_XYZ_M: dict[str, tuple[float, float, float]] = {
     "left": (-0.36, -0.18, 0.750),
     "right": (+0.42, -0.22, 0.750),
@@ -995,8 +997,27 @@ def build_ph2_workspace_bounds(
     )
 
 
+def validate_ph2_orient_rpy_deg(
+    orient_rpy_deg: Sequence[float] | np.ndarray,
+    *,
+    max_abs_deg: float = DEFAULT_PH2_MAX_ORIENT_RPY_DEG,
+) -> np.ndarray:
+    """Shared PH2 orientation cap (+/-15.0 deg, finite, non-bool) enforced in BOTH --preflight and --live (P2-01)."""
+    if isinstance(orient_rpy_deg, (str, bytes)) or not isinstance(orient_rpy_deg, (Sequence, np.ndarray)):
+        raise PH2LiveSafetyAbortError(f"PH2 ORIENTATION CAP VIOLATION: expected 3-element RPY deg, got {orient_rpy_deg!r}")
+    seq = list(orient_rpy_deg)
+    if len(seq) != 3 or any(isinstance(v, (bool, np.bool_)) for v in seq):
+        raise PH2LiveSafetyAbortError(f"PH2 ORIENTATION CAP VIOLATION: invalid orient_rpy_deg={orient_rpy_deg!r}")
+    arr = np.asarray(seq, dtype=np.float64).reshape(3)
+    if not np.isfinite(arr).all() or float(np.max(np.abs(arr))) > float(max_abs_deg) + 1e-9:
+        raise PH2LiveSafetyAbortError(
+            f"PH2 ORIENTATION CAP VIOLATION: orient_rpy_deg={arr.tolist()} deg exceeds mandatory PH2 +/-{float(max_abs_deg):.1f} deg cap."
+        )
+    return arr
+
+
 def assert_ph2_arm_workspace_bounds(arm: Any) -> float:
-    """Fail-closed check ensuring any Tianji arm passed to PH2 live control enforces >= 0.350 m board AND world tabletop floors."""
+    """Fail-closed check ensuring any Tianji arm enforces >= 0.350 m board + world clearance AND world_tabletop_z_m >= 0.750 m."""
     bounds = getattr(arm, "workspace_bounds", None)
     if bounds is None:
         raise PH2LiveSafetyAbortError("Tianji arm missing workspace_bounds; refusing PH2 motion without 0.350 m floor.")
@@ -1023,6 +1044,26 @@ def assert_ph2_arm_workspace_bounds(arm: Any) -> float:
         raise PH2LiveSafetyAbortError(
             f"PH2 PHYSICAL WORLD FLOOR VIOLATION: arm.workspace_bounds.min_world_tabletop_clearance_m={world_floor_z!r} "
             f"must be >= {PH2_MIN_BOARD_FLANGE_Z_M:.3f} m (use build_ph2_workspace_bounds()!)."
+        )
+    # P0-01: Prevent externally constructed bounds from lowering the physical world tabletop datum below 0.750 m!
+    table_z = getattr(bounds, "world_tabletop_z_m", None)
+    if (
+        table_z is None
+        or isinstance(table_z, (bool, np.bool_))
+        or not isinstance(table_z, (int, float, np.integer, np.floating))
+        or not math.isfinite(float(table_z))
+        or float(table_z) < PH2_WORLD_TABLETOP_Z_M - 1e-6
+    ):
+        raise PH2LiveSafetyAbortError(
+            f"PH2 WORLD TABLETOP DATUM VIOLATION: arm.workspace_bounds.world_tabletop_z_m={table_z!r} "
+            f"must be >= {PH2_WORLD_TABLETOP_Z_M:.3f} m (refusing lowered tabletop datum!)."
+        )
+    min_abs_world_z = PH2_WORLD_TABLETOP_Z_M + PH2_MIN_BOARD_FLANGE_Z_M
+    if float(table_z) + float(world_floor_z) < min_abs_world_z - 1e-6:
+        raise PH2LiveSafetyAbortError(
+            f"PH2 WORLD FLOOR COMBINED HEIGHT VIOLATION: world_tabletop_z_m ({float(table_z):.4f}) + "
+            f"min_world_tabletop_clearance_m ({float(world_floor_z):.4f}) = {float(table_z) + float(world_floor_z):.4f} m "
+            f"< mandatory {min_abs_world_z:.3f} m!"
         )
     return float(floor_z)
 
@@ -1234,6 +1275,9 @@ class A32RealCompliantProfile:
         else:
             q_eff = clamp_rad_for_sdk2(q_eff, urdf_lo20=urdf_lo20, urdf_hi20=urdf_hi20)
         cur_next = clamp_rad_for_sdk2(cur_next, urdf_lo20=urdf_lo20, urdf_hi20=urdf_hi20)
+        # P1-03: When caller omits prev_eff_20, align returned cur_next with q_eff so chained calls never exceed slew_rad_s * dt!
+        if self.enabled and prev_eff_20 is None:
+            return q_eff.copy(), q_eff
         return cur_next, q_eff
 
     def check_motor_currents(self, curr_a_20: np.ndarray) -> float:
@@ -1770,6 +1814,14 @@ def verify_and_zero_tactile_channel(
     }
 
 
+def _safe_stderr_alert(msg: str) -> None:
+    """Emit a hardware safety alert to stderr without EVER raising (immune to BrokenPipeError/OSError, P0-07)."""
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def confirm_manual_screwdriver_preplacement(
     *,
     confirm_screwdriver_preplaced: bool,
@@ -1779,9 +1831,11 @@ def confirm_manual_screwdriver_preplacement(
     confirmation_mode: str = "interactive_tty",
     input_fn: Callable[[str], str] = input,
     arm_monitor_fn: Callable[[], None] | None = None,
+    on_monitor_abort_fn: Callable[[BaseException], None] | None = None,
     monitor_interval_s: float = 0.02,
+    monitor_join_timeout_s: float = 1.0,
 ) -> dict[str, Any]:
-    """Fail-closed manual PH2 screwdriver pre-placement confirmation gate with audit record & background arm health monitor."""
+    """Fail-closed manual PH2 screwdriver pre-placement confirmation gate with hardened background arm health monitor."""
     if not confirm_screwdriver_preplaced:
         raise PH2LiveSafetyAbortError(
             "MANUAL PRE-PLACEMENT GATE BLOCKED: Live PH2 driving strictly requires explicit operator confirmation "
@@ -1792,8 +1846,10 @@ def confirm_manual_screwdriver_preplacement(
     eff_mode = str(confirmation_mode)
     eff_operator = str(operator_id).strip()
 
-    # P0-R5: Monitor locked Tianji arm continuously during the operator wait so transient 1->0->1 drops or drifts are caught!
+    # P0-05 & P1-01: Background arm watchdog started INSIDE try/finally; immediately triggers hardware E-stop on fault/drift,
+    # and fails closed if join() times out with the monitor thread still alive!
     monitor_errors: list[BaseException] = []
+    monitor_wedged = False
     stop_evt = threading.Event()
     mon_thread: threading.Thread | None = None
     if arm_monitor_fn is not None:
@@ -1806,13 +1862,25 @@ def confirm_manual_screwdriver_preplacement(
                     arm_monitor_fn()
                 except BaseException as exc:
                     monitor_errors.append(exc)
+                    # P0-05: Immediately de-energize arm & hand on live drift/drop — NEVER leave a drifting arm energized next to operator!
+                    if on_monitor_abort_fn is not None:
+                        try:
+                            on_monitor_abort_fn(exc)
+                        except Exception:
+                            pass
+                    _safe_stderr_alert(
+                        f"[CRITICAL HARDWARE SAFETY ALERT] Locked Tianji arm anomaly during manual pre-placement "
+                        f"({exc}) — IMMEDIATE E-STOP TRIGGERED, PULL HANDS CLEAR!"
+                    )
                     return
                 stop_evt.wait(interval)
 
         mon_thread = threading.Thread(target=_arm_watch_worker, name="ph2_preplace_arm_watchdog", daemon=True)
-        mon_thread.start()
 
     try:
+        # P1-01: Start inside try so SIGTERM/KeyboardInterrupt in the startup window ALWAYS enters finally & joins!
+        if mon_thread is not None:
+            mon_thread.start()
         if preplace_confirm_hook is not None:
             eff_mode = "callback_hook"
             if not bool(preplace_confirm_hook(ctx_dict)):
@@ -1854,13 +1922,29 @@ def confirm_manual_screwdriver_preplacement(
                 eff_operator = "interactive_tty_operator"
     finally:
         stop_evt.set()
-        if mon_thread is not None:
-            mon_thread.join(timeout=1.0)
+        if mon_thread is not None and mon_thread.is_alive():
+            mon_thread.join(timeout=max(0.05, float(monitor_join_timeout_s)))
+            # P0-05: If monitor thread is STILL alive (wedged inside arm.read_state()), fail closed & alert!
+            if mon_thread.is_alive():
+                monitor_wedged = True
+                wedge_exc = PH2LiveSafetyAbortError(
+                    "preplacement_monitor_thread_wedged_timeout: arm monitor thread did not exit within join timeout"
+                )
+                monitor_errors.append(wedge_exc)
+                if on_monitor_abort_fn is not None:
+                    try:
+                        on_monitor_abort_fn(wedge_exc)
+                    except Exception:
+                        pass
+                _safe_stderr_alert(
+                    "[CRITICAL HARDWARE SAFETY ALERT] Pre-placement arm monitor thread wedged (join timeout) — "
+                    "ABORTING SESSION & TRIGGERING E-STOP!"
+                )
 
     if monitor_errors:
         first_err = monitor_errors[0]
         raise PH2LiveSafetyAbortError(
-            f"ARM HEALTH ABORT during manual pre-placement wait: {first_err}"
+            f"ARM HEALTH ABORT during manual pre-placement wait (wedged={monitor_wedged}): {first_err}"
         ) from first_err
     if arm_monitor_fn is not None:
         arm_monitor_fn()
@@ -1875,6 +1959,7 @@ def confirm_manual_screwdriver_preplacement(
         "obs_modality": ctx_dict.get("obs_modality"),
         "readiness_tier": ctx_dict.get("readiness_tier"),
         "arm_backend": ctx_dict.get("arm_backend"),
+        "monitor_wedged": False,
     }
 
 
@@ -2060,13 +2145,29 @@ def run_ph2_live_session(
 
     estop_state = {"dispatched": False, "reason": ""}
     sig_record: dict[str, Any] = {"signal": None}
+    stop_state_lock = threading.Lock()
     arm_lock = threading.Lock()
     q_arm_locked_deg: np.ndarray | None = None
+
+    def _assert_hand_fault_free(stage: str) -> None:
+        """P0-03: Refuse ANY arm motion if hand_transport has latched a sticky telemetry fault/over-current/rollback."""
+        if hasattr(hand_transport, "check_sticky_telem_fault"):
+            try:
+                hand_transport.check_sticky_telem_fault()
+            except A3TransportError as exc:
+                if "overcurrent" in str(exc).lower():
+                    raise PH2LiveSafetyAbortError(f"OVER-CURRENT WATCHDOG ({stage}): {exc}") from exc
+                raise PH2LiveSafetyAbortError(f"HAND FAULT INTERLOCK ({stage}): {exc}") from exc
 
     def _verify_arm_locked_health(stage: str) -> None:
         if arm is None:
             return
-        with arm_lock:
+        acquired = arm_lock.acquire(timeout=0.5)
+        if not acquired:
+            raise PH2LiveSafetyAbortError(
+                f"ARM LOCK TIMEOUT ({stage}): failed to acquire arm_lock within 0.5 s (monitor thread wedged)."
+            )
+        try:
             if not arm.is_locked() or bool(getattr(arm, "estop_latched", False)):
                 raise PH2LiveSafetyAbortError(
                     f"ARM INTERLOCK ({stage}): Tianji arm unlocked or E-stopped."
@@ -2092,8 +2193,10 @@ def run_ph2_live_session(
                     raise PH2LiveSafetyAbortError(
                         f"ARM LOCK DRIFT ABORT ({stage}): locked wrist drifted {drift_deg:.3f} deg > {arm_drift_tol_deg:.3f} deg"
                     )
+        finally:
+            arm_lock.release()
 
-    def _dispatch_hand_stop(reason: str) -> bool:
+    def _dispatch_hand_stop(reason: str, alerts: list[str]) -> bool:
         try:
             res_ok = hand_transport.estop(reason)
             if isinstance(res_ok, bool):
@@ -2113,90 +2216,126 @@ def run_ph2_live_session(
                 else wire_ok
             )
             combined_ok = bool(fun21_ok and mit_ok and wire_ok)
-            audit["safety_gates"]["hand_fun21_dispatched"] = fun21_ok
-            audit["safety_gates"]["hand_mit_hold_dispatched"] = mit_ok
-            audit["safety_gates"]["hand_fun21_and_mit_hold_dispatched"] = combined_ok
-            if not combined_ok:
-                err_txt = str(getattr(hand_transport, "last_estop_error", "") or "estop_wire_write_failed")
-                audit["safety_gates"]["hand_estop_error"] = err_txt
-                print(
-                    f"[CRITICAL HARDWARE SAFETY ALERT] A3.2 hand stop incomplete "
-                    f"(fun21={fun21_ok}, mit_hold={mit_ok}, err={err_txt}) — PRESS PHYSICAL E-STOP!",
-                    file=sys.stderr,
-                )
+            with stop_state_lock:
+                audit["safety_gates"]["hand_fun21_dispatched"] = fun21_ok
+                audit["safety_gates"]["hand_mit_hold_dispatched"] = mit_ok
+                audit["safety_gates"]["hand_fun21_and_mit_hold_dispatched"] = combined_ok
+                if not combined_ok:
+                    err_txt = str(getattr(hand_transport, "last_estop_error", "") or "estop_wire_write_failed")
+                    audit["safety_gates"]["hand_estop_error"] = err_txt
+                    alerts.append(
+                        f"[CRITICAL HARDWARE SAFETY ALERT] A3.2 hand stop incomplete "
+                        f"(fun21={fun21_ok}, mit_hold={mit_ok}, err={err_txt}) — PRESS PHYSICAL E-STOP!"
+                    )
             return combined_ok
         except Exception as exc:
-            audit["safety_gates"]["hand_fun21_dispatched"] = False
-            audit["safety_gates"]["hand_mit_hold_dispatched"] = False
-            audit["safety_gates"]["hand_fun21_and_mit_hold_dispatched"] = False
-            audit["safety_gates"]["hand_estop_error"] = f"{type(exc).__name__}: {exc}"
-            print(
-                f"[CRITICAL HARDWARE SAFETY ALERT] A3.2 hand stop threw {type(exc).__name__}: {exc} — PRESS PHYSICAL E-STOP!",
-                file=sys.stderr,
+            with stop_state_lock:
+                audit["safety_gates"]["hand_fun21_dispatched"] = False
+                audit["safety_gates"]["hand_mit_hold_dispatched"] = False
+                audit["safety_gates"]["hand_fun21_and_mit_hold_dispatched"] = False
+                audit["safety_gates"]["hand_estop_error"] = f"{type(exc).__name__}: {exc}"
+            alerts.append(
+                f"[CRITICAL HARDWARE SAFETY ALERT] A3.2 hand stop threw {type(exc).__name__}: {exc} — PRESS PHYSICAL E-STOP!"
             )
             return False
 
-    def _dispatch_arm_stop(reason: str, *, estop: bool) -> bool:
+    def _dispatch_arm_stop(reason: str, *, estop: bool, alerts: list[str]) -> bool:
         if arm is None:
             return True
+        # P0-05: NEVER wait unconditionally on arm_lock inside SIG_IGN! Bounded 0.5 s acquire eliminates deadlock.
+        acquired = arm_lock.acquire(timeout=0.5)
+        if not acquired:
+            with stop_state_lock:
+                audit["safety_gates"]["marvin_state0_dispatched"] = False
+                audit["safety_gates"]["marvin_estop_error"] = "arm_lock_timeout_monitor_wedged"
+            alerts.append(
+                "[CRITICAL HARDWARE SAFETY ALERT] Tianji MARVIN arm_lock timeout (monitor thread wedged) — "
+                "PRESS PHYSICAL E-STOP IMMEDIATELY!"
+            )
+            return False
         try:
-            with arm_lock:
-                if estop or not hasattr(arm, "stop_idle"):
-                    res_ok = arm.trigger_estop(reason)
-                else:
-                    res_ok = arm.stop_idle()
+            if estop or not hasattr(arm, "stop_idle"):
+                res_ok = arm.trigger_estop(reason)
+            else:
+                res_ok = arm.stop_idle()
             if isinstance(res_ok, bool):
                 arm_ok = res_ok
             elif hasattr(arm, "last_stop_wire_ok"):
                 arm_ok = bool(arm.last_stop_wire_ok)
             else:
                 arm_ok = True
-            audit["safety_gates"]["marvin_state0_dispatched"] = arm_ok
-            if not arm_ok:
-                err_txt = str(getattr(arm, "last_stop_error", "") or "marvin_state0_wire_failed")
-                audit["safety_gates"]["marvin_estop_error"] = err_txt
-                print(
-                    f"[CRITICAL HARDWARE SAFETY ALERT] Tianji MARVIN state=0 stop FAILED ({err_txt}) — "
-                    "PRESS PHYSICAL E-STOP IMMEDIATELY!",
-                    file=sys.stderr,
-                )
+            with stop_state_lock:
+                audit["safety_gates"]["marvin_state0_dispatched"] = arm_ok
+                if not arm_ok:
+                    err_txt = str(getattr(arm, "last_stop_error", "") or "marvin_state0_wire_failed")
+                    audit["safety_gates"]["marvin_estop_error"] = err_txt
+                    alerts.append(
+                        f"[CRITICAL HARDWARE SAFETY ALERT] Tianji MARVIN state=0 stop FAILED ({err_txt}) — "
+                        "PRESS PHYSICAL E-STOP IMMEDIATELY!"
+                    )
             return arm_ok
         except Exception as exc:
-            audit["safety_gates"]["marvin_state0_dispatched"] = False
-            audit["safety_gates"]["marvin_estop_error"] = f"{type(exc).__name__}: {exc}"
-            print(
+            with stop_state_lock:
+                audit["safety_gates"]["marvin_state0_dispatched"] = False
+                audit["safety_gates"]["marvin_estop_error"] = f"{type(exc).__name__}: {exc}"
+            alerts.append(
                 f"[CRITICAL HARDWARE SAFETY ALERT] Tianji MARVIN stop threw {type(exc).__name__}: {exc} — "
-                "PRESS PHYSICAL E-STOP IMMEDIATELY!",
-                file=sys.stderr,
+                "PRESS PHYSICAL E-STOP IMMEDIATELY!"
             )
             return False
+        finally:
+            arm_lock.release()
 
     def _emergency_stop_all(reason: str) -> None:
+        alerts: list[str] = []
         with _mask_interrupt_signals():
-            if not estop_state["dispatched"]:
-                estop_state["dispatched"] = True
-                estop_state["reason"] = str(reason)
-            audit["safety_gates"]["estop_triggered"] = True
-            audit["safety_gates"]["estop_reason"] = estop_state["reason"]
+            with stop_state_lock:
+                if not estop_state["dispatched"]:
+                    estop_state["dispatched"] = True
+                    estop_state["reason"] = str(reason)
+                eff_reason = estop_state["reason"]
+                audit["safety_gates"]["estop_triggered"] = True
+                audit["safety_gates"]["estop_reason"] = eff_reason
             try:
-                ctrl.trigger_estop(estop_state["reason"])
+                ctrl.trigger_estop(eff_reason)
             except Exception:
                 pass
-            _dispatch_hand_stop(estop_state["reason"])
-            _dispatch_arm_stop(estop_state["reason"], estop=True)
+            # P0-07: Execute BOTH hand stop and arm stop in strictly isolated blocks BEFORE any stderr printing!
+            try:
+                _dispatch_hand_stop(eff_reason, alerts)
+            except Exception as exc:
+                alerts.append(f"[CRITICAL HARDWARE SAFETY ALERT] Hand stop wrapper error: {exc}")
+            try:
+                _dispatch_arm_stop(eff_reason, estop=True, alerts=alerts)
+            except Exception as exc:
+                alerts.append(f"[CRITICAL HARDWARE SAFETY ALERT] Arm stop wrapper error: {exc}")
+            for msg in alerts:
+                _safe_stderr_alert(msg)
 
     def _clean_shutdown_all() -> None:
-        if estop_state["dispatched"]:
-            return
+        with stop_state_lock:
+            if estop_state["dispatched"]:
+                return
+        alerts: list[str] = []
         with _mask_interrupt_signals():
-            hand_ok = _dispatch_hand_stop("normal_session_shutdown")
-            arm_ok = _dispatch_arm_stop("normal_session_shutdown", estop=False)
-            audit["safety_gates"]["clean_shutdown_dispatched"] = bool(hand_ok and arm_ok)
+            hand_ok = False
+            arm_ok = False
+            try:
+                hand_ok = _dispatch_hand_stop("normal_session_shutdown", alerts)
+            except Exception as exc:
+                alerts.append(f"[CRITICAL HARDWARE SAFETY ALERT] Clean hand stop error: {exc}")
+            try:
+                arm_ok = _dispatch_arm_stop("normal_session_shutdown", estop=False, alerts=alerts)
+            except Exception as exc:
+                alerts.append(f"[CRITICAL HARDWARE SAFETY ALERT] Clean arm stop error: {exc}")
+            with stop_state_lock:
+                audit["safety_gates"]["clean_shutdown_dispatched"] = bool(hand_ok and arm_ok)
             if not (hand_ok and arm_ok):
-                print(
-                    "[CRITICAL HARDWARE SAFETY ALERT] Clean shutdown incomplete — VERIFY PHYSICAL E-STOP!",
-                    file=sys.stderr,
+                alerts.append(
+                    "[CRITICAL HARDWARE SAFETY ALERT] Clean shutdown incomplete — VERIFY PHYSICAL E-STOP!"
                 )
+            for msg in alerts:
+                _safe_stderr_alert(msg)
 
     abnormal_exit = False
     installed_sigs = _install_interrupt_guards(sig_record)
@@ -2223,12 +2362,17 @@ def run_ph2_live_session(
         audit["firmware_handshake"] = fw_info
         audit["safety_gates"]["handshake_verified"] = True
 
-        # P0-R3: Configure per-frame FUN 0x02 global + per-joint current watchdog directly inside hand_transport
+        # P0-R3 & P0-02: Configure per-frame FUN 0x02 global + per-joint current watchdog (with retroactive handshake audit!)
         if hasattr(hand_transport, "set_current_watchdog_limits"):
-            hand_transport.set_current_watchdog_limits(
-                global_max_a=profile.max_motor_current_a,
-                per_joint_max_a_20=profile.per_joint_current_limit_a_20 if profile.enabled else None,
-            )
+            try:
+                hand_transport.set_current_watchdog_limits(
+                    global_max_a=profile.max_motor_current_a,
+                    per_joint_max_a_20=profile.per_joint_current_limit_a_20 if profile.enabled else None,
+                )
+            except A3TransportError as exc:
+                if "overcurrent" in str(exc).lower():
+                    raise PH2LiveSafetyAbortError(f"OVER-CURRENT WATCHDOG: {exc}") from exc
+                raise
 
         # 3. Dynamic tool-length flange floor check (>= 0.350 m) & calibrated tabletop vs target separation
         nom_pos: list[float] | None = None
@@ -2240,12 +2384,8 @@ def run_ph2_live_session(
         if arm is not None:
             floor_z = assert_ph2_arm_workspace_bounds(arm)
             audit["safety_gates"]["min_board_flange_z_m"] = floor_z
-            # P2-R2: Independently enforce PH2 +/-15.0 deg finite orientation cap BEFORE adapter check
-            orient_arr = np.asarray(orient_rpy_deg, dtype=np.float64).reshape(3)
-            if not np.isfinite(orient_arr).all() or float(np.max(np.abs(orient_arr))) > 15.0 + 1e-9:
-                raise PH2LiveSafetyAbortError(
-                    f"PH2 ORIENTATION CAP VIOLATION: orient_rpy_deg={orient_arr.tolist()} deg exceeds mandatory PH2 +/-15.0 deg cap."
-                )
+            # P2-R2 & P2-01: Independently enforce shared PH2 +/-15.0 deg finite orientation cap BEFORE adapter check
+            orient_arr = validate_ph2_orient_rpy_deg(orient_rpy_deg)
             if hasattr(arm, "_validate_orient_rpy_deg"):
                 arm._validate_orient_rpy_deg(orient_arr)
             nom_pos, nom_quat = resolve_ph2_nominal_palm_pose(
@@ -2369,6 +2509,8 @@ def run_ph2_live_session(
             arm.workspace_bounds.check_flange_in_board_frame(T_flange, T_base_board_ref)
             # P0-R2: ALWAYS enforce physical world tabletop >= 0.350 m floor (even after 3-point calibration!)
             arm.workspace_bounds.check_flange_in_world_tabletop(T_flange, ctrl.hand_side)
+            # P0-03: Refuse arm alignment if ANY sticky hand fault/over-current/rollback was latched (e.g. during zeroTouch)!
+            _assert_hand_fault_free("pre_align")
 
             audit["arm_aligned"] = arm.align_palm_pose(T_palm, hand_verified_open=True, lock_after=True)
             _, curr_post_align, _, drain_align = drain_and_verify_fresh_hand_telemetry(
@@ -2389,6 +2531,7 @@ def run_ph2_live_session(
                     sleep_fn=sleep_fn,
                     current_check_fn=profile.check_motor_currents,
                 )
+                _assert_hand_fault_free("pre_nudge")
                 audit["arm_nudged"] = arm.nudge_palm_rpy_deg(nudge_rpy_deg, hand_verified_open=True)
                 _, curr_post_nudge, _, drain_nudge = drain_and_verify_fresh_hand_telemetry(
                     hand_transport,
@@ -2399,6 +2542,7 @@ def run_ph2_live_session(
 
             if align_only:
                 if retract_on_align_only and retract_lift > 0.0:
+                    _assert_hand_fault_free("pre_align_only_retract")
                     arm_st_align = arm.read_state()
                     if int(arm_st_align["state"]) != 1:
                         raise PH2LiveSafetyAbortError(
@@ -2416,7 +2560,7 @@ def run_ph2_live_session(
                 )
             q_arm_locked_deg = np.asarray(arm_st_lock["q_deg"], dtype=np.float64).reshape(7)
 
-        # 7. Mandatory manual PH2 screwdriver pre-placement confirmation gate (with continuous arm watchdog per P0-R5!)
+        # 7. Mandatory manual PH2 screwdriver pre-placement confirmation gate (with immediate E-stop arm watchdog per P0-05!)
         audit["manual_preplacement_gate"] = confirm_manual_screwdriver_preplacement(
             confirm_screwdriver_preplaced=confirm_screwdriver_preplaced,
             context={
@@ -2431,6 +2575,11 @@ def run_ph2_live_session(
             confirmation_mode=preplace_confirmation_mode,
             input_fn=input_fn,
             arm_monitor_fn=(lambda: _verify_arm_locked_health("preplacement_wait")) if arm is not None else None,
+            on_monitor_abort_fn=(
+                lambda exc: _emergency_stop_all(f"preplacement_monitor_abort:{type(exc).__name__}: {exc}")
+            )
+            if arm is not None
+            else None,
         )
 
         # SOP 3.6: Drain again after operator pre-placement pause so tick 0 uses strictly fresh telemetry
@@ -2453,6 +2602,7 @@ def run_ph2_live_session(
         has_fwd_counter = hasattr(hand_transport, "_telem_forward_count")
         has_rx_counter = hasattr(hand_transport, "_telem_rx_count")
         cnt_before_last_send: int | None = None
+        tick_before_last_send: int | None = None
 
         def _read_hand_state() -> tuple[np.ndarray, np.ndarray, list[TouchSlotReading]]:
             try:
@@ -2462,7 +2612,7 @@ def run_ph2_live_session(
                     raise PH2LiveSafetyAbortError(f"OVER-CURRENT WATCHDOG: {exc}") from exc
                 raise
 
-        for _ in range(n_steps):
+        for step_idx in range(n_steps):
             _verify_arm_locked_health("driving_loop")
 
             hand_transport.poll(timeout_s=0.005)
@@ -2519,10 +2669,22 @@ def run_ph2_live_session(
             metrics["max_cmd_step_deg"] = round(max(float(metrics["max_cmd_step_deg"]), step_deg), 4)
             prev_sent_deg = q_send_deg.astype(np.float64).copy()
 
-            if has_fwd_counter:
-                cnt_before_last_send = int(getattr(hand_transport, "_telem_forward_count", 0))
-            elif has_rx_counter:
-                cnt_before_last_send = int(getattr(hand_transport, "_telem_rx_count", 0))
+            # P0-04: Before sending the FINAL driving command, drain RX to 0 bytes + 0 residual decoder bytes so
+            # pre-command backlog chunks cannot impersonate post-command tail feedback!
+            if step_idx == n_steps - 1:
+                if hasattr(hand_transport, "drain_rx_until_empty"):
+                    d_tail = hand_transport.drain_rx_until_empty(max_rounds=2048, max_bytes=8 * 1024 * 1024)
+                    _assert_hand_fault_free("pre_tail_drain")
+                    if not bool(d_tail.get("drained_empty", False)) or int(d_tail.get("residual_rx_bytes", 0)) != 0:
+                        raise PH2LiveSafetyAbortError(
+                            f"TAIL WATCHDOG: RX buffer could not be emptied before final driving command "
+                            f"(drained_empty={d_tail.get('drained_empty')}, residual_rx_bytes={d_tail.get('residual_rx_bytes')})."
+                        )
+                if has_fwd_counter:
+                    cnt_before_last_send = int(getattr(hand_transport, "_telem_forward_count", 0))
+                elif has_rx_counter:
+                    cnt_before_last_send = int(getattr(hand_transport, "_telem_rx_count", 0))
+                tick_before_last_send = getattr(hand_transport, "_last_telem_tick_ms", None)
 
             hand_transport.send_joint_angles_deg(q_send_deg)
             metrics["ticks"] = int(metrics["ticks"]) + 1
@@ -2534,26 +2696,22 @@ def run_ph2_live_session(
             elif rem < -ctrl.dt:
                 next_tick = time.monotonic()
 
-        # 9. Post-loop tail-tick fresh post-command telemetry & arm lock health verification BEFORE release/retract (P0-R4 & P0-R5)
+        # 9. Post-loop tail-tick fresh post-command telemetry & arm lock health verification BEFORE release/retract (P0-04 & P0-R5)
         if cnt_before_last_send is not None:
             tail_deadline = time.monotonic() + min(0.20, tactile_stale_cap)
             got_post_tail = False
             while True:
                 rem_t = tail_deadline - time.monotonic()
                 hand_transport.poll(timeout_s=min(0.01, max(0.0, rem_t)))
-                if hasattr(hand_transport, "check_sticky_telem_fault"):
-                    try:
-                        hand_transport.check_sticky_telem_fault()
-                    except A3TransportError as exc:
-                        if "overcurrent" in str(exc).lower():
-                            raise PH2LiveSafetyAbortError(f"OVER-CURRENT WATCHDOG: {exc}") from exc
-                        raise
+                _assert_hand_fault_free("post_tail_wait")
                 cur_cnt = (
                     int(getattr(hand_transport, "_telem_forward_count", 0))
                     if has_fwd_counter
                     else int(getattr(hand_transport, "_telem_rx_count", 0))
                 )
-                if cur_cnt > cnt_before_last_send:
+                cur_tick = getattr(hand_transport, "_last_telem_tick_ms", None)
+                tick_advanced = tick_before_last_send is None or cur_tick != tick_before_last_send
+                if cur_cnt > cnt_before_last_send and tick_advanced:
                     got_post_tail = True
                     break
                 if time.monotonic() >= tail_deadline:
@@ -2583,6 +2741,7 @@ def run_ph2_live_session(
             arm_health_fn=(lambda: _verify_arm_locked_health("open_release")) if arm is not None else None,
         )
         if arm is not None and retract_lift > 0.0:
+            _assert_hand_fault_free("pre_retract")
             _verify_arm_locked_health("pre_retract")
             audit["arm_retracted"] = arm.retract_safe(lift_z_m=retract_lift, hand_verified_open=True)
         return audit
@@ -2615,9 +2774,8 @@ def run_ph2_live_session(
             except Exception as exc:
                 audit["audit_log_persisted"] = False
                 audit["audit_log_write_error"] = f"{type(exc).__name__}: {exc}"
-                print(
-                    f"[WARNING] Failed to persist PH2 audit log to {audit_log_path}: {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
+                _safe_stderr_alert(
+                    f"[WARNING] Failed to persist PH2 audit log to {audit_log_path}: {type(exc).__name__}: {exc}"
                 )
 
 
@@ -2692,6 +2850,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = _build_arg_parser().parse_args(argv)
 
+    # P1-04: Parse & validate 3-point calibration BEFORE --preflight so preflight & live enforce identical board/world floors!
+    calib_pts = (args.calib_pt_c00, args.calib_pt_c30, args.calib_pt_c04)
+    if any(pt is not None for pt in calib_pts) and not all(pt is not None for pt in calib_pts):
+        raise SystemExit("BLOCKED: 3-point board calibration requires ALL three of --calib-pt-c00, --calib-pt-c30, --calib-pt-c04.")
+    calibration_3pt = (args.calib_pt_c00, args.calib_pt_c30, args.calib_pt_c04) if all(pt is not None for pt in calib_pts) else None
+    pre_cal_xyz = None
+    pre_cal_rpy = None
+    if calibration_3pt is not None:
+        cal_xyz_arr, cal_rpy_arr, _ = calibrate_board_from_3_points(
+            calibration_3pt[0], calibration_3pt[1], calibration_3pt[2], hand_side=args.hand_side
+        )
+        pre_cal_xyz = tuple(float(v) for v in cal_xyz_arr)
+        pre_cal_rpy = tuple(float(v) for v in cal_rpy_arr)
+
     if args.preflight:
         from a32_knob_sim2real.preflight_real_deploy import run_preflight_checks
 
@@ -2702,9 +2874,9 @@ def main(argv: list[str] | None = None) -> None:
             task="ph2_screwdriver",
             tianji_sdk_root=args.tianji_sdk_root,
             hand_hardware_config=args.hand_hardware_config,
-            board_origin_xyz_m=args.board_origin_xyz,
+            board_origin_xyz_m=pre_cal_xyz if pre_cal_xyz is not None else args.board_origin_xyz,
             target_screw_xyz_m=args.target_screw_xyz,
-            board_rpy_deg=args.board_rpy_deg,
+            board_rpy_deg=pre_cal_rpy if pre_cal_rpy is not None else args.board_rpy_deg,
             orient_rpy_deg=args.orient_rpy_deg,
             fixed_scene_meta=args.fixed_scene_meta,
             run_dry_run=bool(args.dry_run),
@@ -2766,19 +2938,6 @@ def main(argv: list[str] | None = None) -> None:
     if args.hand_transport == "none":
         raise SystemExit("BLOCKED: Live PH2 execution requires --hand-transport usb or --hand-transport tcp.")
 
-    calib_pts = (args.calib_pt_c00, args.calib_pt_c30, args.calib_pt_c04)
-    if any(pt is not None for pt in calib_pts) and not all(pt is not None for pt in calib_pts):
-        raise SystemExit("BLOCKED: 3-point board calibration requires ALL three of --calib-pt-c00, --calib-pt-c30, --calib-pt-c04.")
-    calibration_3pt = (args.calib_pt_c00, args.calib_pt_c30, args.calib_pt_c04) if all(pt is not None for pt in calib_pts) else None
-    pre_cal_xyz = None
-    pre_cal_rpy = None
-    if calibration_3pt is not None:
-        cal_xyz_arr, cal_rpy_arr, _ = calibrate_board_from_3_points(
-            calibration_3pt[0], calibration_3pt[1], calibration_3pt[2], hand_side=args.hand_side
-        )
-        pre_cal_xyz = tuple(float(v) for v in cal_xyz_arr)
-        pre_cal_rpy = tuple(float(v) for v in cal_rpy_arr)
-
     profile = map_compliant_guard_to_a32_sdk2(
         DEFAULT_PH2_COMPLIANT_GUARD,
         max_motor_current_a=args.max_motor_current_a,
@@ -2811,6 +2970,11 @@ def main(argv: list[str] | None = None) -> None:
         allow_unconfirmed_overlay=args.allow_unconfirmed_overlay,
         allow_unset_hand_side=False,
         acknowledge_right_hand_linkage=args.ack_right_hand_linkage,
+    )
+    # P0-02: Install per-joint + global current watchdog limits BEFORE hand_bridge.connect()!
+    hand_bridge.set_current_watchdog_limits(
+        global_max_a=profile.max_motor_current_a,
+        per_joint_max_a_20=profile.per_joint_current_limit_a_20 if profile.enabled else None,
     )
 
     arm_adapter = None

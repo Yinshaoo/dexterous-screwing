@@ -581,6 +581,8 @@ class A3HandTransportBridge:
         self._sticky_telem_faults: deque[str] = deque(maxlen=32)
         self._sticky_offline_faults: deque[str] = deque(maxlen=32)
         self._seen_telem_peak_curr_a: float = 0.0
+        self._seen_telem_joint_peak_curr_a_20: np.ndarray = np.zeros(20, dtype=np.float64)
+        self._seen_telem_joint_non_finite_20: np.ndarray = np.zeros(20, dtype=bool)
         self._seen_tick_rollback: bool = False
         self._curr_watchdog_global_a: float | None = None
         self._curr_watchdog_per_joint_a: np.ndarray | None = None
@@ -590,6 +592,10 @@ class A3HandTransportBridge:
         self.touch_slot_rx_count: dict[int, int] = {i: 0 for i in range(TOUCH_SLOT_COUNT)}
         self.touch_zero_fresh_slots: list[int] = []
         self._touch_zero_valid_mask: np.ndarray = np.ones(TOUCH_SLOT_COUNT, dtype=bool)
+        self._touch_zero_recording: bool = False
+        self._touch_zero_win_acc: np.ndarray = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
+        self._touch_zero_win_slots: set[int] = set()
+        self._touch_zero_win_rx_count: int = 0
         self.touch_slots: list[TouchSlotReading] = [
             TouchSlotReading(rows=0, cols=0, mode=TOUCH_MODE_FORCE, valid=False, vals=np.zeros((0,), dtype=np.float64), slot_index=i)
             for i in range(TOUCH_SLOT_COUNT)
@@ -683,7 +689,7 @@ class A3HandTransportBridge:
         global_max_a: float | None = None,
         per_joint_max_a_20: Sequence[float] | None = None,
     ) -> None:
-        """Configure per-frame FUN 0x02 global and per-joint current watchdog limits (enforced inside `_consume_chunk`)."""
+        """Configure per-frame FUN 0x02 global and per-joint current watchdog limits (with P0-02 retroactive peak audit)."""
         if global_max_a is None:
             self._curr_watchdog_global_a = None
         else:
@@ -702,6 +708,33 @@ class A3HandTransportBridge:
             if not np.isfinite(arr).all() or np.any(arr <= 0.0):
                 raise A3TransportError("Invalid per_joint_max_a_20; expected 20 finite positive floats")
             self._curr_watchdog_per_joint_a = arr.copy()
+
+        # P0-02: Retroactively audit every frame already decoded (e.g., during connect() handshake!)
+        retro_violations: list[str] = []
+        if self._curr_watchdog_global_a is not None:
+            if (
+                not math.isfinite(self._seen_telem_peak_curr_a)
+                or self._seen_telem_peak_curr_a > self._curr_watchdog_global_a + 1e-9
+            ):
+                retro_violations.append(
+                    f"overcurrent_retroactive_global({self._seen_telem_peak_curr_a:.3f}A>{self._curr_watchdog_global_a:.3f}A)"
+                )
+        if self._curr_watchdog_per_joint_a is not None:
+            for j_idx in range(20):
+                if bool(self._seen_telem_joint_non_finite_20[j_idx]):
+                    retro_violations.append(f"overcurrent_retroactive_joint_{j_idx}(non_finite)")
+                elif float(self._seen_telem_joint_peak_curr_a_20[j_idx]) > float(self._curr_watchdog_per_joint_a[j_idx]) + 1e-9:
+                    retro_violations.append(
+                        f"overcurrent_retroactive_joint_{j_idx}("
+                        f"{float(self._seen_telem_joint_peak_curr_a_20[j_idx]):.3f}A>"
+                        f"{float(self._curr_watchdog_per_joint_a[j_idx]):.3f}A)"
+                    )
+        if retro_violations:
+            for v in retro_violations:
+                self._record_sticky_fault(v)
+            summary = "; ".join(retro_violations[:6])
+            self.estop(f"sticky_telem_fault:{summary}")
+            raise A3TransportError(f"Retroactive A3 overcurrent fault from prior telemetry frame(s): {summary}")
 
     def check_sticky_telem_fault(self, *, require_online_motors: bool = True) -> None:
         """Fail closed and latch E-stop if ANY consumed FUN 0x02 frame tripped a sticky fault/over-current/rollback."""
@@ -787,24 +820,30 @@ class A3HandTransportBridge:
                                 f"overcurrent_mit_{mit['index']}({iq_a:.3f}A>{self._curr_watchdog_global_a:.3f}A)"
                             )
 
-                if self._curr_watchdog_per_joint_a is not None:
-                    has_mit = len(parsed_telem["mit"]) == 2
-                    for j_idx, (_, _, _, dest, _) in enumerate(_SDK2_JOINT_SPECS):
-                        if dest == -2:
-                            if not has_mit:
-                                continue
-                            j_curr = abs(float(parsed_telem["mit"][1]["iq_amp"]))
-                        elif dest == -1:
-                            if not has_mit:
-                                continue
-                            j_curr = abs(float(parsed_telem["mit"][0]["iq_amp"]))
-                        else:
-                            j_curr = abs(float(parsed_telem["self"][dest]["iq_amp"]))
-                        j_lim = float(self._curr_watchdog_per_joint_a[j_idx])
-                        if not math.isfinite(j_curr):
+                # P0-02: Always track 20D per-joint historical peak currents from frame 0 (even before watchdog limits are configured!)
+                has_mit = len(parsed_telem["mit"]) == 2
+                for j_idx, (_, _, _, dest, _) in enumerate(_SDK2_JOINT_SPECS):
+                    if dest == -2:
+                        if not has_mit:
+                            continue
+                        j_curr = abs(float(parsed_telem["mit"][1]["iq_amp"]))
+                    elif dest == -1:
+                        if not has_mit:
+                            continue
+                        j_curr = abs(float(parsed_telem["mit"][0]["iq_amp"]))
+                    else:
+                        j_curr = abs(float(parsed_telem["self"][dest]["iq_amp"]))
+                    if not math.isfinite(j_curr):
+                        self._seen_telem_joint_non_finite_20[j_idx] = True
+                        if self._curr_watchdog_per_joint_a is not None:
                             self._record_sticky_fault(f"joint_{j_idx}_non_finite_current")
-                        elif j_curr > j_lim + 1e-9:
-                            self._record_sticky_fault(f"overcurrent_joint_{j_idx}({j_curr:.3f}A>{j_lim:.3f}A)")
+                    else:
+                        if j_curr > float(self._seen_telem_joint_peak_curr_a_20[j_idx]):
+                            self._seen_telem_joint_peak_curr_a_20[j_idx] = j_curr
+                        if self._curr_watchdog_per_joint_a is not None:
+                            j_lim = float(self._curr_watchdog_per_joint_a[j_idx])
+                            if j_curr > j_lim + 1e-9:
+                                self._record_sticky_fault(f"overcurrent_joint_{j_idx}({j_curr:.3f}A>{j_lim:.3f}A)")
 
                 if self._last_telem_tick_ms is None or self._is_u32_tick_forward(self._last_telem_tick_ms, tick_ms):
                     self._last_telem_tick_ms = tick_ms
@@ -822,6 +861,16 @@ class A3HandTransportBridge:
                         self.last_touch_monotonic = now_t
                         self.touch_slot_monotonic[slot_i] = now_t
                         self.touch_slot_rx_count[slot_i] = self.touch_slot_rx_count.get(slot_i, 0) + 1
+                        # P1-02: Accumulate per-frame peaks during zero_touch() so same-batch [900->100] never loses 900!
+                        if self._touch_zero_recording and reading.vals is not None:
+                            arr_t = np.asarray(reading.vals, dtype=np.float64)
+                            finite_t = arr_t[np.isfinite(arr_t)]
+                            if finite_t.size > 0:
+                                peak_t = float(np.max(finite_t))
+                                if peak_t > float(self._touch_zero_win_acc[slot_i]):
+                                    self._touch_zero_win_acc[slot_i] = peak_t
+                                self._touch_zero_win_slots.add(slot_i)
+                                self._touch_zero_win_rx_count += 1
         return len(frames)
 
     def drain_rx_until_empty(
@@ -1175,42 +1224,43 @@ class A3HandTransportBridge:
             eff_gap = float(max_gap_s)
         req_slots = max(1, int(min_fresh_slots))
 
-        acc = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
-        prev_counts = {i: int(self.touch_slot_rx_count.get(i, 0)) for i in range(TOUCH_SLOT_COUNT)}
-        fresh_slots: set[int] = set()
+        # P0-03: Reject any already-latched telemetry fault before starting calibration!
+        self.check_sticky_telem_fault()
+
+        # P1-02: Accumulate per-frame peaks inside _consume_chunk() and check inter-packet gap BEFORE updating last_rx_mono!
+        self._touch_zero_win_acc = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
+        self._touch_zero_win_slots = set()
+        self._touch_zero_win_rx_count = 0
+        self._touch_zero_recording = True
         now_start = time.monotonic()
         last_rx_mono = now_start
         deadline = now_start + max(0.05, float(window_s))
-        while True:
-            rem = deadline - time.monotonic()
-            slice_t = min(0.02, max(0.0, rem))
-            self.poll(timeout_s=slice_t)
-            now_m = time.monotonic()
-            got_new_sample = False
-            for i in range(TOUCH_SLOT_COUNT):
-                cur_cnt = int(self.touch_slot_rx_count.get(i, 0))
-                if cur_cnt > prev_counts[i]:
-                    prev_counts[i] = cur_cnt
-                    sl = self.touch_slots[i]
-                    if sl.valid and sl.vals is not None:
-                        arr = np.asarray(sl.vals, dtype=np.float64)
-                        finite = arr[np.isfinite(arr)]
-                        if finite.size > 0:
-                            acc[i] = max(acc[i], float(np.max(finite)))
-                            fresh_slots.add(i)
-                            got_new_sample = True
-            if got_new_sample:
-                last_rx_mono = now_m
-            elif eff_gap is not None and (now_m - last_rx_mono) > eff_gap:
-                raise A3TransportError(
-                    f"zero_touch() tactile stream gap ({now_m - last_rx_mono:.3f} s > max_gap_s={eff_gap:.3f} s)"
-                )
-            if now_m >= deadline:
-                break
-        if eff_gap is not None and (time.monotonic() - last_rx_mono) > eff_gap:
+        try:
+            while True:
+                prev_win_rx = self._touch_zero_win_rx_count
+                rem = deadline - time.monotonic()
+                slice_t = min(0.02, max(0.0, rem))
+                self.poll(timeout_s=slice_t)
+                # P0-03: Abort immediately if any MIT/over-current/444B/rollback fault arrived during zero_touch()!
+                self.check_sticky_telem_fault()
+                now_m = time.monotonic()
+                # P1-02: Check gap BEFORE refreshing last_rx_mono so a recovery frame after >max_gap_s cannot mask the dropout!
+                if eff_gap is not None and (now_m - last_rx_mono) > eff_gap + 1e-9:
+                    raise A3TransportError(
+                        f"zero_touch() tactile stream gap ({now_m - last_rx_mono:.3f} s > max_gap_s={eff_gap:.3f} s)"
+                    )
+                if self._touch_zero_win_rx_count > prev_win_rx:
+                    last_rx_mono = now_m
+                if now_m >= deadline:
+                    break
+        finally:
+            self._touch_zero_recording = False
+        if eff_gap is not None and (time.monotonic() - last_rx_mono) > eff_gap + 1e-9:
             raise A3TransportError(
                 f"zero_touch() trailing tactile gap ({time.monotonic() - last_rx_mono:.3f} s > max_gap_s={eff_gap:.3f} s)"
             )
+        fresh_slots = set(self._touch_zero_win_slots)
+        acc = self._touch_zero_win_acc.copy()
         if len(fresh_slots) < req_slots:
             raise A3TransportError(
                 f"zero_touch() collected only {len(fresh_slots)} window-fresh valid FUN 0x04 slot(s) "
@@ -1267,6 +1317,20 @@ def open_hand_and_verify(
             return int(getattr(hand_transport, "_telem_rx_count", 0))
         return None
 
+    def _drain_rx_before_open_cmd() -> None:
+        """P0-04: Drain RX to 0 bytes + 0 residual decoder bytes before sending open target so pre-queued frames cannot impersonate post-cmd feedback."""
+        if not hasattr(hand_transport, "drain_rx_until_empty"):
+            return
+        d_info = hand_transport.drain_rx_until_empty(max_rounds=2048, max_bytes=8 * 1024 * 1024)
+        if hasattr(hand_transport, "check_sticky_telem_fault"):
+            hand_transport.check_sticky_telem_fault()
+        if not bool(d_info.get("drained_empty", False)) or int(d_info.get("residual_rx_bytes", 0)) != 0:
+            hand_transport.estop("hand_open_rx_not_drained_empty")
+            raise A3TransportError(
+                f"Hand open verification aborted: RX buffer not cleanly emptied before open command "
+                f"(drained_empty={d_info.get('drained_empty')}, residual_rx_bytes={d_info.get('residual_rx_bytes')})."
+            )
+
     if arm_health_fn is not None:
         arm_health_fn()
     hand_transport.poll(timeout_s=0.005)
@@ -1277,7 +1341,9 @@ def open_hand_and_verify(
         arm_health_fn()
 
     if float(np.max(np.abs(q_start_deg - target_deg))) <= float(tol_deg):
+        _drain_rx_before_open_cmd()
         cnt_before_fast = _frame_counter()
+        tick_before_fast = getattr(hand_transport, "_last_telem_tick_ms", None)
         hand_transport.send_joint_angles_deg(target_deg)
         fast_deadline = time.monotonic() + min(0.20, max(0.02, float(timeout_s)))
         got_fast_post = cnt_before_fast is None
@@ -1287,7 +1353,9 @@ def open_hand_and_verify(
             if hasattr(hand_transport, "check_sticky_telem_fault"):
                 hand_transport.check_sticky_telem_fault()
             cur_cnt = _frame_counter()
-            if cur_cnt is not None and cnt_before_fast is not None and cur_cnt > cnt_before_fast:
+            cur_tick = getattr(hand_transport, "_last_telem_tick_ms", None)
+            tick_ok = tick_before_fast is None or cur_tick != tick_before_fast
+            if cur_cnt is not None and cnt_before_fast is not None and cur_cnt > cnt_before_fast and tick_ok:
                 got_fast_post = True
                 break
             if time.monotonic() >= fast_deadline:
@@ -1312,6 +1380,7 @@ def open_hand_and_verify(
     max_steps = max(ramp_steps + 5, int(math.ceil(max(float(timeout_s), float(ramp_s) + float(dt)) / float(dt))))
     next_tick = time.monotonic()
     cnt_before_target_cmd: int | None = None
+    tick_before_target_cmd: int | None = None
     post_target_frame_seen = _frame_counter() is None
     q_meas_deg = q_start_deg
 
@@ -1322,7 +1391,9 @@ def open_hand_and_verify(
         alpha = 0.5 - 0.5 * math.cos(math.pi * frac)
         q_cmd = (1.0 - alpha) * q_start_deg + alpha * target_deg
         if step_i + 1 == ramp_steps:
+            _drain_rx_before_open_cmd()
             cnt_before_target_cmd = _frame_counter()
+            tick_before_target_cmd = getattr(hand_transport, "_last_telem_tick_ms", None)
         hand_transport.send_joint_angles_deg(q_cmd)
 
         next_tick += float(dt)
@@ -1334,8 +1405,10 @@ def open_hand_and_verify(
 
         hand_transport.poll(timeout_s=0.005)
         cur_cnt = _frame_counter()
+        cur_tick = getattr(hand_transport, "_last_telem_tick_ms", None)
         if step_i + 1 >= ramp_steps and cnt_before_target_cmd is not None and cur_cnt is not None:
-            if cur_cnt > cnt_before_target_cmd:
+            tick_ok = tick_before_target_cmd is None or cur_tick != tick_before_target_cmd
+            if cur_cnt > cnt_before_target_cmd and tick_ok:
                 post_target_frame_seen = True
         q_meas_deg, curr_a, _ = hand_transport.read_joint_state_sdk2_deg()
         if current_check_fn is not None:

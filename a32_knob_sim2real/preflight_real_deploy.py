@@ -350,6 +350,15 @@ def run_preflight_checks(
         pl_xyz, pl_rpy = se3_to_xyz_rpy(T_palm)
         transform_ok = rt_pos_err_m < 1e-12 and rt_rot_err_deg < 1e-9
         if task == "ph2_screwdriver":
+            from a32_ph2_screwdriver.deploy_real_screwdriver import (
+                PH2LiveSafetyAbortError,
+                validate_ph2_orient_rpy_deg,
+            )
+
+            try:
+                validate_ph2_orient_rpy_deg(orient_rpy_deg)
+            except PH2LiveSafetyAbortError as oexc:
+                report["blocking_issues"].append(str(oexc))
             ph2_floor_z = compute_min_board_flange_z_m(
                 tool_length_m=DEFAULT_PH2_TOOL_LENGTH_M,
                 fixture_height_m=DEFAULT_PH2_FIXTURE_HEIGHT_M,
