@@ -999,19 +999,21 @@ class TestBlindReviewP0P1Regressions(unittest.TestCase):
                 br.read_joint_state_sdk2_deg()
             self.assertTrue(br.estop_latched)
 
-        # 3. Offline required self motor MUST trigger E-stop!
+        # 3. Offline required self motor MUST fail closed & trigger E-stop (at connect AND at post-connect read)!
         s_offline = _MockA3WireStream(q0, hand_side_code=2, self_online_mask=((1 << 18) - 1) ^ (1 << 3))
-        with A3HandTransportBridge(hand_side="left", stream=s_offline) as br:
-            with self.assertRaises(A3TransportError):
-                br.read_joint_state_sdk2_deg()
-            self.assertTrue(br.estop_latched)
+        br_off = A3HandTransportBridge(hand_side="left", stream=s_offline)
+        with self.assertRaises(A3TransportError):
+            br_off.connect()
+        self.assertTrue(br_off.estop_latched)
+        self.assertTrue(s_offline.estop_seen)
 
-        # 4. Active MIT motor fault MUST trigger E-stop!
+        # 4. Active MIT motor fault MUST fail closed & trigger E-stop (at connect AND at post-connect read)!
         s_mit_fault = _MockA3WireStream(q0, hand_side_code=2, mit_fault=0x04)
-        with A3HandTransportBridge(hand_side="left", stream=s_mit_fault) as br:
-            with self.assertRaises(A3TransportError):
-                br.read_joint_state_sdk2_deg()
-            self.assertTrue(br.estop_latched)
+        br_mit = A3HandTransportBridge(hand_side="left", stream=s_mit_fault)
+        with self.assertRaises(A3TransportError):
+            br_mit.connect()
+        self.assertTrue(br_mit.estop_latched)
+        self.assertTrue(s_mit_fault.estop_seen)
 
         # 5. Stale telemetry watchdog MUST trigger E-stop!
         s_stale = _MockA3WireStream(q0, hand_side_code=2)

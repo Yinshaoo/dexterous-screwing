@@ -1483,6 +1483,15 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError("MARVIN send_cmd failed")
         self._last_cmd_q_deg = q.copy()
 
+    def _require_position_mode_state(self, st: Mapping[str, Any], *, context: str) -> Mapping[str, Any]:
+        """P0-06: Strictly require MARVIN position mode (`state == 1`) on every motion-planning & execution state read."""
+        if int(st.get("state", -1)) != 1:
+            self.trigger_estop(f"{context}_arm_not_in_position_mode(state={st.get('state')})")
+            raise TianjiSafetyAbortError(
+                f"ARM STATE ABORT in {context}: expected MARVIN position mode state=1, got state={st.get('state')}!"
+            )
+        return st
+
     def _execute_validated_traj_deg(self, q0: np.ndarray, traj: np.ndarray) -> dict[str, Any]:
         """Execute a pre-validated joint trajectory while verifying MARVIN position mode (`state == 1`) on every tick."""
         self._assert_not_estopped()
@@ -1493,14 +1502,8 @@ class TianjiMarvinArmAdapter:
         next_tick = time.monotonic()
         for q_pt in traj:
             self._assert_not_estopped()
-            st_pt = self.read_state()
-            # P0-06: Strictly require MARVIN position mode (state == 1) before sending ANY joint command!
-            if int(st_pt.get("state", -1)) != 1:
-                self.trigger_estop(f"arm_not_in_position_mode(state={st_pt.get('state')})")
-                raise TianjiSafetyAbortError(
-                    f"ARM STATE ABORT during trajectory execution: expected MARVIN position mode state=1, "
-                    f"got state={st_pt.get('state')}!"
-                )
+            st_pt = self._require_position_mode_state(self.read_state(), context="trajectory_execution")
+            _ = st_pt
             self._send_joint_target_deg(q_pt)
             if self.dt > 0.0:
                 next_tick += self.dt
@@ -1519,7 +1522,7 @@ class TianjiMarvinArmAdapter:
         self._assert_not_estopped()
         if self._locked:
             raise TianjiSafetyAbortError("ARM LOCKED: call unlock_for_transit() only after verifying hand is open!")
-        st = self.read_state()
+        st = self._require_position_mode_state(self.read_state(), context="move_joints_quintic_deg")
         q0 = np.asarray(st["q_deg"], dtype=np.float64).reshape(7)
         q1 = np.asarray(q_goal_deg, dtype=np.float64).reshape(7)
         traj = plan_quintic_joint_trajectory_deg(
@@ -1554,8 +1557,8 @@ class TianjiMarvinArmAdapter:
             hand_model=self.hand_model,
             T_flange_from_palm=self.T_flange_from_palm,
         )
-        # Solve IK and pre-validate the ENTIRE trajectory BEFORE unlocking the arm!
-        st = self.read_state()
+        # Solve IK and pre-validate the ENTIRE trajectory BEFORE unlocking the arm (requiring state == 1)!
+        st = self._require_position_mode_state(self.read_state(), context="align_palm_pose")
         q0 = np.asarray(st["q_deg"], dtype=np.float64).reshape(7)
         q_target = self.solve_ik_for_flange_se3_m(T_flange, q0, max_jump_deg=max_ik_jump_deg)
         traj = plan_quintic_joint_trajectory_deg(
@@ -1597,7 +1600,7 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError(
                 f"Orientation nudge {delta.tolist()} deg exceeds safe per-step nudge cap +/-{cap:.1f} deg"
             )
-        st = self.read_state()
+        st = self._require_position_mode_state(self.read_state(), context="nudge_palm_rpy_deg")
         T_palm_now = self.fk_palm_se3_m(st["q_deg"])
         return self.align_palm_pose(
             T_palm_now,
@@ -1623,13 +1626,7 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError("ARM INTERLOCK: refused retract while hand is not verified open!")
         if isinstance(lift_z_m, (bool, np.bool_)) or not math.isfinite(float(lift_z_m)) or float(lift_z_m) <= 0.0:
             raise TianjiSafetyAbortError(f"ARM INTERLOCK: retract_safe requires strictly positive lift_z_m > 0, got {lift_z_m!r}")
-        st = self.read_state()
-        # P0-06: Verify MARVIN is in position mode (state == 1) BEFORE planning/unlocking for retract!
-        if int(st.get("state", -1)) != 1:
-            self.trigger_estop(f"retract_arm_not_in_position_mode(state={st.get('state')})")
-            raise TianjiSafetyAbortError(
-                f"ARM STATE ABORT in retract_safe: expected MARVIN position mode state=1, got state={st.get('state')}!"
-            )
+        st = self._require_position_mode_state(self.read_state(), context="retract_safe")
         T_palm_now = self.fk_palm_se3_m(st["q_deg"])
         T_base_board = self._validate_board_orientation()
         board_up_in_arm_base = T_base_board[:3, 2]
@@ -1745,7 +1742,7 @@ class TianjiMarvinArmAdapter:
             raise TianjiSafetyAbortError(f"ARM INTERLOCK: invalid transit clearance_z_m={lift_z!r}")
         tx, ty = float(waypoint.xy_m[0]), float(waypoint.xy_m[1])
 
-        st = self.read_state()
+        st = self._require_position_mode_state(self.read_state(), context="move_to_waypoint")
         q_cur = np.asarray(st["q_deg"], dtype=np.float64).reshape(7)
         T_base_board = pose_xyz_rpy_to_se3(self.board_origin_xyz_m, np.deg2rad(self.board_rpy_deg))
         T_board_from_base = se3_inverse(T_base_board)

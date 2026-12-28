@@ -2146,7 +2146,11 @@ def run_ph2_live_session(
     estop_state = {"dispatched": False, "reason": ""}
     sig_record: dict[str, Any] = {"signal": None}
     stop_state_lock = threading.Lock()
-    arm_lock = threading.Lock()
+    # P0-05: Reuse arm._sdk_lock (threading.RLock) so main-thread SIGTERM re-entry into _dispatch_arm_stop()
+    # never self-deadlocks (0 ms re-entrant acquire), while cross-thread wedged monitor still times out at 0.5 s!
+    arm_lock = getattr(arm, "_sdk_lock", None) if arm is not None else None
+    if arm_lock is None:
+        arm_lock = threading.RLock()
     q_arm_locked_deg: np.ndarray | None = None
 
     def _assert_hand_fault_free(stage: str) -> None:
@@ -2162,12 +2166,13 @@ def run_ph2_live_session(
     def _verify_arm_locked_health(stage: str) -> None:
         if arm is None:
             return
-        acquired = arm_lock.acquire(timeout=0.5)
-        if not acquired:
-            raise PH2LiveSafetyAbortError(
-                f"ARM LOCK TIMEOUT ({stage}): failed to acquire arm_lock within 0.5 s (monitor thread wedged)."
-            )
+        acquired = False
         try:
+            acquired = arm_lock.acquire(timeout=0.5)
+            if not acquired:
+                raise PH2LiveSafetyAbortError(
+                    f"ARM LOCK TIMEOUT ({stage}): failed to acquire arm_lock within 0.5 s (monitor thread wedged)."
+                )
             if not arm.is_locked() or bool(getattr(arm, "estop_latched", False)):
                 raise PH2LiveSafetyAbortError(
                     f"ARM INTERLOCK ({stage}): Tianji arm unlocked or E-stopped."
@@ -2194,7 +2199,8 @@ def run_ph2_live_session(
                         f"ARM LOCK DRIFT ABORT ({stage}): locked wrist drifted {drift_deg:.3f} deg > {arm_drift_tol_deg:.3f} deg"
                     )
         finally:
-            arm_lock.release()
+            if acquired:
+                arm_lock.release()
 
     def _dispatch_hand_stop(reason: str, alerts: list[str]) -> bool:
         try:
@@ -2242,18 +2248,19 @@ def run_ph2_live_session(
     def _dispatch_arm_stop(reason: str, *, estop: bool, alerts: list[str]) -> bool:
         if arm is None:
             return True
-        # P0-05: NEVER wait unconditionally on arm_lock inside SIG_IGN! Bounded 0.5 s acquire eliminates deadlock.
-        acquired = arm_lock.acquire(timeout=0.5)
-        if not acquired:
-            with stop_state_lock:
-                audit["safety_gates"]["marvin_state0_dispatched"] = False
-                audit["safety_gates"]["marvin_estop_error"] = "arm_lock_timeout_monitor_wedged"
-            alerts.append(
-                "[CRITICAL HARDWARE SAFETY ALERT] Tianji MARVIN arm_lock timeout (monitor thread wedged) — "
-                "PRESS PHYSICAL E-STOP IMMEDIATELY!"
-            )
-            return False
+        # P0-05: Acquire re-entrant arm_lock inside try/finally (zero bare acquire->try signal window, bounded 0.5 s cross-thread)!
+        acquired = False
         try:
+            acquired = arm_lock.acquire(timeout=0.5)
+            if not acquired:
+                with stop_state_lock:
+                    audit["safety_gates"]["marvin_state0_dispatched"] = False
+                    audit["safety_gates"]["marvin_estop_error"] = "arm_lock_timeout_monitor_wedged"
+                alerts.append(
+                    "[CRITICAL HARDWARE SAFETY ALERT] Tianji MARVIN arm_lock timeout (monitor thread wedged) — "
+                    "PRESS PHYSICAL E-STOP IMMEDIATELY!"
+                )
+                return False
             if estop or not hasattr(arm, "stop_idle"):
                 res_ok = arm.trigger_estop(reason)
             else:
@@ -2284,7 +2291,8 @@ def run_ph2_live_session(
             )
             return False
         finally:
-            arm_lock.release()
+            if acquired:
+                arm_lock.release()
 
     def _emergency_stop_all(reason: str) -> None:
         alerts: list[str] = []
@@ -2615,7 +2623,19 @@ def run_ph2_live_session(
         for step_idx in range(n_steps):
             _verify_arm_locked_health("driving_loop")
 
-            hand_transport.poll(timeout_s=0.005)
+            # P0-08 & P0-04: On the FINAL tick, drain RX to 0 bytes + 0 residual decoder bytes BEFORE reading q_meas
+            # and computing compliant command shaping, so the transmitted final target is strictly shaped against the
+            # LATEST drained encoder state (never violating deflection cap!) and pre-queued chunks cannot spoof tail feedback.
+            if step_idx == n_steps - 1 and hasattr(hand_transport, "drain_rx_until_empty"):
+                d_tail = hand_transport.drain_rx_until_empty(max_rounds=2048, max_bytes=8 * 1024 * 1024)
+                _assert_hand_fault_free("pre_tail_drain")
+                if not bool(d_tail.get("drained_empty", False)) or int(d_tail.get("residual_rx_bytes", 0)) != 0:
+                    raise PH2LiveSafetyAbortError(
+                        f"TAIL WATCHDOG: RX buffer could not be emptied before final driving command "
+                        f"(drained_empty={d_tail.get('drained_empty')}, residual_rx_bytes={d_tail.get('residual_rx_bytes')})."
+                    )
+            else:
+                hand_transport.poll(timeout_s=0.005)
             q_meas_deg, curr_a, slots = _read_hand_state()
             if is_tactile and hasattr(hand_transport, "last_touch_monotonic"):
                 t_mono = getattr(hand_transport, "last_touch_monotonic", None)
@@ -2669,17 +2689,8 @@ def run_ph2_live_session(
             metrics["max_cmd_step_deg"] = round(max(float(metrics["max_cmd_step_deg"]), step_deg), 4)
             prev_sent_deg = q_send_deg.astype(np.float64).copy()
 
-            # P0-04: Before sending the FINAL driving command, drain RX to 0 bytes + 0 residual decoder bytes so
-            # pre-command backlog chunks cannot impersonate post-command tail feedback!
             if step_idx == n_steps - 1:
-                if hasattr(hand_transport, "drain_rx_until_empty"):
-                    d_tail = hand_transport.drain_rx_until_empty(max_rounds=2048, max_bytes=8 * 1024 * 1024)
-                    _assert_hand_fault_free("pre_tail_drain")
-                    if not bool(d_tail.get("drained_empty", False)) or int(d_tail.get("residual_rx_bytes", 0)) != 0:
-                        raise PH2LiveSafetyAbortError(
-                            f"TAIL WATCHDOG: RX buffer could not be emptied before final driving command "
-                            f"(drained_empty={d_tail.get('drained_empty')}, residual_rx_bytes={d_tail.get('residual_rx_bytes')})."
-                        )
+                _assert_hand_fault_free("pre_tail_send")
                 if has_fwd_counter:
                     cnt_before_last_send = int(getattr(hand_transport, "_telem_forward_count", 0))
                 elif has_rx_counter:
@@ -3019,12 +3030,17 @@ def main(argv: list[str] | None = None) -> None:
     cli_sigs = _install_interrupt_guards(cli_sig_record)
     try:
         with hand_bridge:
+            # P0-02: Verify zero sticky faults from handshake BEFORE energizing hand motors or entering arm position mode!
+            hand_bridge.check_sticky_telem_fault()
             if arm_adapter is not None:
                 with arm_adapter:
                     try:
+                        hand_bridge.check_sticky_telem_fault()
                         hand_bridge.enable_all_self_motors()
+                        hand_bridge.check_sticky_telem_fault()
                         arm_adapter.enter_position_mode()
                         hand_bridge.poll(timeout_s=0.02)
+                        hand_bridge.check_sticky_telem_fault()
                         res = run_ph2_live_session(
                             ctrl,
                             hand_transport=hand_bridge,
@@ -3065,6 +3081,7 @@ def main(argv: list[str] | None = None) -> None:
                         raise
             else:
                 try:
+                    hand_bridge.check_sticky_telem_fault()
                     hand_bridge.enable_all_self_motors()
                     res = run_ph2_live_session(
                         ctrl,

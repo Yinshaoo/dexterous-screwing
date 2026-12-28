@@ -593,6 +593,9 @@ class A3HandTransportBridge:
         self.touch_zero_fresh_slots: list[int] = []
         self._touch_zero_valid_mask: np.ndarray = np.ones(TOUCH_SLOT_COUNT, dtype=bool)
         self._touch_zero_recording: bool = False
+        self._touch_zero_max_gap_s: float | None = None
+        self._touch_zero_last_rx_mono: float | None = None
+        self._touch_zero_gap_error: str | None = None
         self._touch_zero_win_acc: np.ndarray = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
         self._touch_zero_win_slots: set[int] = set()
         self._touch_zero_win_rx_count: int = 0
@@ -647,6 +650,8 @@ class A3HandTransportBridge:
                     f"CHIRALITY MISMATCH: Connected H7 hand reports hand_side={fw_side!r}, "
                     f"but policy bundle requires hand_side={self.hand_side!r}!"
                 )
+            # P0-02: Refuse returning connected if handshake polling already decoded a sticky fault/over-current/rollback!
+            self.check_sticky_telem_fault()
             self.connected = True
             return dict(self.firmware)
         except BaseException:
@@ -856,16 +861,28 @@ class A3HandTransportBridge:
                     slot_i, reading = parsed
                     self.touch_slots[slot_i] = reading
                     if reading.valid:
-                        now_t = time.monotonic()
+                        rx_mono = time.monotonic()
                         self._touch_rx_count += 1
-                        self.last_touch_monotonic = now_t
-                        self.touch_slot_monotonic[slot_i] = now_t
+                        self.last_touch_monotonic = rx_mono
+                        self.touch_slot_monotonic[slot_i] = rx_mono
                         self.touch_slot_rx_count[slot_i] = self.touch_slot_rx_count.get(slot_i, 0) + 1
-                        # P1-02: Accumulate per-frame peaks during zero_touch() so same-batch [900->100] never loses 900!
+                        # P1-02: Timestamp & gap-check EVERY valid finite tactile frame at exact decode time!
                         if self._touch_zero_recording and reading.vals is not None:
                             arr_t = np.asarray(reading.vals, dtype=np.float64)
                             finite_t = arr_t[np.isfinite(arr_t)]
                             if finite_t.size > 0:
+                                if (
+                                    self._touch_zero_max_gap_s is not None
+                                    and self._touch_zero_last_rx_mono is not None
+                                    and (rx_mono - self._touch_zero_last_rx_mono) > self._touch_zero_max_gap_s + 1e-9
+                                ):
+                                    if self._touch_zero_gap_error is None:
+                                        self._touch_zero_gap_error = (
+                                            f"zero_touch() per-frame tactile gap "
+                                            f"({rx_mono - self._touch_zero_last_rx_mono:.3f} s "
+                                            f"> max_gap_s={self._touch_zero_max_gap_s:.3f} s)"
+                                        )
+                                self._touch_zero_last_rx_mono = rx_mono
                                 peak_t = float(np.max(finite_t))
                                 if peak_t > float(self._touch_zero_win_acc[slot_i]):
                                     self._touch_zero_win_acc[slot_i] = peak_t
@@ -1116,6 +1133,8 @@ class A3HandTransportBridge:
     def enable_all_self_motors(self) -> None:
         if self.estop_latched or not self.connected or self._stream is None:
             raise A3TransportError("Cannot enable motors when disconnected or E-stopped")
+        # P0-02: Never energize self motors if ANY sticky fault/over-current/rollback was latched!
+        self.check_sticky_telem_fault()
         self._stream.write_all(pack_self_power(None, True))
         self._motors_enabled = True
 
@@ -1227,37 +1246,43 @@ class A3HandTransportBridge:
         # P0-03: Reject any already-latched telemetry fault before starting calibration!
         self.check_sticky_telem_fault()
 
-        # P1-02: Accumulate per-frame peaks inside _consume_chunk() and check inter-packet gap BEFORE updating last_rx_mono!
+        # P1-02: Accumulate per-frame peaks & exact per-frame inter-arrival gaps inside _consume_chunk()!
+        now_start = time.monotonic()
         self._touch_zero_win_acc = np.zeros(TOUCH_SLOT_COUNT, dtype=np.float64)
         self._touch_zero_win_slots = set()
         self._touch_zero_win_rx_count = 0
+        self._touch_zero_max_gap_s = eff_gap
+        self._touch_zero_last_rx_mono = now_start
+        self._touch_zero_gap_error = None
         self._touch_zero_recording = True
-        now_start = time.monotonic()
-        last_rx_mono = now_start
         deadline = now_start + max(0.05, float(window_s))
         try:
             while True:
-                prev_win_rx = self._touch_zero_win_rx_count
                 rem = deadline - time.monotonic()
                 slice_t = min(0.02, max(0.0, rem))
                 self.poll(timeout_s=slice_t)
                 # P0-03: Abort immediately if any MIT/over-current/444B/rollback fault arrived during zero_touch()!
                 self.check_sticky_telem_fault()
+                # P1-02: First check exact per-frame decode gap recorded inside _consume_chunk()
+                if self._touch_zero_gap_error is not None:
+                    raise A3TransportError(self._touch_zero_gap_error)
                 now_m = time.monotonic()
-                # P1-02: Check gap BEFORE refreshing last_rx_mono so a recovery frame after >max_gap_s cannot mask the dropout!
-                if eff_gap is not None and (now_m - last_rx_mono) > eff_gap + 1e-9:
+                last_rx = self._touch_zero_last_rx_mono if self._touch_zero_last_rx_mono is not None else now_start
+                if eff_gap is not None and (now_m - last_rx) > eff_gap + 1e-9:
                     raise A3TransportError(
-                        f"zero_touch() tactile stream gap ({now_m - last_rx_mono:.3f} s > max_gap_s={eff_gap:.3f} s)"
+                        f"zero_touch() tactile stream gap ({now_m - last_rx:.3f} s > max_gap_s={eff_gap:.3f} s)"
                     )
-                if self._touch_zero_win_rx_count > prev_win_rx:
-                    last_rx_mono = now_m
                 if now_m >= deadline:
                     break
         finally:
             self._touch_zero_recording = False
-        if eff_gap is not None and (time.monotonic() - last_rx_mono) > eff_gap + 1e-9:
+            self._touch_zero_max_gap_s = None
+        if self._touch_zero_gap_error is not None:
+            raise A3TransportError(self._touch_zero_gap_error)
+        last_rx_final = self._touch_zero_last_rx_mono if self._touch_zero_last_rx_mono is not None else now_start
+        if eff_gap is not None and (time.monotonic() - last_rx_final) > eff_gap + 1e-9:
             raise A3TransportError(
-                f"zero_touch() trailing tactile gap ({time.monotonic() - last_rx_mono:.3f} s > max_gap_s={eff_gap:.3f} s)"
+                f"zero_touch() trailing tactile gap ({time.monotonic() - last_rx_final:.3f} s > max_gap_s={eff_gap:.3f} s)"
             )
         fresh_slots = set(self._touch_zero_win_slots)
         acc = self._touch_zero_win_acc.copy()
@@ -1331,6 +1356,61 @@ def open_hand_and_verify(
                 f"(drained_empty={d_info.get('drained_empty')}, residual_rx_bytes={d_info.get('residual_rx_bytes')})."
             )
 
+    def _is_tick_strictly_forward(prev_tick: int | None, cur_tick: int | None) -> bool:
+        if prev_tick is None or cur_tick is None:
+            return True
+        if hasattr(hand_transport, "_is_u32_tick_forward"):
+            return bool(hand_transport._is_u32_tick_forward(prev_tick, cur_tick))
+        return cur_tick != prev_tick
+
+    def _wait_post_cmd_forward_frame(
+        cnt_before: int | None,
+        tick_before: int | None,
+        window_s: float,
+    ) -> bool:
+        if cnt_before is None:
+            hand_transport.poll(timeout_s=0.005)
+            return True
+        deadline = time.monotonic() + max(0.02, float(window_s))
+        while True:
+            rem_f = deadline - time.monotonic()
+            hand_transport.poll(timeout_s=min(0.01, max(0.0, rem_f)))
+            if hasattr(hand_transport, "check_sticky_telem_fault"):
+                hand_transport.check_sticky_telem_fault()
+            cur_cnt = _frame_counter()
+            cur_tick = getattr(hand_transport, "_last_telem_tick_ms", None)
+            if cur_cnt is not None and cur_cnt > cnt_before and _is_tick_strictly_forward(tick_before, cur_tick):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+
+    def _phase2_causal_confirm() -> np.ndarray:
+        """P0-04 Phase-2 causal confirmation: re-drain RX, re-send open hold, and require a strictly fresh post-send FUN 0x02 frame."""
+        if arm_health_fn is not None:
+            arm_health_fn()
+        _drain_rx_before_open_cmd()
+        cnt2 = _frame_counter()
+        tick2 = getattr(hand_transport, "_last_telem_tick_ms", None)
+        hand_transport.send_joint_angles_deg(target_deg)
+        if not _wait_post_cmd_forward_frame(cnt2, tick2, min(0.20, float(timeout_s))):
+            hand_transport.estop("hand_open_phase2_no_post_cmd_telemetry")
+            raise A3TransportError(
+                "Hand open Phase-2 causal confirmation failed: zero fresh post-command FUN 0x02 frames received "
+                "after second open-hold command (pre-send race frame rejected; arm motion aborted)."
+            )
+        q_p2_deg, curr_p2_a, _ = hand_transport.read_joint_state_sdk2_deg()
+        if current_check_fn is not None:
+            current_check_fn(curr_p2_a)
+        if arm_health_fn is not None:
+            arm_health_fn()
+        err_p2 = float(np.max(np.abs(q_p2_deg - target_deg)))
+        if err_p2 > float(tol_deg):
+            hand_transport.estop(f"hand_open_phase2_residual_exceeded(err={err_p2:.2f}deg>{tol_deg:.2f}deg)")
+            raise A3TransportError(
+                f"Hand open Phase-2 causal confirmation failed: encoder residual {err_p2:.2f} deg > tol {tol_deg:.2f} deg."
+            )
+        return q_p2_deg
+
     if arm_health_fn is not None:
         arm_health_fn()
     hand_transport.poll(timeout_s=0.005)
@@ -1341,25 +1421,12 @@ def open_hand_and_verify(
         arm_health_fn()
 
     if float(np.max(np.abs(q_start_deg - target_deg))) <= float(tol_deg):
+        # Phase 1: Drain RX -> send open target #1 -> verify forward frame & tol
         _drain_rx_before_open_cmd()
         cnt_before_fast = _frame_counter()
         tick_before_fast = getattr(hand_transport, "_last_telem_tick_ms", None)
         hand_transport.send_joint_angles_deg(target_deg)
-        fast_deadline = time.monotonic() + min(0.20, max(0.02, float(timeout_s)))
-        got_fast_post = cnt_before_fast is None
-        while not got_fast_post:
-            rem_f = fast_deadline - time.monotonic()
-            hand_transport.poll(timeout_s=min(0.01, max(0.0, rem_f)))
-            if hasattr(hand_transport, "check_sticky_telem_fault"):
-                hand_transport.check_sticky_telem_fault()
-            cur_cnt = _frame_counter()
-            cur_tick = getattr(hand_transport, "_last_telem_tick_ms", None)
-            tick_ok = tick_before_fast is None or cur_tick != tick_before_fast
-            if cur_cnt is not None and cnt_before_fast is not None and cur_cnt > cnt_before_fast and tick_ok:
-                got_fast_post = True
-                break
-            if time.monotonic() >= fast_deadline:
-                break
+        got_fast_post = _wait_post_cmd_forward_frame(cnt_before_fast, tick_before_fast, min(0.20, float(timeout_s)))
         if got_fast_post:
             q_chk_deg, curr_chk_a, _ = hand_transport.read_joint_state_sdk2_deg()
             if current_check_fn is not None:
@@ -1367,7 +1434,8 @@ def open_hand_and_verify(
             if arm_health_fn is not None:
                 arm_health_fn()
             if float(np.max(np.abs(q_chk_deg - target_deg))) <= float(tol_deg):
-                return q_chk_deg
+                # Phase 2: Second drain + open-hold send + forward frame eliminates any drain->send #1 race!
+                return _phase2_causal_confirm()
             q_start_deg = q_chk_deg
         else:
             hand_transport.estop("hand_open_no_post_cmd_telemetry")
@@ -1407,8 +1475,7 @@ def open_hand_and_verify(
         cur_cnt = _frame_counter()
         cur_tick = getattr(hand_transport, "_last_telem_tick_ms", None)
         if step_i + 1 >= ramp_steps and cnt_before_target_cmd is not None and cur_cnt is not None:
-            tick_ok = tick_before_target_cmd is None or cur_tick != tick_before_target_cmd
-            if cur_cnt > cnt_before_target_cmd and tick_ok:
+            if cur_cnt > cnt_before_target_cmd and _is_tick_strictly_forward(tick_before_target_cmd, cur_tick):
                 post_target_frame_seen = True
         q_meas_deg, curr_a, _ = hand_transport.read_joint_state_sdk2_deg()
         if current_check_fn is not None:
@@ -1420,7 +1487,8 @@ def open_hand_and_verify(
             and post_target_frame_seen
             and float(np.max(np.abs(q_meas_deg - target_deg))) <= float(tol_deg)
         ):
-            return q_meas_deg
+            # Phase 2 causal confirmation before returning open authorization!
+            return _phase2_causal_confirm()
 
     if not post_target_frame_seen:
         hand_transport.estop("hand_open_no_post_cmd_telemetry")
