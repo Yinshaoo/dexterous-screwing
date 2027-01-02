@@ -1152,6 +1152,9 @@ class V5p5ResidualScrewEnv:
         self.q_hist.clear()
         for _ in range(3):
             self.q_hist.append(q_m0.copy())
+        # Note: pre-filling `delay_steps + 1` zeros with append-then-popleft imposes at least
+        # 1 control tick (20 ms) queued-action delay even at delay_steps=0. Pre-deployment alignment
+        # must verify this 1-tick queued-delay semantic against `deploy_real_screwdriver.py` (lines 807-814).
         self.act_queue.clear()
         for _ in range(int(cfg["delay_steps"]) + 1):
             self.act_queue.append(np.zeros(self.act_dim, dtype=np.float64))
@@ -1167,7 +1170,9 @@ class V5p5ResidualScrewEnv:
         if not np.isfinite(act_in).all():
             act_in = np.zeros(self.act_dim, dtype=np.float64)
 
-        # Control latency buffer (0 or 1 control step = 0 or 20 ms)
+        # Control latency FIFO: with `delay_steps + 1` initial entries, append-then-popleft executes
+        # with 1 control tick (20 ms) delay at delay_steps=0 (2 ticks at delay_steps=1); verify alignment
+        # against `deploy_real_screwdriver.py` before any real-hardware deployment.
         self.act_queue.append(act_in.copy())
         act_exec = self.act_queue.popleft()
 

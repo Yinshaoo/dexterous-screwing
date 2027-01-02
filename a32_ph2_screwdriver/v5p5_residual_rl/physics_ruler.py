@@ -408,8 +408,10 @@ def run_self_lock_unit_test(
 
     pure_pass = all(abs(r["final_qd_rad_s"]) < 1e-4 and abs(r["delta_theta_deg"]) < 1e-3 for r in pure_axial)
     mono_pass = all(drive_15mnm[i]["final_qd_rad_s"] > drive_15mnm[i + 1]["final_qd_rad_s"] for i in range(3))
-    assert pure_pass, f"Self-lock pure axial test FAILED: {pure_axial}"
-    assert mono_pass, f"Self-lock monotonic load test FAILED: {drive_15mnm}"
+    if not pure_pass:
+        raise RuntimeError(f"Self-lock pure axial test FAILED: {pure_axial}")
+    if not mono_pass:
+        raise RuntimeError(f"Self-lock monotonic load test FAILED: {drive_15mnm}")
 
     return {
         "passed": bool(pure_pass and mono_pass),

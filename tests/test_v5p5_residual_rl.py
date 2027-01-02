@@ -230,9 +230,51 @@ class TestV5p5ContractsAndHygiene(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             log_p = Path(tmpdir) / "bad_worker.stderr.log"
-            with self.assertRaises(Exception):
+            with self.assertRaises((EOFError, RuntimeError, OSError)):
                 IPCWorkerClient(["--nonexistent-flag"], log_p, worker_python=sys.executable)
             self.assertTrue(log_p.exists())
+            self.assertGreater(log_p.stat().st_size, 0)
+
+    @unittest.skipIf(PPO is None or torch is None or gym is None, "torch / stable_baselines3 not installed")
+    def test_export_pure_numpy_actor_rejects_bad_parity_before_publish(self) -> None:
+        from a32_ph2_screwdriver.v5p5_residual_rl.actor_numpy import export_pure_numpy_actor
+        from a32_ph2_screwdriver.v5p5_residual_rl.train_v5p5_ppo import V5p5AsymmetricActorCriticPolicy
+
+        vec = DummyVecEnv([lambda: _DummyBoxEnv(216, 20)])
+        vecnorm = VecNormalize(vec, norm_obs=True, norm_reward=False, clip_obs=10.0)
+        model = PPO(
+            V5p5AsymmetricActorCriticPolicy,
+            vecnorm,
+            device="cpu",
+            policy_kwargs={"policy_dim": 152, "pi_arch": (256, 256), "vf_arch": (256, 256)},
+            n_steps=16,
+            batch_size=8,
+            seed=2027,
+            verbose=0,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_npz = Path(tmpdir) / "should_not_exist.npz"
+            with self.assertRaises(RuntimeError):
+                export_pure_numpy_actor(
+                    model,
+                    vecnorm,
+                    out_npz,
+                    policy_obs_dim=152,
+                    priv_obs_dim=64,
+                    max_parity_err=0.0,
+                )
+            self.assertFalse(out_npz.exists(), "Failed parity check must NOT publish out_npz")
+            self.assertEqual(list(Path(tmpdir).glob("*.tmp.npz")), [])
+        vecnorm.close()
+
+    def test_eval_harvest_get_env_propagates_ref_npz(self) -> None:
+        import inspect
+        from a32_ph2_screwdriver.v5p5_residual_rl import eval_v5p5_harvest
+
+        sig = inspect.signature(eval_v5p5_harvest._get_env)
+        self.assertIn("ref_npz", sig.parameters)
+        src = inspect.getsource(eval_v5p5_harvest._get_env)
+        self.assertIn("ref_npz_path=ref_npz", src)
 
     def test_py_compile_all_v5p5_files(self) -> None:
         py_files = sorted(V5P5_DIR.glob("*.py")) + [Path(__file__).resolve()]
@@ -263,6 +305,9 @@ class TestV5p5ContractsAndHygiene(unittest.TestCase):
         self.assertIn("-0.021 mm", lim_text)
         self.assertIn("-7.22 mm", lim_text)
         self.assertIn("0.30 mm/s", lim_text)
+        self.assertIn("1-tick", lim_text.lower())
+        self.assertNotIn("zero downward crush risk", lim_text.lower())
+        self.assertNotIn("tracks 1:1", lim_text.lower())
 
     def test_repo_guard_passes_zero_leaks_and_size_limits(self) -> None:
         proc = subprocess.run(

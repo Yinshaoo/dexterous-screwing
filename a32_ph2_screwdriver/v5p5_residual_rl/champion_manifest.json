@@ -148,8 +148,8 @@
     "champion_sha256": "3153edbc09936904c2b32a6c58c9e5c0a1f620a7fab89075264944c744f71893",
     "champion_step": 3003392,
     "thor_8790_direct_compat": true,
-    "action_obs_spec": "152D pure proprioception -> 20D Delta_q residual (100% zero-code drop-in for Thor 8790)",
-    "selection_rationale": "A0_final (v5p5_a0_mid_dq_dr @ 3.00M) wins Overall Champion across speed, hard-gate hygiene, generalization, and Thor 8790 hardware compatibility: (1) 100% zero-code plug-in for Thor 8790 (152D pure proprio -> 20D Delta_q, no phase-rate interface change); (2) 30s nominal 26.91/26.91 RPM at mu=1.6/1.1 (+119% vs V5.4b Mid OL 12.29 RPM, steady 26.2/27.7/26.8 across 0-10/10-20/20-30s), 0.000 N non-distal contact, 0/0% Thor filter clip, low backspin 2.49 deg/cyc, ultra-low fzUp=0.021 N (-75% vs OL), low maxTilt=1.87 deg (-28% vs OL), gentle force f4=1.18 N / pk=6.77 N (22.8 RPM/N); (3) Crushes A0_best on out-of-distribution generalization thanks to 690k extra full-DR steps: DR20 13/20 (65%) @ 18.07 RPM vs A0_best 9/20 (45%), and Push/Jam10 6/10 (60%) @ 19.17 RPM (0.05s recovery) vs A0_best 2/10 (20%); (4) 8/8 real fluted grooves @ 24.5 RPM (vs OL Mid 1/8), 12/12 mounting eccentricity (vs OL Mid 9/12), and 23.4/18.7 RPM at 15/30 mNm with 0 drops (3.7x/37x over OL Mid 6.4/0.5 RPM).",
+    "action_obs_spec": "152D pure proprioception -> 20D Delta_q residual (Thor 8790 interface-compatible; pre-deployment alignment must verify 1-tick 20 ms queued-action delay semantics vs deploy_real_screwdriver.py)",
+    "selection_rationale": "A0_final (v5p5_a0_mid_dq_dr @ 3.00M) wins Overall Champion across speed, hard-gate hygiene, generalization, and Thor 8790 hardware compatibility: (1) Thor 8790 tensor-interface-compatible (152D pure proprio -> 20D Delta_q, no phase-rate interface change; verify 1-tick queued-delay alignment before real deployment); (2) 30s nominal 26.91/26.91 RPM at mu=1.6/1.1 (+119% vs V5.4b Mid OL 12.29 RPM, steady 26.2/27.7/26.8 across 0-10/10-20/20-30s), 0.000 N non-distal contact, 0/0% Thor filter clip, low backspin 2.49 deg/cyc, ultra-low fzUp=0.021 N (-75% vs OL), low maxTilt=1.87 deg (-28% vs OL), gentle force f4=1.18 N / pk=6.77 N (22.8 RPM/N); (3) Crushes A0_best on out-of-distribution generalization thanks to 690k extra full-DR steps: DR20 13/20 (65%) @ 18.07 RPM vs A0_best 9/20 (45%), and Push/Jam10 6/10 (60%) @ 19.17 RPM (0.05s recovery) vs A0_best 2/10 (20%); (4) 8/8 real fluted grooves @ 24.5 RPM (vs OL Mid 1/8), 12/12 mounting eccentricity (vs OL Mid 9/12), and 23.4/18.7 RPM at 15/30 mNm with 0 drops (3.7x/37x over OL Mid 6.4/0.5 RPM).",
     "head_to_head_vs_v5p4b_mid_ol": {
       "nom_30s_mu1p6_rpm": {
         "V5.4b_Mid_OL": 12.291,
@@ -212,12 +212,16 @@
         "cause": "In extreme combined DR seeds (e.g. dr_13 with large initial mounting error right after seating, or 2.2-2.5 N lateral impact aimed straight into the open inter-finger gap during swing/handoff), pure-proprioception 20D policy without tactile force sensing can momentarily exceed 10 deg tilt (still 3.25x-6x higher survival than V5.4b OL 4/20 & 1/10)."
       },
       {
-        "item": "30s Z-Follower Lag (overZ = -7.22 mm, Zero Crush Risk)",
-        "cause": "At 26.91 RPM, the M4 screw advances 9.43 mm in 30 s, outpacing Thor Golden Stable V4 Z-follower hard speed cap (0.14 mm/s -> 2.21 mm actual descent with f_pause=1.30 N). Negative overZ means zero downward crush risk; before real-robot Thor deployment at 26+ RPM, raising z_descent_max_vel_mm_s to ~0.30 mm/s is recommended so FR3 tracks 1:1."
+        "item": "30s Final Z-Follower Lag (overZ = -7.22 mm)",
+        "cause": "At 26.91 RPM, the M4 screw advances 9.43 mm in 30 s while the Thor Golden Stable V4 Z-follower descends 2.21 mm under the 0.14 mm/s (f_pause=1.30 N) cap, leaving a -7.22 mm final lag (avoiding steady-state Z-follower over-descent while transient contact forces still require hardware force monitoring). Before any future real-robot Thor deployment at 26+ RPM, bench-validate tuning z_descent_max_vel_mm_s toward ~0.30 mm/s to reduce lag."
       },
       {
         "item": "Honest Real-Fluted-Handle Ruler Audit Discovery vs V5.4b",
         "cause": "In V5.4b eval_v5p3_2khz, env.reset(geom_spec=DELI_DL260002B_SPEC) inadvertently restored smooth handle_seg_6/7 & handle_rib sizes over the fluted XML. Under true 0.8/1.2 mm recessed flutes + raised 6 ribs applied post-reset (v5p5_env._apply_flute_and_eccentricity_inplace), V5.4b_Mid_OL drops 7/8 cases while ALL 8 V5.5 RL checkpoints survive 8/8 with 0 drops at 20.2-26.6 RPM."
+      },
+      {
+        "item": "1-Tick Queued-Action Delay Alignment vs deploy_real_screwdriver.py",
+        "cause": "A0_final (152D -> 20D) is tensor-interface-compatible with Thor 8790, but V5.5 sim (v5p5_env.py / eval_v5p5_harvest.py) pre-fills delay_steps+1 zeros and executes via append-then-popleft (imposing 1 control tick / 20 ms queued-action delay at delay_steps=0). Pre-deployment alignment must verify this 1-tick timing semantic against deploy_real_screwdriver.py."
       }
     ],
     "notable_runners_up": {

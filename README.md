@@ -8,7 +8,7 @@
 [![RL](https://img.shields.io/badge/RL-PyTorch%20%7C%20SB3%20PPO-EE4C2C?style=flat-square)](https://stable-baselines3.readthedocs.io/)
 [![Hardware](https://img.shields.io/badge/Platform-Tianji%20MARVIN%20M6--S%20%2B%20A3.2__v1.2%20(27--DoF)-2EA44F?style=flat-square)](#tianji-marvin-m6-s--a32_v12-27-dof-column-side-mount-assembly)
 [![SDK](https://img.shields.io/badge/Control-A3%20SDK%202.0.0%20%7C%20%E2%89%A44.0N%20%7C%202%C3%972%20Matrix-FF6F00?style=flat-square)](#real-hardware-readiness--three-tier-gono-go-checklist)
-[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-181%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
+[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-183%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
 [![Playback](https://img.shields.io/badge/All%20Videos-1.0x%20Real%20Sim%20Time-8957E5?style=flat-square)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.5.0)
 
 *Pure finger-contact manipulation — zero tool/knob actuators, zero external torque injection, zero weld constraints, `0.0` privileged leakage, and strictly `0.0°` wrist yaw.*
@@ -263,14 +263,15 @@ Trained strictly on **0-GPU CPU-only** (`CUDA_VISIBLE_DEVICES=""`, `--gres=none`
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`V5.4b_Calm_OL`** | Open-loop `1.67 Hz` (direct) | `11.13 / 11.13 RPM` | `0.76 / 6.10 N` | `14.6` | `0.068 N / 2.33°` | `0.00 N / 98.8% / +0.84 mm` | — | — | — | — | `10/12` |
 | **`V5.4b_Mid_OL`** | Open-loop `1.92 Hz` (direct) | `12.29 / 12.56 RPM` | `0.85 / 5.77 N` | `14.5` | `0.084 N / 2.59°` | `0.00 N / 99.5% / +0.84 mm` | `4/20` (20%) | `1/10` (10%) | `1/8` | `6.39 / 0.48 RPM` | `9/12` |
-| **`A0_final` (Champion)** | **`152D -> 20D Δq` (Direct Drop-In)** | **`26.91 / 26.91 RPM`** (`+119%`) | **`1.18 / 6.77 N`** | **`22.8`** | **`0.021 N / 1.87°`** | **`0.00 N / 82.1% / -0.021 mm`** | **`13/20` (65%)** | **`6/10` (60%)** | **`8/8` (`24.5 RPM`)** | **`23.39 / 18.73 RPM`** | **`12/12`** |
+| **`A0_final` (Champion)** | **`152D -> 20D Δq` (Interface-Compat)** | **`26.91 / 26.91 RPM`** (`+119%`) | **`1.18 / 6.77 N`** | **`22.8`** | **`0.021 N / 1.87°`** | **`0.00 N / 82.1% / -0.021 mm`** | **`13/20` (65%)** | **`6/10` (60%)** | **`8/8` (`24.5 RPM`)** | **`23.39 / 18.73 RPM`** | **`12/12`** |
 | **`A1_final` (Runner-Up)** | `195D -> 21D Δq+dφ` (needs 195D ext.) | `23.67 / 23.67 RPM` | `1.12 / 5.96 N` | `21.1` | `0.047 N / 2.39°` | `0.00 N / 86.7% / +0.002 mm` | **`17/20` (85%)** | `5/10` (50%) | `8/8` (`24.1 RPM`) | `19.88 / 17.74 RPM` | `12/12` |
 
 - **Honest Caveats & Real-Thor Pre-Deployment Guidance**:
   1. **`R_pad = 82.1%` (`< 99%`)**: Index (`100%`) and Middle (`100%`) stay fully on the palmar cream `visual_1` pad; off-pad share comes from Thumb (`73.6%` on its curved lateral `visual_1` flank, `0%` dorsal nail shell) and Ring (`3.2%` radial-palmar rim) during the wide `84°/cyc` twist stroke.
   2. **`clr = -0.021 mm`**: Hairline 21-micron graze between `index_middle_phalanx` and `middle_middle_phalanx` during peak scissoring (`A0_best` preserves strictly positive `+0.022 mm` if a hard `clr > 0` gate is enforced).
-  3. **`overZ = -7.22 mm` (30 s Z-Follower Lag, Zero Crush Risk)**: At `26.91 RPM`, the M4 screw advances `9.43 mm` in 30 s vs `2.21 mm` actual Thor Golden Stable V4 Z-follower descent capped at `0.14 mm/s` (`f_pause = 1.30 N`). Negative `overZ` means zero downward crush risk; before any future real-robot Thor deployment at `26+ RPM`, raise `z_descent_max_vel_mm_s` to **`~0.30 mm/s`** so FR3 tracks 1:1.
-  4. **Extreme-Shock Residual Failures**: Pure-proprioception 20D residual control without tactile feedback still fails `7/20` extreme combined DR seeds and `4/10` unopposed 2.2–2.5 N lateral shocks aimed into the open inter-finger gap (`3.25×–6×` higher survival than V5.4b open-loop, but not 100%).
+  3. **`overZ = -7.22 mm` (30 s Final Z-Follower Lag)**: At `26.91 RPM`, the M4 screw advances `9.43 mm` in 30 s while the Thor Golden Stable V4 Z-follower descends `2.21 mm` under the `0.14 mm/s` (`f_pause = 1.30 N`) cap, leaving a `-7.22 mm` final lag (avoiding steady-state Z-follower over-descent, while transient contact forces still require hardware force monitoring); before any future real-robot Thor deployment at `26+ RPM`, bench-validate tuning `z_descent_max_vel_mm_s` toward **`~0.30 mm/s`** to reduce lag.
+  4. **Interface Compatibility vs 1-Tick Queued-Delay Alignment**: `A0_final` (`152D -> 20D Δq`) matches the Thor 8790 tensor interface, but V5.5 sim (`v5p5_env.py` / `eval_v5p5_harvest.py`) applies a 1-tick (20 ms) queued-action FIFO delay even at `delay_steps = 0`; pre-deployment alignment must verify this 1-tick timing semantic against `deploy_real_screwdriver.py`.
+  5. **Extreme-Shock Residual Failures**: Pure-proprioception 20D residual control without tactile feedback still fails `7/20` extreme combined DR seeds and `4/10` unopposed 2.2–2.5 N lateral shocks aimed into the open inter-finger gap (`3.25×–6×` higher survival than V5.4b open-loop, but not 100%).
 
 ---
 
@@ -325,7 +326,7 @@ dexterous-screwing/
 │   └── a32-*.md                        # Dated experiment & verification reports for core benchmarks
 ├── scripts/
 │   └── repo_guard.py                   # Public-safe hygiene check (secrets/IPs, forbidden files, bloat, Markdown links & Python AST syntax)
-├── tests/                              # 172 pure-CPU 0-GPU unit & contract tests across 11 suites:  # + test_v5p5_residual_rl.py (181 total across 12 suites)
+├── tests/                              # 172 pure-CPU 0-GPU unit & contract tests across 11 suites:  # + test_v5p5_residual_rl.py (183 total across 12 suites)
 │   ├── test_deploy_real_screwdriver.py #   50 tests: PH2 --live 50 Hz closed loop (arm none|tianji), --align-only, dual board+world 0.350 m floor (z_table>=0.750 m) & full-FK guard, pre-shaping empty-RX SOP 3.6/tail & two-phase causal open drains, pre-connect/retroactive sticky per-joint fault/current/rollback latch, 3-interval A32RealCompliantProfile, Tier 1/2/3 (per-frame exact tactile gap), re-entrant-lock immediate-E-stop pre-placement monitor, full-planning state==1 guard, BrokenPipe-safe isolated E-stop, --preflight 3-pt/orient gates & adversarial P0-P2 regressions
 │   ├── test_tianji_arm_adapter.py      #   28 tests: Tianji column side-mount (z=1.23m), board-normal retract, 3-pt cal, 140mm flange/FK trajectory guards, A3.2 wire bridge & E-stop
 │   ├── test_v12_sdk200_dual_hand.py    #   19 tests: A3.2_v1.2 symmetry, SDK 2.0.0 rotary/stroke kinematics, chirality guard & dual bundle
@@ -342,7 +343,7 @@ dexterous-screwing/
 └── README.md
 ```
 
-Run public-repo hygiene and the full 0-GPU CPU test suite (`181` tests total across 12 suites):
+Run public-repo hygiene and the full 0-GPU CPU test suite (`183` tests total across 12 suites):
 
 ```bash
 CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 scripts/repo_guard.py

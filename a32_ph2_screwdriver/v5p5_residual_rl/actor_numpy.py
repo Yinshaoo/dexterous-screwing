@@ -93,7 +93,8 @@ def verify_zero_privilege_leakage(
         act_a, _ = model.predict(obs_a, deterministic=True)
         act_b, _ = model.predict(obs_b, deterministic=True)
     diff = float(np.max(np.abs(act_a - act_b)))
-    assert np.isfinite(diff) and diff == 0.0, f"PRIVILEGE LEAKAGE DETECTED: max_diff={diff}"
+    if not (np.isfinite(diff) and diff == 0.0):
+        raise RuntimeError(f"PRIVILEGE LEAKAGE DETECTED: max_diff={diff}")
     return diff
 
 
@@ -131,42 +132,58 @@ def export_pure_numpy_actor(
     w_out = pol.action_net.weight.detach().cpu().numpy().astype(np.float32)
     b_out = pol.action_net.bias.detach().cpu().numpy().astype(np.float32)
 
+    if not (np.isfinite(max_parity_err) and float(max_parity_err) >= 0.0):
+        raise ValueError(f"max_parity_err must be finite and >= 0, got {max_parity_err!r}")
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.parent / f".{out_path.name}.tmp.npz"
-    np.savez(
-        tmp_path,
-        policy_obs_dim=np.int32(policy_obs_dim),
-        act_dim=np.int32(w_out.shape[0]),
-        obs_mean=obs_mean,
-        obs_var=obs_var,
-        obs_eps=np.float64(obs_eps),
-        clip_obs=np.float64(clip_obs),
-        w0=w0,
-        b0=b0,
-        ln0_w=ln0_w,
-        ln0_b=ln0_b,
-        ln0_eps=np.float64(ln0_eps),
-        w1=w1,
-        b1=b1,
-        ln1_w=ln1_w,
-        ln1_b=ln1_b,
-        ln1_eps=np.float64(ln1_eps),
-        w_out=w_out,
-        b_out=b_out,
-    )
-    os.replace(tmp_path, out_path)
+    try:
+        np.savez(
+            tmp_path,
+            policy_obs_dim=np.int32(policy_obs_dim),
+            act_dim=np.int32(w_out.shape[0]),
+            obs_mean=obs_mean,
+            obs_var=obs_var,
+            obs_eps=np.float64(obs_eps),
+            clip_obs=np.float64(clip_obs),
+            w0=w0,
+            b0=b0,
+            ln0_w=ln0_w,
+            ln0_b=ln0_b,
+            ln0_eps=np.float64(ln0_eps),
+            w1=w1,
+            b1=b1,
+            ln1_w=ln1_w,
+            ln1_b=ln1_b,
+            ln1_eps=np.float64(ln1_eps),
+            w_out=w_out,
+            b_out=b_out,
+        )
 
-    np_policy = NumpyActorPolicy(out_path)
-    rng = np.random.default_rng(202702)
-    raw_full = rng.normal(0.0, 2.0, size=(8, policy_obs_dim + priv_obs_dim)).astype(np.float32)
-    norm_full = vecnorm.normalize_obs(raw_full)
-    with torch.no_grad():
-        pt_act, _ = model.predict(norm_full, deterministic=True)
-    max_err = 0.0
-    for i in range(8):
-        np_act = np_policy.act(raw_full[i, :policy_obs_dim])
-        max_err = max(max_err, float(np.max(np.abs(np_act - pt_act[i]))))
-    assert np.isfinite(max_err) and max_err < float(max_parity_err), (
-        f"NumPy vs PyTorch parity error too high: {max_err} >= {max_parity_err}"
-    )
+        # Validate deserialization, finiteness, and PyTorch parity BEFORE atomic publish!
+        np_policy = NumpyActorPolicy(tmp_path)
+        rng = np.random.default_rng(202702)
+        raw_full = rng.normal(0.0, 2.0, size=(8, policy_obs_dim + priv_obs_dim)).astype(np.float32)
+        norm_full = vecnorm.normalize_obs(raw_full)
+        with torch.no_grad():
+            pt_act, _ = model.predict(norm_full, deterministic=True)
+        if not np.all(np.isfinite(pt_act)):
+            raise RuntimeError("PyTorch actor produced non-finite actions during export verification")
+        max_err = 0.0
+        for i in range(8):
+            np_act = np_policy.act(raw_full[i, :policy_obs_dim])
+            if not np.all(np.isfinite(np_act)):
+                raise RuntimeError("NumPy actor produced non-finite actions during export verification")
+            err = float(np.max(np.abs(np_act - pt_act[i])))
+            if not np.isfinite(err):
+                raise RuntimeError(f"Non-finite NumPy vs PyTorch parity error: {err}")
+            max_err = max(max_err, err)
+        if not (np.isfinite(max_err) and max_err < float(max_parity_err)):
+            raise RuntimeError(f"NumPy vs PyTorch parity error too high: {max_err} >= {max_parity_err}")
+
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
     return {"leak_diff": leak, "numpy_vs_torch_err": max_err, "path": str(out_path)}

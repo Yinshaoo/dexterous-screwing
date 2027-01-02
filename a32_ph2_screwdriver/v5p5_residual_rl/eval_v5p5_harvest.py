@@ -238,12 +238,23 @@ def _get_env(
     residual_max_rad: float,
     residual_alpha: float,
     episode_seconds: float,
+    ref_npz: str | None = None,
 ) -> V5p5ResidualScrewEnv:
-    key = (scene_meta, enable_phase_rate, phase_rate_min, phase_rate_max, residual_max_rad, residual_alpha, episode_seconds)
+    key = (
+        scene_meta,
+        ref_npz,
+        enable_phase_rate,
+        phase_rate_min,
+        phase_rate_max,
+        residual_max_rad,
+        residual_alpha,
+        episode_seconds,
+    )
     env = _ENV_CACHE.get(key)
     if env is None:
         env = V5p5ResidualScrewEnv(
             scene_meta,
+            ref_npz_path=ref_npz,
             enable_phase_rate=enable_phase_rate,
             phase_rate_min=phase_rate_min,
             phase_rate_max=phase_rate_max,
@@ -278,6 +289,7 @@ def run_single_2khz_audit(job: dict[str, Any]) -> dict[str, Any]:
         float(job["residual_max_rad"]),
         float(job["residual_alpha"]),
         float(job["seconds"]),
+        ref_npz=job.get("ref_npz"),
     )
     actor = _get_actor(job.get("actor_npz"))
     cfg = dict(job["cfg"])
@@ -334,6 +346,8 @@ def run_single_2khz_audit(job: dict[str, Any]) -> dict[str, Any]:
     env.q_hist.clear()
     for _ in range(3):
         env.q_hist.append(q_m0.copy())
+    # Mirrors `v5p5_env.py`: `delay_steps + 1` zeros with append-then-popleft imposes 1-tick (20 ms)
+    # queued-action delay at delay_steps=0; verify alignment with `deploy_real_screwdriver.py` before deployment.
     env.act_queue.clear()
     for _ in range(int(cfg["delay_steps"]) + 1):
         env.act_queue.append(np.zeros(env.act_dim, dtype=np.float64))
@@ -455,6 +469,7 @@ def run_single_2khz_audit(job: dict[str, Any]) -> dict[str, Any]:
         else:
             act_in = np.zeros(env.act_dim, dtype=np.float64)
 
+        # 1-tick queued-action FIFO (20 ms at delay_steps=0; see v5p5_env.py vs deploy_real_screwdriver.py).
         env.act_queue.append(act_in.copy())
         act_exec = env.act_queue.popleft()
 
@@ -975,21 +990,22 @@ def main() -> None:
     # 1. M4 Self-Locking Thread Unit Test (strict self-proof!)
     meta_mid = json.loads(mid_meta.read_text(encoding="utf-8"))
     sl_res = run_self_lock_unit_test(meta_mid["scene_xml"])
-    assert sl_res["passed"], f"M4 self-lock unit test failed: {sl_res}"
+    if not sl_res["passed"]:
+        raise RuntimeError(f"M4 self-lock unit test failed: {sl_res}")
     print("[1/5] M4 self-lock unit test PASS:", {r["fz_n"]: r["final_qd_rad_s"] for r in sl_res["pure_axial_zero_torque_v5p3"]}, flush=True)
 
     # 2. Load policy list (2 open-loop + 8 V5.5 NumPy actors) & verify pure-NumPy zero-privilege interface
     policies: list[dict[str, Any]] = [
         {
             "name": "V5.4b_Mid_OL", "kind": "open_loop", "base": "Mid",
-            "scene_meta": str(mid_meta), "actor_npz": None,
+            "scene_meta": str(mid_meta), "ref_npz": None, "actor_npz": None,
             "enable_phase_rate": False, "phase_rate_min": 1.0, "phase_rate_max": 1.0,
             "residual_max_rad": 0.0, "residual_alpha": 0.55, "policy_obs_dim": 0, "act_dim": 20,
             "thor_8790_direct_compat": True,
         },
         {
             "name": "V5.4b_Calm_OL", "kind": "open_loop", "base": "Calm",
-            "scene_meta": str(calm_meta), "actor_npz": None,
+            "scene_meta": str(calm_meta), "ref_npz": None, "actor_npz": None,
             "enable_phase_rate": False, "phase_rate_min": 1.0, "phase_rate_max": 1.0,
             "residual_max_rad": 0.0, "residual_alpha": 0.55, "policy_obs_dim": 0, "act_dim": 20,
             "thor_8790_direct_compat": True,
@@ -1002,16 +1018,21 @@ def main() -> None:
         for ck in ("best", "final"):
             npz_p = rdir / f"{ck}_actor.npz"
             pol = NumpyActorPolicy(npz_p)
-            assert pol.policy_obs_dim == int(acfg["policy_obs_dim"])
-            assert pol.act_dim == int(acfg["act_dim"])
+            if pol.policy_obs_dim != int(acfg["policy_obs_dim"]):
+                raise ValueError(
+                    f"{npz_p}: policy_obs_dim {pol.policy_obs_dim} != arm_config {int(acfg['policy_obs_dim'])}"
+                )
+            if pol.act_dim != int(acfg["act_dim"]):
+                raise ValueError(f"{npz_p}: act_dim {pol.act_dim} != arm_config {int(acfg['act_dim'])}")
             # Smoke deterministic inference with dummy policy_obs_dim vector
             a_test = pol.act(np.zeros(pol.policy_obs_dim, dtype=np.float32))
-            assert np.isfinite(a_test).all() and a_test.shape == (pol.act_dim,)
+            if (not np.isfinite(a_test).all()) or a_test.shape != (pol.act_dim,):
+                raise RuntimeError(f"{npz_p}: invalid smoke action output shape={a_test.shape}")
             pname = f"{short}_{ck}"
             policies.append({
                 "name": pname, "kind": "v5p5_rl", "arm": short, "arm_dir": arm_dir, "ckpt": ck,
                 "base": "Calm" if "calm" in arm_dir else "Mid",
-                "scene_meta": acfg["scene_meta"], "actor_npz": str(npz_p),
+                "scene_meta": acfg["scene_meta"], "ref_npz": acfg.get("ref_npz"), "actor_npz": str(npz_p),
                 "enable_phase_rate": bool(acfg["enable_phase_rate"]),
                 "phase_rate_min": float(acfg["phase_rate_min"]),
                 "phase_rate_max": float(acfg["phase_rate_max"]),
@@ -1041,6 +1062,7 @@ def main() -> None:
         base_j = {
             "policy": p["name"],
             "scene_meta": p["scene_meta"],
+            "ref_npz": p.get("ref_npz"),
             "actor_npz": p["actor_npz"],
             "enable_phase_rate": p["enable_phase_rate"],
             "phase_rate_min": p["phase_rate_min"],
