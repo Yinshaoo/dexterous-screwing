@@ -97,5 +97,24 @@ python3 -m a32_ph2_screwdriver.deploy_real_screwdriver \
   --live --confirm-hardware --confirm-screwdriver-preplaced --audit-log /tmp/ph2_live_audit.json
 ```
 
+
+## V5.4b Low-Grip Big-Stroke & V5.5 0-GPU Pure-CPU Residual RL (`v5p5_residual_rl/`)
+
+> **Status: Simulation-Verified Only (`SIM_VERIFIED_ONLY_NOT_DEPLOYED_TO_THOR`)** — V5.5 has **NOT** been deployed to physical Thor hardware yet.
+
+[`a32_ph2_screwdriver/v5p5_residual_rl/`](v5p5_residual_rl/) packages the 0-GPU pure-CPU (`CUDA_VISIBLE_DEVICES=""`, `--gres=none`) residual RL stack trained atop the locked V5.4b Deli `DL260002B` low-grip (`mean_z = 155.79 mm`) big-stroke open-loop reference:
+
+- **Physics Ruler**: M4x0.7 self-locking thread (`k_lock = 3.70e-4 N·m/N`, `0/-1/-3/-5 N -> 0.000 rad/s`), Thor 2-pole cascaded EMA filter (`beta = 0.60, slew = 4.1 rad/s, accel = 125.0 rad/s²`, pinky `1.0 s` ease-in, `j16 >= 8.5°`), Thor Z-descent follower (`0.14 mm/s, f_pause = 1.30 N`), `geom_priority = 0`, region-selective `visual_1` soft-pad friction, and `0.0` privileged leakage (`< 1e-6` pure-NumPy parity).
+- **Champion (`A0_final`, `152D -> 20D` Thor 8790 direct-compatible)**: `26.91 / 26.91 RPM` (`mu=1.6/1.1`, 30 s, `+119%` vs `V5.4b_Mid_OL` `12.29 RPM`), `0.000 N` non-distal, `0/0%` Thor filter clip, `f4_mean = 1.18 N` (`22.8 RPM/N`), `fzUp = 0.021 N`, `maxTilt = 1.87°`, `DR-20 13/20 (65%)`, `Push/Jam-10 6/10 (60%, 0.05 s recovery)`, `Real Fluted-8 8/8 @ 24.51 RPM`, `15/30 mNm 23.39/18.73 RPM`, `Ecc-12 12/12`. Full metadata & external weight SHA-256s live in [`champion_manifest.json`](v5p5_residual_rl/champion_manifest.json).
+- **Honest Caveats**: `R_pad = 82.1%` (Thumb curved lateral `visual_1` flank with `0%` dorsal nail shell + Ring radial-palmar rim), hairline `clr = -0.021 mm` (`index_middle <-> middle_middle`; `A0_best` keeps `+0.022 mm`), and 30 s Z-follower lag `overZ = -7.22 mm` (zero downward crush risk; raise `z_descent_max_vel_mm_s` to **`~0.30 mm/s`** before any future real Thor deployment at `26+ RPM`).
+
+```bash
+# 0-GPU unit tests (M4 self-lock, 152D/195D 0.0 leakage, <1e-6 NumPy parity, repo hygiene)
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests/test_v5p5_residual_rl.py
+
+# 0-GPU 2 kHz harvest benchmark against external $DATA_ROOT artifacts
+CUDA_VISIBLE_DEVICES="" DEX_DATA_ROOT=<DATA_DIR> python3 -m a32_ph2_screwdriver.v5p5_residual_rl.eval_v5p5_harvest
+```
+
 ## Full Specification & Gap Audit
 See [docs/demos/ph2-screwdriver-and-e2e-chain.md](../docs/demos/ph2-screwdriver-and-e2e-chain.md) and [docs/tianji-real-hardware-deploy.md](../docs/tianji-real-hardware-deploy.md).

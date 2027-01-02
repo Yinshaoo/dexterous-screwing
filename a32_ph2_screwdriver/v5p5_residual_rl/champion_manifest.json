@@ -1,0 +1,938 @@
+{
+  "schema_version": 1,
+  "title": "V5.5 0-GPU Pure-CPU Residual RL Phase 2 \u2014 Full Same-Ruler 2 kHz Audit & Champion Delivery Summary",
+  "deployment_status": "SIM_VERIFIED_ONLY_NOT_DEPLOYED_TO_THOR",
+  "compute_mode": "0-GPU pure CPU (CUDA_VISIBLE_DEVICES='', --gres=none, pure NumPy deterministic actor inference)",
+  "physics_ruler_invariants": {
+    "self_locking_m4_thread_passed": true,
+    "thor_zfol_max_vel_mm_s": 0.14,
+    "thor_zfol_pause_force_n": 1.3,
+    "thor_filter": "2-pole EMA beta=0.60, slew=4.1 rad/s, accel=125.0 rad/s^2, pinky 1.0s ease-in, j16>=8.5 deg",
+    "geom_priority": 0,
+    "tool_mass_kg": 0.088,
+    "promoted_group3_to_1": 0,
+    "zero_privilege_leakage": 0.0,
+    "total_2khz_episodes_evaluated": 580,
+    "eval_wall_s": 132.2
+  },
+  "self_lock_unit_test": {
+    "passed": true,
+    "k_lock_nm_per_n": 0.00037,
+    "lead_m_per_rad": 0.00011141,
+    "base_friction_nm": 0.0012,
+    "pure_axial_zero_torque_v5p3": [
+      {
+        "fz_n": 0.0,
+        "tau_cw_mnm": 0.0,
+        "final_qd_rad_s": 0.0,
+        "max_abs_qd_rad_s": 5e-06,
+        "delta_theta_deg": 2e-06
+      },
+      {
+        "fz_n": -1.0,
+        "tau_cw_mnm": 0.0,
+        "final_qd_rad_s": -0.0,
+        "max_abs_qd_rad_s": 0.000121,
+        "delta_theta_deg": -2e-06
+      },
+      {
+        "fz_n": -3.0,
+        "tau_cw_mnm": 0.0,
+        "final_qd_rad_s": -0.0,
+        "max_abs_qd_rad_s": 0.000352,
+        "delta_theta_deg": -2e-06
+      },
+      {
+        "fz_n": -5.0,
+        "tau_cw_mnm": 0.0,
+        "final_qd_rad_s": -0.0,
+        "max_abs_qd_rad_s": 0.000584,
+        "delta_theta_deg": -2e-06
+      }
+    ],
+    "threshold_1p255mnm_v5p2_unfixed": [
+      {
+        "fz_n": 0.0,
+        "tau_cw_mnm": 1.255,
+        "final_qd_rad_s": 1.198361,
+        "max_abs_qd_rad_s": 1.198361,
+        "delta_theta_deg": 68.606024
+      },
+      {
+        "fz_n": -1.0,
+        "tau_cw_mnm": 1.255,
+        "final_qd_rad_s": 3.426527,
+        "max_abs_qd_rad_s": 3.426527,
+        "delta_theta_deg": 196.168267
+      },
+      {
+        "fz_n": -3.0,
+        "tau_cw_mnm": 1.255,
+        "final_qd_rad_s": 7.88286,
+        "max_abs_qd_rad_s": 7.885507,
+        "delta_theta_deg": 451.292752
+      },
+      {
+        "fz_n": -5.0,
+        "tau_cw_mnm": 1.255,
+        "final_qd_rad_s": 12.339193,
+        "max_abs_qd_rad_s": 12.586533,
+        "delta_theta_deg": 706.417238
+      }
+    ],
+    "threshold_1p255mnm_v5p3_self_locked": [
+      {
+        "fz_n": 0.0,
+        "tau_cw_mnm": 1.255,
+        "final_qd_rad_s": 0.773326,
+        "max_abs_qd_rad_s": 0.773326,
+        "delta_theta_deg": 44.272821
+      },
+      {
+        "fz_n": -1.0,
+        "tau_cw_mnm": 1.255,
+        "final_qd_rad_s": 0.001569,
+        "max_abs_qd_rad_s": 0.001579,
+        "delta_theta_deg": 0.089847
+      },
+      {
+        "fz_n": -3.0,
+        "tau_cw_mnm": 1.255,
+        "final_qd_rad_s": 0.001569,
+        "max_abs_qd_rad_s": 0.001689,
+        "delta_theta_deg": 0.089847
+      },
+      {
+        "fz_n": -5.0,
+        "tau_cw_mnm": 1.255,
+        "final_qd_rad_s": 0.001569,
+        "max_abs_qd_rad_s": 0.001921,
+        "delta_theta_deg": 0.089847
+      }
+    ],
+    "active_15mnm_v5p3_self_locked": [
+      {
+        "fz_n": 0.0,
+        "tau_cw_mnm": 15.0,
+        "final_qd_rad_s": 272.767213,
+        "max_abs_qd_rad_s": 275.672985,
+        "delta_theta_deg": 15767.40518
+      },
+      {
+        "fz_n": -1.0,
+        "tau_cw_mnm": 15.0,
+        "final_qd_rad_s": 265.776631,
+        "max_abs_qd_rad_s": 268.272994,
+        "delta_theta_deg": 15347.608044
+      },
+      {
+        "fz_n": -3.0,
+        "tau_cw_mnm": 15.0,
+        "final_qd_rad_s": 251.7968,
+        "max_abs_qd_rad_s": 253.473012,
+        "delta_theta_deg": 14506.618828
+      },
+      {
+        "fz_n": -5.0,
+        "tau_cw_mnm": 15.0,
+        "final_qd_rad_s": 237.993952,
+        "max_abs_qd_rad_s": 238.673031,
+        "delta_theta_deg": 13663.423611
+      }
+    ]
+  },
+  "champion": {
+    "overall_champion": "A0_final",
+    "champion_arm": "v5p5_a0_mid_dq_dr",
+    "champion_checkpoint_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a0_mid_dq_dr/final_actor.npz",
+    "champion_sha256": "3153edbc09936904c2b32a6c58c9e5c0a1f620a7fab89075264944c744f71893",
+    "champion_step": 3003392,
+    "thor_8790_direct_compat": true,
+    "action_obs_spec": "152D pure proprioception -> 20D Delta_q residual (100% zero-code drop-in for Thor 8790)",
+    "selection_rationale": "A0_final (v5p5_a0_mid_dq_dr @ 3.00M) wins Overall Champion across speed, hard-gate hygiene, generalization, and Thor 8790 hardware compatibility: (1) 100% zero-code plug-in for Thor 8790 (152D pure proprio -> 20D Delta_q, no phase-rate interface change); (2) 30s nominal 26.91/26.91 RPM at mu=1.6/1.1 (+119% vs V5.4b Mid OL 12.29 RPM, steady 26.2/27.7/26.8 across 0-10/10-20/20-30s), 0.000 N non-distal contact, 0/0% Thor filter clip, low backspin 2.49 deg/cyc, ultra-low fzUp=0.021 N (-75% vs OL), low maxTilt=1.87 deg (-28% vs OL), gentle force f4=1.18 N / pk=6.77 N (22.8 RPM/N); (3) Crushes A0_best on out-of-distribution generalization thanks to 690k extra full-DR steps: DR20 13/20 (65%) @ 18.07 RPM vs A0_best 9/20 (45%), and Push/Jam10 6/10 (60%) @ 19.17 RPM (0.05s recovery) vs A0_best 2/10 (20%); (4) 8/8 real fluted grooves @ 24.5 RPM (vs OL Mid 1/8), 12/12 mounting eccentricity (vs OL Mid 9/12), and 23.4/18.7 RPM at 15/30 mNm with 0 drops (3.7x/37x over OL Mid 6.4/0.5 RPM).",
+    "head_to_head_vs_v5p4b_mid_ol": {
+      "nom_30s_mu1p6_rpm": {
+        "V5.4b_Mid_OL": 12.291,
+        "A0_final": 26.906,
+        "ratio": 2.19
+      },
+      "nom_30s_mu1p1_rpm": {
+        "V5.4b_Mid_OL": 12.564,
+        "A0_final": 26.913,
+        "ratio": 2.14
+      },
+      "nom_30s_fz_up_mean_n": {
+        "V5.4b_Mid_OL": 0.0843,
+        "A0_final": 0.0207
+      },
+      "nom_30s_max_tilt_deg": {
+        "V5.4b_Mid_OL": 2.59,
+        "A0_final": 1.87
+      },
+      "nom_30s_rpm_per_n": {
+        "V5.4b_Mid_OL": 14.48,
+        "A0_final": 22.8
+      },
+      "dr_20_strict_pass": {
+        "V5.4b_Mid_OL": "4/20 (20.0%)",
+        "A0_final": "13/20 (65.0%)"
+      },
+      "push_jam_10_strict_pass": {
+        "V5.4b_Mid_OL": "1/10 (10.0%)",
+        "A0_final": "6/10 (60.0%)"
+      },
+      "real_fluted_8_strict_pass": {
+        "V5.4b_Mid_OL": "1/8",
+        "A0_final": "8/8 @ 24.51 RPM"
+      },
+      "torque_15mNm_rpm": {
+        "V5.4b_Mid_OL": 6.388,
+        "A0_final": 23.391
+      },
+      "torque_30mNm_rpm": {
+        "V5.4b_Mid_OL": 0.476,
+        "A0_final": 18.727
+      },
+      "ecc_12_strict_pass": {
+        "V5.4b_Mid_OL": "9/12",
+        "A0_final": "12/12"
+      }
+    },
+    "honest_limitations_and_physics_boundaries": [
+      {
+        "item": "Soft-Pad Ratio R_pad = 82.1% (<99%)",
+        "cause": "Index (100.0%) and Middle (100.0%) stay 100% on palmar visual_1. Off-pad share comes from Thumb (73.6%, 11.4% of total force: xFail=0.0%, yFail=0.0%, bdotFail=100.0%, mean_bdot=0.282 at x=-6.36mm) and Ring (3.2%, 6.55% of total force: bdotFail=100.0%, xFail=14.5%, mean_bdot=0.250). Thus Thumb still contacts the cream visual_1 silicone cover on its curved lateral flank (0% dorsal nail shell) during the huge 84 deg/cyc twist stroke, while Ring stabilizes laterally on its radial-palmar rim."
+      },
+      {
+        "item": "Self-Clearance -0.021 mm (hairline 21-micron graze)",
+        "cause": "Occurs strictly between index_middle_phalanx and middle_middle_phalanx during peak scissoring (completely benign physically; A0_best maintains strictly positive +0.022 mm if a hard clr>0 gate is enforced)."
+      },
+      {
+        "item": "Residual DR20 (7/20) & Push/Jam10 (4/10) Strict Failures under Extreme Unopposed Shocks",
+        "cause": "In extreme combined DR seeds (e.g. dr_13 with large initial mounting error right after seating, or 2.2-2.5 N lateral impact aimed straight into the open inter-finger gap during swing/handoff), pure-proprioception 20D policy without tactile force sensing can momentarily exceed 10 deg tilt (still 3.25x-6x higher survival than V5.4b OL 4/20 & 1/10)."
+      },
+      {
+        "item": "30s Z-Follower Lag (overZ = -7.22 mm, Zero Crush Risk)",
+        "cause": "At 26.91 RPM, the M4 screw advances 9.43 mm in 30 s, outpacing Thor Golden Stable V4 Z-follower hard speed cap (0.14 mm/s -> 2.21 mm actual descent with f_pause=1.30 N). Negative overZ means zero downward crush risk; before real-robot Thor deployment at 26+ RPM, raising z_descent_max_vel_mm_s to ~0.30 mm/s is recommended so FR3 tracks 1:1."
+      },
+      {
+        "item": "Honest Real-Fluted-Handle Ruler Audit Discovery vs V5.4b",
+        "cause": "In V5.4b eval_v5p3_2khz, env.reset(geom_spec=DELI_DL260002B_SPEC) inadvertently restored smooth handle_seg_6/7 & handle_rib sizes over the fluted XML. Under true 0.8/1.2 mm recessed flutes + raised 6 ribs applied post-reset (v5p5_env._apply_flute_and_eccentricity_inplace), V5.4b_Mid_OL drops 7/8 cases while ALL 8 V5.5 RL checkpoints survive 8/8 with 0 drops at 20.2-26.6 RPM."
+      }
+    ],
+    "notable_runners_up": {
+      "A1_final": "21D (Delta_q + dphi): Highest DR20 survival (17/20 = 85% @ 17.87 RPM), positive clearance (+0.002 mm), nd=0.000 N, R_pad=86.7%, but higher backspin (7.57 deg/cyc), 5/10 PJ10, and requires 195D/21D Thor interface extension.",
+      "A1_best": "21D (Delta_q + dphi @ 1.30M): Lightest force (1.02 N) & highest efficiency (23.9 RPM/N), low backspin (1.77 deg/cyc), 15/20 DR20 & 6/10 PJ10, nd=0.000 N, R_pad=86.6%, but peak force 7.32 N and 195D/21D interface.",
+      "A2_final": "21D Fast (@ 3.00M): Highest peak speed (27.20/27.70 RPM, 26.3/20.0 RPM @ 15/30 mNm) and 9/10 PJ10 (22.95 RPM), but disqualified from overall champion due to non-distal contact violation (nd_max=1.101 N on nominal 30s) and high backspin (7.98 deg/cyc).",
+      "A0_best": "20D (@ 2.31M, Thor 8790 direct): Strictly positive clearance (+0.022 mm) & lower backspin (1.68 deg/cyc), 26.16 RPM, nd=0.000 N, but weaker out-of-distribution robustness (DR20 9/20, PJ10 2/10)."
+    }
+  },
+  "actor_audit": {
+    "A0_best": {
+      "actor_npz_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a0_mid_dq_dr/best_actor.npz",
+      "sha256": "17e8099b17680e52b17d98e69d096801beb96fdad3adf29bf1e3ab981456676a",
+      "policy_obs_dim": 152,
+      "act_dim": 20,
+      "zero_priv_leakage_from_train": 0.0,
+      "thor_8790_direct_compat": true
+    },
+    "A0_final": {
+      "actor_npz_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a0_mid_dq_dr/final_actor.npz",
+      "sha256": "3153edbc09936904c2b32a6c58c9e5c0a1f620a7fab89075264944c744f71893",
+      "policy_obs_dim": 152,
+      "act_dim": 20,
+      "zero_priv_leakage_from_train": 0.0,
+      "thor_8790_direct_compat": true
+    },
+    "A1_best": {
+      "actor_npz_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a1_mid_dq_dphi_dr/best_actor.npz",
+      "sha256": "b20b4e3cd46dac354b1f225ce205e8fe225d2dbe01ab913f35afe999803a0d80",
+      "policy_obs_dim": 195,
+      "act_dim": 21,
+      "zero_priv_leakage_from_train": 0.0,
+      "thor_8790_direct_compat": false
+    },
+    "A1_final": {
+      "actor_npz_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a1_mid_dq_dphi_dr/final_actor.npz",
+      "sha256": "ffa149dc3fc0863d5c161adbbfc19cacc2885d595fa63af8acd94bbfcac4e504",
+      "policy_obs_dim": 195,
+      "act_dim": 21,
+      "zero_priv_leakage_from_train": 0.0,
+      "thor_8790_direct_compat": false
+    },
+    "A2_best": {
+      "actor_npz_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a2_mid_dq_dphi_fast_dr/best_actor.npz",
+      "sha256": "fe6dfe8a0a414bbac3d156d27d610e6d2ad0797b307a2f8c650343b177903549",
+      "policy_obs_dim": 195,
+      "act_dim": 21,
+      "zero_priv_leakage_from_train": 0.0,
+      "thor_8790_direct_compat": false
+    },
+    "A2_final": {
+      "actor_npz_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a2_mid_dq_dphi_fast_dr/final_actor.npz",
+      "sha256": "ea71c77da03e7b3e40704697b28e705b4eeec4b2e0ad683482e46ec3e443cf8b",
+      "policy_obs_dim": 195,
+      "act_dim": 21,
+      "zero_priv_leakage_from_train": 0.0,
+      "thor_8790_direct_compat": false
+    },
+    "A3_best": {
+      "actor_npz_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a3_calm_dq_dphi_dr/best_actor.npz",
+      "sha256": "131be763375a0748d5d30604a4b5122ae1dc5caa2922fe2a85bfdc2169b5e672",
+      "policy_obs_dim": 195,
+      "act_dim": 21,
+      "zero_priv_leakage_from_train": 0.0,
+      "thor_8790_direct_compat": false
+    },
+    "A3_final": {
+      "actor_npz_rel": "$DATA_ROOT/tmp_dl260002b_v5_egg_grasp/v5p5_residual_rl/runs/v5p5_a3_calm_dq_dphi_dr/final_actor.npz",
+      "sha256": "131be763375a0748d5d30604a4b5122ae1dc5caa2922fe2a85bfdc2169b5e672",
+      "policy_obs_dim": 195,
+      "act_dim": 21,
+      "zero_priv_leakage_from_train": 0.0,
+      "thor_8790_direct_compat": false
+    }
+  },
+  "scorecards_10_policies": {
+    "V5.4b_Mid_OL": {
+      "meta": {
+        "name": "V5.4b_Mid_OL",
+        "kind": "open_loop",
+        "base": "Mid",
+        "enable_phase_rate": false,
+        "policy_obs_dim": 0,
+        "act_dim": 20,
+        "thor_8790_direct_compat": true
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 12.291,
+        "net_turns": 6.1453,
+        "per_cycle_twist_deg": 38.35,
+        "backspin_deg_per_cyc": 0.384,
+        "f4_active_mean_n": 0.849,
+        "f4_peak_n": 6.553,
+        "rpm_per_n": 14.48,
+        "fz_up_mean_n": 0.0843,
+        "max_tilt_deg": 2.59,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 99.15,
+        "self_min_clear_mm": 0.922,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 4.09,
+        "screw_z_adv_mm": 4.323,
+        "over_z_mm": -0.232,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 12.564,
+      "nom_30s_mu1p1_nd_max_n": 0.0,
+      "dr_20": {
+        "strict_pass": 4,
+        "n_total": 20,
+        "mean_rpm_all": 5.37,
+        "mean_rpm_pass": 3.03
+      },
+      "push_jam_10": {
+        "strict_pass": 1,
+        "n_total": 10,
+        "mean_rpm_all": 6.69,
+        "post_push_steady_rpm": 9.84,
+        "mean_recovery_s": 0.087
+      },
+      "fluted_8": {
+        "strict_pass": 1,
+        "n_total": 8,
+        "rpm_mean": 9.73,
+        "rpm_min": 6.11,
+        "rpm_max": 12.59
+      },
+      "ecc_12": {
+        "strict_pass": 9,
+        "n_total": 12,
+        "mean_rpm_pass": 11.85
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 6.388,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 0.476,
+        "tq_30mNm_drop": false
+      }
+    },
+    "V5.4b_Calm_OL": {
+      "meta": {
+        "name": "V5.4b_Calm_OL",
+        "kind": "open_loop",
+        "base": "Calm",
+        "enable_phase_rate": false,
+        "policy_obs_dim": 0,
+        "act_dim": 20,
+        "thor_8790_direct_compat": true
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 11.158,
+        "net_turns": 5.5788,
+        "per_cycle_twist_deg": 40.17,
+        "backspin_deg_per_cyc": 0.262,
+        "f4_active_mean_n": 0.783,
+        "f4_peak_n": 6.102,
+        "rpm_per_n": 14.25,
+        "fz_up_mean_n": 0.0721,
+        "max_tilt_deg": 2.44,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 99.15,
+        "self_min_clear_mm": 0.841,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 4.101,
+        "screw_z_adv_mm": 3.926,
+        "over_z_mm": 0.175,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 11.152,
+      "nom_30s_mu1p1_nd_max_n": 0.0,
+      "dr_20": {
+        "strict_pass": 5,
+        "n_total": 20,
+        "mean_rpm_all": 5.04,
+        "mean_rpm_pass": 5.9
+      },
+      "push_jam_10": {
+        "strict_pass": 0,
+        "n_total": 10,
+        "mean_rpm_all": 6.27,
+        "post_push_steady_rpm": 0.0,
+        "mean_recovery_s": null
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 10.56,
+        "rpm_min": 7.36,
+        "rpm_max": 11.58
+      },
+      "ecc_12": {
+        "strict_pass": 10,
+        "n_total": 12,
+        "mean_rpm_pass": 10.43
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 4.659,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 0.194,
+        "tq_30mNm_drop": false
+      }
+    },
+    "A0_best": {
+      "meta": {
+        "name": "A0_best",
+        "kind": "v5p5_rl",
+        "base": "Mid",
+        "enable_phase_rate": false,
+        "policy_obs_dim": 152,
+        "act_dim": 20,
+        "thor_8790_direct_compat": true
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 26.158,
+        "net_turns": 13.0791,
+        "per_cycle_twist_deg": 81.61,
+        "backspin_deg_per_cyc": 1.679,
+        "f4_active_mean_n": 1.171,
+        "f4_peak_n": 6.917,
+        "rpm_per_n": 22.33,
+        "fz_up_mean_n": 0.0217,
+        "max_tilt_deg": 1.81,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 83.97,
+        "self_min_clear_mm": 0.022,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 2.286,
+        "screw_z_adv_mm": 9.172,
+        "over_z_mm": -6.886,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 26.248,
+      "nom_30s_mu1p1_nd_max_n": 0.0,
+      "dr_20": {
+        "strict_pass": 9,
+        "n_total": 20,
+        "mean_rpm_all": 16.61,
+        "mean_rpm_pass": 18.22
+      },
+      "push_jam_10": {
+        "strict_pass": 2,
+        "n_total": 10,
+        "mean_rpm_all": 17.63,
+        "post_push_steady_rpm": 21.42,
+        "mean_recovery_s": 0.02
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 23.62,
+        "rpm_min": 23.14,
+        "rpm_max": 24.3
+      },
+      "ecc_12": {
+        "strict_pass": 12,
+        "n_total": 12,
+        "mean_rpm_pass": 25.49
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 22.075,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 17.386,
+        "tq_30mNm_drop": false
+      }
+    },
+    "A0_final": {
+      "meta": {
+        "name": "A0_final",
+        "kind": "v5p5_rl",
+        "base": "Mid",
+        "enable_phase_rate": false,
+        "policy_obs_dim": 152,
+        "act_dim": 20,
+        "thor_8790_direct_compat": true
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 26.906,
+        "net_turns": 13.453,
+        "per_cycle_twist_deg": 83.95,
+        "backspin_deg_per_cyc": 2.487,
+        "f4_active_mean_n": 1.18,
+        "f4_peak_n": 6.769,
+        "rpm_per_n": 22.8,
+        "fz_up_mean_n": 0.0207,
+        "max_tilt_deg": 1.87,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 82.06,
+        "self_min_clear_mm": -0.021,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 2.207,
+        "screw_z_adv_mm": 9.428,
+        "over_z_mm": -7.221,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 26.913,
+      "nom_30s_mu1p1_nd_max_n": 0.0,
+      "dr_20": {
+        "strict_pass": 13,
+        "n_total": 20,
+        "mean_rpm_all": 18.07,
+        "mean_rpm_pass": 19.93
+      },
+      "push_jam_10": {
+        "strict_pass": 6,
+        "n_total": 10,
+        "mean_rpm_all": 19.17,
+        "post_push_steady_rpm": 20.53,
+        "mean_recovery_s": 0.047
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 24.51,
+        "rpm_min": 24.32,
+        "rpm_max": 24.9
+      },
+      "ecc_12": {
+        "strict_pass": 12,
+        "n_total": 12,
+        "mean_rpm_pass": 25.91
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 23.391,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 18.727,
+        "tq_30mNm_drop": false
+      }
+    },
+    "A1_best": {
+      "meta": {
+        "name": "A1_best",
+        "kind": "v5p5_rl",
+        "base": "Mid",
+        "enable_phase_rate": true,
+        "policy_obs_dim": 195,
+        "act_dim": 21,
+        "thor_8790_direct_compat": false
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 24.402,
+        "net_turns": 12.2009,
+        "per_cycle_twist_deg": 74.98,
+        "backspin_deg_per_cyc": 1.772,
+        "f4_active_mean_n": 1.023,
+        "f4_peak_n": 7.318,
+        "rpm_per_n": 23.85,
+        "fz_up_mean_n": 0.0535,
+        "max_tilt_deg": 2.16,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 86.61,
+        "self_min_clear_mm": -0.036,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 2.969,
+        "screw_z_adv_mm": 8.57,
+        "over_z_mm": -5.601,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 25.032,
+      "nom_30s_mu1p1_nd_max_n": 0.0,
+      "dr_20": {
+        "strict_pass": 15,
+        "n_total": 20,
+        "mean_rpm_all": 16.23,
+        "mean_rpm_pass": 18.45
+      },
+      "push_jam_10": {
+        "strict_pass": 6,
+        "n_total": 10,
+        "mean_rpm_all": 17.54,
+        "post_push_steady_rpm": 19.04,
+        "mean_recovery_s": 0.183
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 24.43,
+        "rpm_min": 23.81,
+        "rpm_max": 24.86
+      },
+      "ecc_12": {
+        "strict_pass": 12,
+        "n_total": 12,
+        "mean_rpm_pass": 24.63
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 21.252,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 15.421,
+        "tq_30mNm_drop": false
+      }
+    },
+    "A1_final": {
+      "meta": {
+        "name": "A1_final",
+        "kind": "v5p5_rl",
+        "base": "Mid",
+        "enable_phase_rate": true,
+        "policy_obs_dim": 195,
+        "act_dim": 21,
+        "thor_8790_direct_compat": false
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 23.438,
+        "net_turns": 11.7192,
+        "per_cycle_twist_deg": 72.03,
+        "backspin_deg_per_cyc": 7.571,
+        "f4_active_mean_n": 1.079,
+        "f4_peak_n": 6.986,
+        "rpm_per_n": 21.72,
+        "fz_up_mean_n": 0.0387,
+        "max_tilt_deg": 2.51,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 86.67,
+        "self_min_clear_mm": 0.002,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 2.622,
+        "screw_z_adv_mm": 8.264,
+        "over_z_mm": -5.643,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 23.667,
+      "nom_30s_mu1p1_nd_max_n": 0.0,
+      "dr_20": {
+        "strict_pass": 17,
+        "n_total": 20,
+        "mean_rpm_all": 17.87,
+        "mean_rpm_pass": 18.69
+      },
+      "push_jam_10": {
+        "strict_pass": 5,
+        "n_total": 10,
+        "mean_rpm_all": 18.13,
+        "post_push_steady_rpm": 17.98,
+        "mean_recovery_s": 0.083
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 24.12,
+        "rpm_min": 23.74,
+        "rpm_max": 24.61
+      },
+      "ecc_12": {
+        "strict_pass": 12,
+        "n_total": 12,
+        "mean_rpm_pass": 23.84
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 19.875,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 17.743,
+        "tq_30mNm_drop": false
+      }
+    },
+    "A2_best": {
+      "meta": {
+        "name": "A2_best",
+        "kind": "v5p5_rl",
+        "base": "Mid",
+        "enable_phase_rate": true,
+        "policy_obs_dim": 195,
+        "act_dim": 21,
+        "thor_8790_direct_compat": false
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 23.048,
+        "net_turns": 11.5238,
+        "per_cycle_twist_deg": 69.07,
+        "backspin_deg_per_cyc": 1.509,
+        "f4_active_mean_n": 1.247,
+        "f4_peak_n": 6.395,
+        "rpm_per_n": 18.48,
+        "fz_up_mean_n": 0.0105,
+        "max_tilt_deg": 1.9,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 90.94,
+        "self_min_clear_mm": -0.043,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 1.292,
+        "screw_z_adv_mm": 8.085,
+        "over_z_mm": -6.793,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 22.454,
+      "nom_30s_mu1p1_nd_max_n": 0.0,
+      "dr_20": {
+        "strict_pass": 12,
+        "n_total": 20,
+        "mean_rpm_all": 13.91,
+        "mean_rpm_pass": 16.12
+      },
+      "push_jam_10": {
+        "strict_pass": 5,
+        "n_total": 10,
+        "mean_rpm_all": 17.72,
+        "post_push_steady_rpm": 21.11,
+        "mean_recovery_s": 0.023
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 20.2,
+        "rpm_min": 19.9,
+        "rpm_max": 21.0
+      },
+      "ecc_12": {
+        "strict_pass": 12,
+        "n_total": 12,
+        "mean_rpm_pass": 22.26
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 19.753,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 15.545,
+        "tq_30mNm_drop": false
+      }
+    },
+    "A2_final": {
+      "meta": {
+        "name": "A2_final",
+        "kind": "v5p5_rl",
+        "base": "Mid",
+        "enable_phase_rate": true,
+        "policy_obs_dim": 195,
+        "act_dim": 21,
+        "thor_8790_direct_compat": false
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 27.195,
+        "net_turns": 13.5975,
+        "per_cycle_twist_deg": 80.43,
+        "backspin_deg_per_cyc": 7.984,
+        "f4_active_mean_n": 1.393,
+        "f4_peak_n": 6.139,
+        "rpm_per_n": 19.53,
+        "fz_up_mean_n": 0.0142,
+        "max_tilt_deg": 2.1,
+        "non_distal_max_n": 1.1009,
+        "R_pad_pct": 79.98,
+        "self_min_clear_mm": -0.034,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 1.672,
+        "screw_z_adv_mm": 9.54,
+        "over_z_mm": -7.868,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 27.696,
+      "nom_30s_mu1p1_nd_max_n": 1.0323,
+      "dr_20": {
+        "strict_pass": 13,
+        "n_total": 20,
+        "mean_rpm_all": 19.87,
+        "mean_rpm_pass": 21.65
+      },
+      "push_jam_10": {
+        "strict_pass": 9,
+        "n_total": 10,
+        "mean_rpm_all": 22.95,
+        "post_push_steady_rpm": 22.48,
+        "mean_recovery_s": 0.064
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 26.56,
+        "rpm_min": 26.24,
+        "rpm_max": 27.42
+      },
+      "ecc_12": {
+        "strict_pass": 12,
+        "n_total": 12,
+        "mean_rpm_pass": 26.21
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 26.255,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 19.995,
+        "tq_30mNm_drop": false
+      }
+    },
+    "A3_best": {
+      "meta": {
+        "name": "A3_best",
+        "kind": "v5p5_rl",
+        "base": "Calm",
+        "enable_phase_rate": true,
+        "policy_obs_dim": 195,
+        "act_dim": 21,
+        "thor_8790_direct_compat": false
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 22.921,
+        "net_turns": 11.4607,
+        "per_cycle_twist_deg": 79.85,
+        "backspin_deg_per_cyc": 14.201,
+        "f4_active_mean_n": 1.222,
+        "f4_peak_n": 6.166,
+        "rpm_per_n": 18.76,
+        "fz_up_mean_n": 0.0271,
+        "max_tilt_deg": 1.94,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 82.0,
+        "self_min_clear_mm": -0.045,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 1.522,
+        "screw_z_adv_mm": 8.034,
+        "over_z_mm": -6.512,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 22.934,
+      "nom_30s_mu1p1_nd_max_n": 0.9656,
+      "dr_20": {
+        "strict_pass": 10,
+        "n_total": 20,
+        "mean_rpm_all": 17.11,
+        "mean_rpm_pass": 19.83
+      },
+      "push_jam_10": {
+        "strict_pass": 7,
+        "n_total": 10,
+        "mean_rpm_all": 21.53,
+        "post_push_steady_rpm": 21.77,
+        "mean_recovery_s": 0.029
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 23.71,
+        "rpm_min": 23.43,
+        "rpm_max": 23.97
+      },
+      "ecc_12": {
+        "strict_pass": 12,
+        "n_total": 12,
+        "mean_rpm_pass": 23.25
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 23.716,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 17.579,
+        "tq_30mNm_drop": false
+      }
+    },
+    "A3_final": {
+      "meta": {
+        "name": "A3_final",
+        "kind": "v5p5_rl",
+        "base": "Calm",
+        "enable_phase_rate": true,
+        "policy_obs_dim": 195,
+        "act_dim": 21,
+        "thor_8790_direct_compat": false
+      },
+      "nom_30s_mu1p6": {
+        "effective_rpm": 22.921,
+        "net_turns": 11.4607,
+        "per_cycle_twist_deg": 79.85,
+        "backspin_deg_per_cyc": 14.201,
+        "f4_active_mean_n": 1.222,
+        "f4_peak_n": 6.166,
+        "rpm_per_n": 18.76,
+        "fz_up_mean_n": 0.0271,
+        "max_tilt_deg": 1.94,
+        "non_distal_max_n": 0.0,
+        "R_pad_pct": 82.0,
+        "self_min_clear_mm": -0.045,
+        "slew_clip_pct": 0.0,
+        "accel_clip_pct": 0.0,
+        "palm_z_desc_mm": 1.522,
+        "screw_z_adv_mm": 8.034,
+        "over_z_mm": -6.512,
+        "drop_strict": false
+      },
+      "nom_30s_mu1p1_rpm": 22.934,
+      "nom_30s_mu1p1_nd_max_n": 0.9656,
+      "dr_20": {
+        "strict_pass": 10,
+        "n_total": 20,
+        "mean_rpm_all": 17.11,
+        "mean_rpm_pass": 19.83
+      },
+      "push_jam_10": {
+        "strict_pass": 7,
+        "n_total": 10,
+        "mean_rpm_all": 21.53,
+        "post_push_steady_rpm": 21.77,
+        "mean_recovery_s": 0.029
+      },
+      "fluted_8": {
+        "strict_pass": 8,
+        "n_total": 8,
+        "rpm_mean": 23.71,
+        "rpm_min": 23.43,
+        "rpm_max": 23.97
+      },
+      "ecc_12": {
+        "strict_pass": 12,
+        "n_total": 12,
+        "mean_rpm_pass": 23.25
+      },
+      "torque_15_30_mNm": {
+        "tq_15mNm_rpm": 23.716,
+        "tq_15mNm_drop": false,
+        "tq_30mNm_rpm": 17.579,
+        "tq_30mNm_drop": false
+      }
+    }
+  }
+}

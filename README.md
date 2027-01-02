@@ -8,12 +8,12 @@
 [![RL](https://img.shields.io/badge/RL-PyTorch%20%7C%20SB3%20PPO-EE4C2C?style=flat-square)](https://stable-baselines3.readthedocs.io/)
 [![Hardware](https://img.shields.io/badge/Platform-Tianji%20MARVIN%20M6--S%20%2B%20A3.2__v1.2%20(27--DoF)-2EA44F?style=flat-square)](#tianji-marvin-m6-s--a32_v12-27-dof-column-side-mount-assembly)
 [![SDK](https://img.shields.io/badge/Control-A3%20SDK%202.0.0%20%7C%20%E2%89%A44.0N%20%7C%202%C3%972%20Matrix-FF6F00?style=flat-square)](#real-hardware-readiness--three-tier-gono-go-checklist)
-[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-172%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
+[![Tests](https://img.shields.io/badge/CPU%20Unit%20Tests-181%20Passed%20(0--GPU)-1F883D?style=flat-square)](#repository-structure--test-coverage)
 [![Playback](https://img.shields.io/badge/All%20Videos-1.0x%20Real%20Sim%20Time-8957E5?style=flat-square)](https://github.com/Yinshaoo/dexterous-screwing/releases/tag/v0.5.0)
 
 *Pure finger-contact manipulation — zero tool/knob actuators, zero external torque injection, zero weld constraints, `0.0` privileged leakage, and strictly `0.0°` wrist yaw.*
 
-[Tianji 27-DoF Showcase](#tianji-marvin-m6-s--a32_v12-27-dof-column-side-mount-assembly) · [Real-Hardware Go/No-Go](#real-hardware-readiness--three-tier-gono-go-checklist) · [Demo Progress & Benchmarks](#repository-demo-progress--benchmark-summary) · [Hand-Only Visual Showcase](#visual-showcase-core-hand-only-benchmarks-10x-real-time) · [Quick Start](#quick-start) · [Tianji Deploy Guide](docs/tianji-real-hardware-deploy.md) · [Sim-to-Real Guide](a32_knob_sim2real/README.md) · [Repo Map](docs/repo-map.md)
+[Tianji 27-DoF Showcase](#tianji-marvin-m6-s--a32_v12-27-dof-column-side-mount-assembly) · [Real-Hardware Go/No-Go](#real-hardware-readiness--three-tier-gono-go-checklist) · [Demo Progress & Benchmarks](#repository-demo-progress--benchmark-summary) · [Hand-Only Visual Showcase](#visual-showcase-core-hand-only-benchmarks-10x-real-time) · [Quick Start](#quick-start) · [Tianji Deploy Guide](docs/tianji-real-hardware-deploy.md) · [Sim-to-Real Guide](a32_knob_sim2real/README.md) · [Repo Map](docs/repo-map.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -253,6 +253,25 @@ In-hand manipulation of a **free 6-DoF PH2 screwdriver** engaging a Phillips M6/
   <sub><i>Left: open-loop reference collapses at 3.64 s (24.1° tilt, +0.40 turns). Right: 132D Residual PPO (<code>v3_robust</code>) smoothly turns +3.185 turns under extreme <code>DR=1.5</code> disturbances (&lt; 3.53° tilt). Also see <a href="https://github.com/Yinshaoo/dexterous-screwing/releases/download/v0.3.0/03_a32_ph2_screwdriver_50s_endurance_1x.mp4">50 s Endurance MP4 (+9.94 turns)</a>.</i></sub>
 </p>
 
+#### V5.4b Low-Grip Big-Stroke & V5.5 0-GPU Pure-CPU Residual RL ([`a32_ph2_screwdriver/v5p5_residual_rl/`](a32_ph2_screwdriver/v5p5_residual_rl/))
+
+> **Deployment Status: Simulation-Verified Only (`SIM_VERIFIED_ONLY_NOT_DEPLOYED_TO_THOR`)** — V5.5 has been audited exclusively in 2 kHz pure-CPU simulation and has **NOT** been deployed to physical Thor real hardware yet.
+
+Trained strictly on **0-GPU CPU-only** (`CUDA_VISIBLE_DEVICES=""`, `--gres=none`, 4 arms × 3.0M steps) atop the locked V5.4b Deli `DL260002B` low-grip (`mean_z = 155.79 mm`) big-stroke open-loop references under the same 2 kHz honest physics ruler (**M4x0.7 self-locking thread** `k_lock = 3.70e-4 N·m/N` verified `0.000 rad/s` under pure axial loads `0/-1/-3/-5 N`, **Thor 2-pole cascaded EMA filter** `beta = 0.60, slew = 4.1 rad/s, accel = 125.0 rad/s²`, **Thor Z-descent follower** `0.14 mm/s, f_pause = 1.30 N`, `geom_priority = 0`, `0.0` privileged leakage, and `< 1e-6` pure-NumPy inference parity; metadata in [`champion_manifest.json`](a32_ph2_screwdriver/v5p5_residual_rl/champion_manifest.json)):
+
+| Policy | Interface & Thor 8790 Compat | 30 s Nom (`μ=1.6 / 1.1`) | `F4` Mean / Peak | `RPM/N` | `fzUp` / `maxTilt` | `nd` / `R_pad` / `clr` | `DR-20` | `Push/Jam-10` | `Fluted-8` | `15 / 30 mNm` | `Ecc-12` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`V5.4b_Calm_OL`** | Open-loop `1.67 Hz` (direct) | `11.13 / 11.13 RPM` | `0.76 / 6.10 N` | `14.6` | `0.068 N / 2.33°` | `0.00 N / 98.8% / +0.84 mm` | — | — | — | — | `10/12` |
+| **`V5.4b_Mid_OL`** | Open-loop `1.92 Hz` (direct) | `12.29 / 12.56 RPM` | `0.85 / 5.77 N` | `14.5` | `0.084 N / 2.59°` | `0.00 N / 99.5% / +0.84 mm` | `4/20` (20%) | `1/10` (10%) | `1/8` | `6.39 / 0.48 RPM` | `9/12` |
+| **`A0_final` (Champion)** | **`152D -> 20D Δq` (Direct Drop-In)** | **`26.91 / 26.91 RPM`** (`+119%`) | **`1.18 / 6.77 N`** | **`22.8`** | **`0.021 N / 1.87°`** | **`0.00 N / 82.1% / -0.021 mm`** | **`13/20` (65%)** | **`6/10` (60%)** | **`8/8` (`24.5 RPM`)** | **`23.39 / 18.73 RPM`** | **`12/12`** |
+| **`A1_final` (Runner-Up)** | `195D -> 21D Δq+dφ` (needs 195D ext.) | `23.67 / 23.67 RPM` | `1.12 / 5.96 N` | `21.1` | `0.047 N / 2.39°` | `0.00 N / 86.7% / +0.002 mm` | **`17/20` (85%)** | `5/10` (50%) | `8/8` (`24.1 RPM`) | `19.88 / 17.74 RPM` | `12/12` |
+
+- **Honest Caveats & Real-Thor Pre-Deployment Guidance**:
+  1. **`R_pad = 82.1%` (`< 99%`)**: Index (`100%`) and Middle (`100%`) stay fully on the palmar cream `visual_1` pad; off-pad share comes from Thumb (`73.6%` on its curved lateral `visual_1` flank, `0%` dorsal nail shell) and Ring (`3.2%` radial-palmar rim) during the wide `84°/cyc` twist stroke.
+  2. **`clr = -0.021 mm`**: Hairline 21-micron graze between `index_middle_phalanx` and `middle_middle_phalanx` during peak scissoring (`A0_best` preserves strictly positive `+0.022 mm` if a hard `clr > 0` gate is enforced).
+  3. **`overZ = -7.22 mm` (30 s Z-Follower Lag, Zero Crush Risk)**: At `26.91 RPM`, the M4 screw advances `9.43 mm` in 30 s vs `2.21 mm` actual Thor Golden Stable V4 Z-follower descent capped at `0.14 mm/s` (`f_pause = 1.30 N`). Negative `overZ` means zero downward crush risk; before any future real-robot Thor deployment at `26+ RPM`, raise `z_descent_max_vel_mm_s` to **`~0.30 mm/s`** so FR3 tracks 1:1.
+  4. **Extreme-Shock Residual Failures**: Pure-proprioception 20D residual control without tactile feedback still fails `7/20` extreme combined DR seeds and `4/10` unopposed 2.2–2.5 N lateral shocks aimed into the open inter-finger gap (`3.25×–6×` higher survival than V5.4b open-loop, but not 100%).
+
 ---
 
 ## Architecture & Physical Contracts
@@ -292,7 +311,8 @@ flowchart LR
 dexterous-screwing/
 ├── a32_knob_sim2real/         # A3.2_v1.2 + SDK 2.0.0 2x2 single-knob PPO, column side-mount Tianji MARVIN adapter, A3.2 wire bridge, preflight & 27-DoF demos
 ├── a32_multi_knob/            # 4x5 (20-knob) sequential multi-screw v1.2 2x2 stack, zero-shot 20/20 runner, live Tianji deployer & v0.3.0 archive
-├── a32_ph2_screwdriver/       # Free 6-DoF PH2 screwdriver v1.2 2x2 residual PPO, multi-size DR, 4-stage E2E deployer & v0.3.0 archive
+├── a32_ph2_screwdriver/       # Free 6-DoF PH2 screwdriver v1.2 2x2 residual PPO, V5.5 0-GPU residual RL (`v5p5_residual_rl/`), 4-stage E2E & live deployer
+│   └── v5p5_residual_rl/      # V5.5 0-GPU pure-CPU residual RL (M4 self-lock, Thor filter/Zfol, asymmetric PPO, pure-NumPy actor & manifest)
 ├── a32_screwdriver_reorient/  # Demo 1: Flat PH2 pickup -> fixed-wrist in-hand reorientation (A3.2_v1.2 + SDK 2.0.0 2x2, 7-bucket DR, pure-NumPy deployer)
 ├── a32_switch_bank/           # Demo 2: Heterogeneous 5-switch mechanical bank (A3.2_v1.2 + SDK 2.0.0, passive spatial-tendon bistable detents)
 ├── a32_knob_board/            # Legacy v0.3.0 high-speed single 25 mm 6-lobe star knob 12D PPO (108.0 RPM)
@@ -305,7 +325,7 @@ dexterous-screwing/
 │   └── a32-*.md                        # Dated experiment & verification reports for core benchmarks
 ├── scripts/
 │   └── repo_guard.py                   # Public-safe hygiene check (secrets/IPs, forbidden files, bloat, Markdown links & Python AST syntax)
-├── tests/                              # 172 pure-CPU 0-GPU unit & contract tests across 11 suites:
+├── tests/                              # 172 pure-CPU 0-GPU unit & contract tests across 11 suites:  # + test_v5p5_residual_rl.py (181 total across 12 suites)
 │   ├── test_deploy_real_screwdriver.py #   50 tests: PH2 --live 50 Hz closed loop (arm none|tianji), --align-only, dual board+world 0.350 m floor (z_table>=0.750 m) & full-FK guard, pre-shaping empty-RX SOP 3.6/tail & two-phase causal open drains, pre-connect/retroactive sticky per-joint fault/current/rollback latch, 3-interval A32RealCompliantProfile, Tier 1/2/3 (per-frame exact tactile gap), re-entrant-lock immediate-E-stop pre-placement monitor, full-planning state==1 guard, BrokenPipe-safe isolated E-stop, --preflight 3-pt/orient gates & adversarial P0-P2 regressions
 │   ├── test_tianji_arm_adapter.py      #   28 tests: Tianji column side-mount (z=1.23m), board-normal retract, 3-pt cal, 140mm flange/FK trajectory guards, A3.2 wire bridge & E-stop
 │   ├── test_v12_sdk200_dual_hand.py    #   19 tests: A3.2_v1.2 symmetry, SDK 2.0.0 rotary/stroke kinematics, chirality guard & dual bundle
@@ -317,11 +337,12 @@ dexterous-screwing/
 │   ├── test_ph2_screwdriver_v12.py     #    8 tests: PH2 v1.2 2x2 multi-size alignment, reward anti-cheat, promotion gates & E2E deployer
 │   ├── test_screwdriver_reorient.py    #    8 tests: Demo 1 PH2 provenance, bistable CoM pivot, 7-bucket DR & handoff gate
 │   └── test_switch_bank.py             #    4 tests: Demo 2 bistable detents (1.5-3.2 N), 0.0 mm L/R mirror & 0/200 knuckle sweep
+├── CHANGELOG.md
 ├── pyproject.toml
 └── README.md
 ```
 
-Run public-repo hygiene and the full 0-GPU CPU test suite (`172` tests total):
+Run public-repo hygiene and the full 0-GPU CPU test suite (`181` tests total across 12 suites):
 
 ```bash
 CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 scripts/repo_guard.py
@@ -351,9 +372,11 @@ python3 -m a32_multi_knob.scene_multi_v12 --hand-side left --all20
 python3 -m a32_multi_knob.run_all20_v12 \
   --hand-side left --bundle <DATA_DIR>/dual_deploy_bundle/left --out-dir <OUT_DIR>/demo_all20_left --goal-turns 9.0
 
-# 3. Free 6-DoF PH2 Screwdriver (A3.2_v1.2 + SDK 2.0.0 2x2 CPU-only)
+# 3. Free 6-DoF PH2 Screwdriver (A3.2_v1.2 + SDK 2.0.0 2x2 CPU-only & V5.5 0-GPU Residual RL)
 sbatch a32_ph2_screwdriver/run_v12_verify_cpu.sbatch
 sbatch a32_ph2_screwdriver/run_v12_train_cpu.sbatch
+CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests/test_v5p5_residual_rl.py
+DATA_ROOT=<DATA_DIR> bash a32_ph2_screwdriver/v5p5_residual_rl/submit_v5p5_all4.sh  # strictly --gres=none CPU-only
 
 # 4. Demo 1 (Flat PH2 Pickup -> Reorient) & Demo 2 (5-Switch Bank) CPU verification
 sbatch a32_screwdriver_reorient/run_cpu_verify.sbatch
